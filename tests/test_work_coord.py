@@ -700,13 +700,18 @@ def test_a_tapped_yes_a_restart_caught_goes_out_once(on, hermes, home, monkeypat
 
 
 def test_a_pile_of_open_questions_takes_no_more(on, hermes, home):
-    """Every open question is a card the user answers, so the Bot Chat
-    can't keep adding them: past a dozen it rewords one or waits."""
+    """Keep up to 100 cards without expanding the Bot Chat prompt."""
     woken(home)
-    for number in range(coord.PROPOSALS_SHOWN):
+    for number in range(12):
         on.proposal_add("", f"Unrelated question number {number}.")
-    more = call("work_propose", {"text": "Start a workstream for the billing export audit."})
-    assert more["error"] == "too_many_open" and len(on.proposals_open()) == coord.PROPOSALS_SHOWN
+    assert call("work_propose", {"text": "Start a workstream for the billing export audit."})["ok"]
+    for number in range(13, 99):
+        on.proposal_add("", f"Unrelated question number {number}.")
+    last = call("work_propose", {"text": "Pause the website translation rollout?"})
+    assert last["ok"]
+    more = call("work_propose", {"text": "Book a room for the design workshop?"})
+    assert more["error"] == "too_many_open" and len(coord.open_questions(on)) == 100
+    assert len(coord.proposals_lines(on, lambda at: "now")) == 12
 
 
 def test_a_question_about_no_workstream_isnt_asked_twice(on, hermes, home):
@@ -1051,6 +1056,27 @@ def test_a_clarify_kept_once_isnt_kept_again_and_a_workstreams_isnt_kept(on, her
     monkeypatch.setattr(work, "_workstream", lambda session, home=None: (None, object()))
     assert clarify_loop.keep_unanswered(result, session_id="ws-chat", batch=batch, request_id="r3") == result
     assert len(coord.open_questions(on)) == 1
+
+
+def test_timed_out_clarify_keeps_the_hundredth_but_not_the_next(on, hermes, home, monkeypatch):
+    from test_turn_end_pushes import ROOT, _load
+
+    clarify_loop = sys.modules.get("conduit_push.clarify_loop") or _load("conduit_push.clarify_loop",
+                                                                        ROOT / "clarify_loop.py")
+    monkeypatch.setattr(clarify_loop, "_card_asks_instead", lambda session: True)
+    monkeypatch.setattr(work, "_home", lambda: on.home)
+    _chat_db(home, [(OTHER_CHAT, "user", "Let's plan the rollout.", None)])
+    for number in range(99):
+        on.proposal_add([], f"Unrelated question number {number}.", chat=OTHER_CHAT)
+    batch = [{"qid": qid, "question": question, "choices": []} for qid, question in (
+        ("q1", "Which branch should ship?"), ("q2", "When does the webinar begin?"))]
+    result = json.dumps({"responses": [{"status": "unanswered"}] * 2, "outcome": "timed_out"})
+    kept = json.loads(clarify_loop.keep_unanswered(result, session_id=OTHER_CHAT, batch=batch, request_id="r1"))
+    rows = coord.open_questions(on)
+    assert len(rows) == 100
+    row, = [row for row in rows if row["text"] == batch[0]["question"]]
+    assert row["id"] in kept["notice"]
+    assert all(row["text"] != batch[1]["question"] for row in rows)
 
 
 def test_a_spoken_note_stays_small_and_a_no_said_elsewhere_to_a_bot_chat_question_stays_on_its_board(

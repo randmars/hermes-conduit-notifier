@@ -44,7 +44,8 @@ BOARD_EVENTS_PER_WORK = 6  # room for the newest of each kind
 BOARD_AGE_S = 24 * 3600.0
 PROPOSAL_CHARS = 300
 REPLY_TEXT_CHARS = 3000
-PROPOSALS_SHOWN = 12  # open ones first; work_propose is told they stay
+PROPOSALS_SHOWN = 12  # prompt and recent history budget, not the Needs you feed
+MAX_OPEN_QUESTIONS_PER_CHAT = 100
 PROPOSAL_CLOSED_AGE_S = 24 * 3600.0
 SAME_QUESTION_SHARE = 0.7  # of the two questions' words, for one about no workstream
 REPORT_ITEMS = 4
@@ -1065,7 +1066,7 @@ def propose(home: Path, store: work_store.Store, args: dict, session_id: Any, ch
     if refusal is not None:
         return refusal
     waiting = [row for row in open_questions(store) if (row.get("chat") or "") == chat]
-    if len(waiting) >= PROPOSALS_SHOWN:
+    if len(waiting) >= MAX_OPEN_QUESTIONS_PER_CHAT:
         # Each open question is a card the user answers: a pile of them is
         # no question at all, and one that loops would fill their Work panel.
         return {"ok": False, "error": "too_many_open",

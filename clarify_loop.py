@@ -272,7 +272,7 @@ def keep_unanswered(result: Any, *, session_id: str, batch: list[dict[str, Any]]
             text = work_coord._short(entry["question"], work_coord.PROPOSAL_CHARS)
             # Asked again after an earlier one ran out, or past the chat's cap:
             # the question already waiting stands for it.
-            if len(waiting) >= work_coord.PROPOSALS_SHOWN or any(
+            if len(waiting) >= work_coord.MAX_OPEN_QUESTIONS_PER_CHAT or any(
                     work_coord._same_words(row["text"], text) for row in waiting):
                 continue
             choices = [str(choice) for choice in entry.get("choices") or []]
