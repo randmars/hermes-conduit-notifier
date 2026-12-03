@@ -424,6 +424,114 @@ def test_stale_snapshot_cannot_dispatch_after_another_claim(on, hermes):
     assert on.get("W1") == newer
 
 
+@pytest.mark.parametrize("tap", ["exact", "legacy"])
+def test_restart_snapshot_cannot_dispatch_after_interactive_continue(on, hermes, monkeypatch, tap):
+    start()
+    snapshot = on.update("W1", status="interrupted", turn_at=1.0)
+    other = store_mod.Store(on.home)
+    sent = []
+
+    def send(_broker, session, text, *_args, **_kwargs):
+        sent.append(session)
+        return "started", session
+
+    monkeypatch.setattr(broker_mod.Broker, "send", send)
+    body = {"interruption_id": snapshot.interruption_key} if tap == "exact" else {}
+    assert work.app_act(on.home, "W1", "continue", body)["ok"]
+    work._recover_one(on.home, other, broker_mod.Broker(on.home), snapshot, "continue", None)
+    assert sent == [snapshot.session_id]
+
+
+@pytest.mark.parametrize("tap", ["exact", "legacy"])
+def test_interactive_continue_cannot_dispatch_after_restart_claim(on, hermes, monkeypatch, tap):
+    start()
+    snapshot = on.update("W1", status="interrupted", turn_at=1.0)
+    other = store_mod.Store(on.home)
+    uncertain = work._app_uncertain
+    sent = []
+
+    def send(_broker, session, text, *_args, **_kwargs):
+        sent.append(session)
+        return "started", session
+
+    def interleave(store, row):
+        monkeypatch.setattr(work, "_app_uncertain", uncertain)
+        work._recover_one(on.home, other, broker_mod.Broker(on.home), snapshot, "continue", None)
+        return uncertain(store, row)
+
+    monkeypatch.setattr(broker_mod.Broker, "send", send)
+    monkeypatch.setattr(work, "_app_uncertain", interleave)
+    body = {"interruption_id": snapshot.interruption_key} if tap == "exact" else {}
+    assert not work.app_act(on.home, "W1", "continue", body)["ok"]
+    assert sent == [snapshot.session_id]
+
+
+def test_restart_claim_checks_hold_even_when_snapshot_predates_it(on, hermes, monkeypatch):
+    start()
+    snapshot = on.update("W1", status="interrupted", turn_at=1.0)
+    held = on.update("W1", continue_unconfirmed=True)
+    assert held.interruption_key == snapshot.interruption_key
+    other = store_mod.Store(on.home)
+    sent = []
+
+    def send(_broker, session, text, *_args, **_kwargs):
+        sent.append(session)
+        return "started", session
+
+    monkeypatch.setattr(broker_mod.Broker, "send", send)
+    work._recover_one(on.home, other, broker_mod.Broker(on.home), snapshot, "continue", None)
+    assert sent == []
+    assert on.get("W1") == held
+
+
+@pytest.mark.parametrize("submitted", [True, False])
+def test_restart_continue_lost_receipt_holds_only_if_sent(on, hermes, monkeypatch, submitted):
+    start()
+    snapshot = on.update("W1", status="interrupted", turn_at=1.0)
+    attempts = []
+
+    def no_receipt(_broker, session, text, *_args, **_kwargs):
+        attempts.append(session)
+        error = broker_mod.BrokerError("No receipt", timed_out=True)
+        error.submitted = submitted
+        raise error
+
+    monkeypatch.setattr(broker_mod.Broker, "send", no_receipt)
+    other = store_mod.Store(on.home)
+    work._recover_one(on.home, other, broker_mod.Broker(on.home), snapshot, "continue", None)
+    current = on.get("W1")
+    assert current.status == "interrupted" and current.continue_unconfirmed is submitted
+    assert bool(work.interrupted_waits(on.home)) is not submitted
+    assert not [row for row in on.outbox_pending() if row["kind"] == "continue"]
+    if submitted:
+        assert work.app_act(on.home, "W1", "continue")["error"] == "maybe_sent"
+        work._recover_one(on.home, other, broker_mod.Broker(on.home), current, "continue", None)
+    assert attempts == [snapshot.session_id]
+
+
+def test_observed_turn_withdraws_held_continue_at_every_commit(on, hermes, monkeypatch):
+    from contextlib import contextmanager
+
+    start()
+    held = on.update("W1", status="interrupted", continue_unconfirmed=True)
+    assert work.interrupted_waits(on.home) == []
+    transaction = store_mod.Store._transaction
+    observed = []
+
+    @contextmanager
+    def observe(store, write):
+        with transaction(store, write) as con:
+            yield con
+        if write and store.path == on.path:
+            observed.append(work.interrupted_waits(on.home))
+
+    monkeypatch.setattr(store_mod.Store, "_transaction", observe)
+    assert work.turn_started(held.session_id)
+    current = on.get("W1")
+    assert current.status == "running" and not current.continue_unconfirmed
+    assert observed and not any(observed)
+
+
 def test_the_outbox_keeps_what_hermes_never_took(home):
     store = store_mod.Store(home)
     sent = store.outbox_add("W1", "send", "s1", "hello")
