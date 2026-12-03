@@ -64,10 +64,15 @@ class Adapter:
 
 
 class KanbanAdapter(Adapter):
-    """Exact board+task, assignee, run and claim. After a normal worker end the question stays
-    eligible only while the task is explicitly waiting (blocked) for the same assignee and run;
-    a reassignment, completion, archive or a newer run invalidates it."""
+    """Exact board + task + claim event + run + assignment, read from the owner's own Kanban DB
+    (read-only). Live: the task is running under the same claim. Waiting (after a normal worker
+    end): the task is ``blocked`` with ``block_kind = needs_input``, its latest run is the pinned
+    run, and the newest lifecycle event is a typed ``blocked`` event of that run's own needs_input
+    kind (no blocker-text parsing). Any reassignment since creation (even a round trip back to the
+    same profile), unblock, completion, archive, reclaim or newer run invalidates it."""
     source_type = "kanban"
+    LIFECYCLE = ("claimed", "blocked", "unblocked", "completed", "archived", "reclaimed", "crashed",
+                 "gave_up", "timed_out", "released", "spawn_failed")
 
     def __init__(self, db: Path, board: str, profile: str) -> None:
         self.db, self.board, self.profile = Path(db), board, profile
@@ -75,34 +80,58 @@ class KanbanAdapter(Adapter):
     def ref(self, source):
         return json.dumps([self.board, str(source["task_id"])])
 
-    def _row(self, source):
+    def _read(self, source):
+        tid = str(source["task_id"])
         with closing(sqlite3.connect(self.db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
             con.row_factory = sqlite3.Row
-            task = con.execute("SELECT * FROM tasks WHERE id = ?", (str(source["task_id"]),)).fetchone()
-            last = con.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (str(source["task_id"]),)).fetchone()[0]
-        return task, last
+            task = con.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+            last = con.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (tid,)).fetchone()[0]
+            assigned = con.execute("SELECT COALESCE(MAX(id), 0) FROM task_events WHERE task_id = ? AND kind = 'assigned'",
+                                   (tid,)).fetchone()[0]
+            marks = ",".join("?" * len(self.LIFECYCLE))
+            newest = con.execute(f"SELECT * FROM task_events WHERE task_id = ? AND kind IN ({marks}) "
+                                 "ORDER BY id DESC LIMIT 1", (tid, *self.LIFECYCLE)).fetchone()
+            claim = con.execute("SELECT * FROM task_events WHERE task_id = ? AND kind = 'claimed' AND run_id = ? "
+                                "ORDER BY id DESC LIMIT 1", (tid, source.get("run_id"))).fetchone()
+        return task, last, assigned, newest, claim
+
+    @staticmethod
+    def _typed_wait(newest, run_id):
+        if newest is None or newest["kind"] != "blocked" or newest["run_id"] != run_id:
+            return False
+        try:
+            return json.loads(newest["payload"] or "{}").get("kind") == "needs_input"
+        except ValueError:
+            return False
 
     def epoch(self, source):
-        task, _ = self._row(source)
+        if str(source.get("board", self.board)) != self.board:
+            raise Refusal("wrong_scope", "different board")
+        task, _, assigned, _, claim = self._read(source)
         if task is None or task["assignee"] != self.profile:
             raise Refusal("wrong_scope", "task is not this profile's")
         if (task["status"] != "running" or task["current_run_id"] != source.get("run_id")
-                or task["claim_lock"] != source.get("claim_lock")):
+                or task["claim_lock"] != source.get("claim_lock") or claim is None):
             raise Refusal("stale_source", "claim is not the live run")
-        return json.dumps([task["assignee"], source["run_id"]])
+        return json.dumps([self.board, task["assignee"], source["run_id"], claim["id"], assigned])
 
     def check(self, source, epoch, *, answering):
-        task, last = self._row(source)
-        assignee, run_id = json.loads(epoch)
-        if task is None or task["assignee"] != assignee or assignee != self.profile:
-            raise Refusal("reassigned", "task owner changed")
-        if source.get("run_id") != run_id:
-            raise Refusal("wrong_scope", "run differs")
+        """``answering`` is kept for the old call shape: it means a typed wait is acceptable. Every
+        read (create, feed, list, reply, consume) of a Kanban question accepts live or typed wait."""
+        board, assignee, run_id, claim_id, assigned_at = json.loads(epoch)
+        task, last, assigned, newest, claim = self._read(source)
+        if task is None or board != self.board or str(source.get("board", board)) != board:
+            raise Refusal("wrong_scope", "board or task differs")
+        if task["assignee"] != assignee or assignee != self.profile or assigned != assigned_at:
+            raise Refusal("reassigned", "task owner changed since the question was asked")
+        if source.get("run_id") != run_id or claim is None or claim["id"] != claim_id:
+            raise Refusal("wrong_scope", "run or claim event differs")
         live = (task["status"] == "running" and task["current_run_id"] == run_id
                 and task["claim_lock"] == source.get("claim_lock"))
-        waiting = answering and task["status"] == "blocked" and last == run_id
+        waiting = (task["status"] == "blocked" and task["block_kind"] == "needs_input"
+                   and task["current_run_id"] is None and last == run_id and self._typed_wait(newest, run_id))
         if not (live or waiting):
-            raise Refusal("stale_source", f"task is {task['status']}")
+            raise Refusal("stale_source", f"task is {task['status']}" + ("" if task["status"] != "blocked" else " without a typed needs_input wait"))
 
 
 class CronAdapter(Adapter):

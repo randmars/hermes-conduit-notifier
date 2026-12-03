@@ -535,6 +535,14 @@ _open_kept: "OrderedDict[str, tuple[tuple, float, list[dict]]]" = OrderedDict()
 _open_lock = threading.Lock()
 
 
+def _live_headless(store, rows) -> bool:
+    """Cached rows are not reused when a configured ingress must re-read a source."""
+    if not any(row.get("source") in ("headless", "headless_free") for row in rows):
+        return False
+    from . import headless_ingress
+    return headless_ingress.for_home(store.home) is not None
+
+
 def open_questions(store: work_store.Store) -> list[dict]:
     """The questions still waiting on the user, oldest first. One whose
     workstreams have all been resolved since is withdrawn first: nothing is
@@ -547,7 +555,8 @@ def open_questions(store: work_store.Store) -> list[dict]:
     if stamp is not None:
         with _open_lock:
             known = _open_kept.get(key)
-            if known is not None and known[0] == stamp and (not any(row.get("chat") for row in known[2]) or known[1] > now):
+            if known is not None and known[0] == stamp and (not _live_headless(store, known[2])
+                                                    and (not any(row.get("chat") for row in known[2]) or known[1] > now)):
                 _open_kept.move_to_end(key)
                 return [dict(row) for row in known[2]]
     found = _open_questions(store)
@@ -601,6 +610,16 @@ def current_questions(store: work_store.Store, rows: list[dict], closed: dict[st
         # Work that was already closed when asked still has a decision to make.
         if refs and all(ref not in closed or closed[ref] > row["created_at"] for ref in refs):
             gone.add(row["id"])
+    if any(row.get("source") in ("headless", "headless_free") for row in rows):
+        # The source (Kanban claim/owner/typed wait, cron fire, Macro admission) is re-read on every
+        # native feed read: a question whose source moved on is revoked here, not at reply only.
+        from . import headless_ingress
+        ingress = headless_ingress.for_home(store.home)
+        for row in rows:
+            if row.get("source") in headless_ingress.SOURCES and row["id"] not in gone:
+                if (ingress is not None and getattr(ingress, "adapters", None)
+                        and ingress.revoke_if_stale(row.get("source_id", "")) is not None):
+                    gone.add(row["id"])
     if gone:
         store.proposals_withdraw(sorted(gone))
     return [row for row in rows if row["id"] not in gone]

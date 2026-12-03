@@ -12,10 +12,51 @@ from test_work import ROOT, _load, home, hermes, on, work, store_mod  # noqa: F4
 hi = _load("conduit_push.headless_ingress", ROOT / "headless_ingress.py")
 coord = __import__("sys").modules["conduit_push.work_coord"]
 
+env_tid = [""]
 PROD = {"kanban": {"lin": ["reversible_question"]}, "cron": {"digest": ["reversible_question"]},
         "macro_acp": {"macro": ["reversible_question"]}, "other": {"x": ["reversible_question"]}}
-TASKS = ("CREATE TABLE tasks (id TEXT PRIMARY KEY, assignee TEXT, status TEXT, current_run_id INTEGER, claim_lock TEXT);"
-         "CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT);")
+import os
+import pathlib
+import subprocess
+import sys
+
+AGENT = pathlib.Path.home() / ".hermes" / "hermes-agent"
+if not (AGENT / "hermes_cli" / "kanban_db.py").exists():
+    pytest.skip("Hermes kanban_db source not present", allow_module_level=True)
+_RUN = """
+import sys, json
+sys.path.insert(0, %r)
+import hermes_cli.kanban_db as k
+from hermes_cli.kanban_db_connect import connect, init_db
+import pathlib
+db, op, args = pathlib.Path(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3])
+init_db(db) if op == "init" else None
+c = connect(db)
+if op == "create": print(json.dumps(k.create_task(c, title="t", assignee=args[0])))
+elif op == "claim":
+    t = k.claim_task(c, args[0], claimer=args[1]); print(json.dumps([t.current_run_id, t.claim_lock]))
+elif op == "block": print(json.dumps(k.block_task(c, args[0], reason="q", kind=args[1], expected_run_id=args[2])))
+elif op == "unblock": print(json.dumps(k.unblock_task(c, args[0])))
+elif op == "assign": print(json.dumps(k.assign_task(c, args[0], args[1])))
+"""
+
+
+class kdb:  # noqa: N801 - the producer's own Kanban functions, run in the real hermes source
+    @staticmethod
+    def _go(db, op, *args):
+        env = dict(os.environ, HERMES_HOME=str(pathlib.Path(db).parent / "kh"))
+        out = subprocess.run([sys.executable, "-I", "-c", _RUN % str(AGENT), str(db), op, json.dumps(args)],
+                             capture_output=True, text=True, env=env, cwd=str(pathlib.Path(db).parent))
+        assert out.returncode == 0, out.stderr[-800:]
+        return json.loads(out.stdout.strip().splitlines()[-1]) if out.stdout.strip() else None
+
+    create_task = staticmethod(lambda db, a: kdb._go(db, "create", a))
+    claim_task = staticmethod(lambda db, t, who: kdb._go(db, "claim", t, who))
+    block_task = staticmethod(lambda db, t, kind, run: kdb._go(db, "block", t, kind, run))
+    unblock_task = staticmethod(lambda db, t: kdb._go(db, "unblock", t))
+    assign_task = staticmethod(lambda db, t, p: kdb._go(db, "assign", t, p))
+
+
 EXEC = "CREATE TABLE executions (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, status TEXT NOT NULL);"
 ADM = ("CREATE TABLE session_admissions (seq INTEGER PRIMARY KEY AUTOINCREMENT, admission_id TEXT UNIQUE, "
        "target_session_id TEXT, status TEXT);")
@@ -25,7 +66,8 @@ ADM = ("CREATE TABLE session_admissions (seq INTEGER PRIMARY KEY AUTOINCREMENT, 
 def env(home, tmp_path, hermes):
     home.mkdir(parents=True, exist_ok=True)
     kb, ex, st = tmp_path / "kanban.db", tmp_path / "executions.db", tmp_path / "state.db"
-    for path, ddl in ((kb, TASKS), (ex, EXEC), (st, ADM)):
+    kdb._go(kb, "init")
+    for path, ddl in ((ex, EXEC), (st, ADM)):
         con = sqlite3.connect(path)
         con.executescript(ddl)
         con.commit()
@@ -37,8 +79,9 @@ def env(home, tmp_path, hermes):
         "kanban": {"db": str(kb), "assignee": "default"}, "cron": {"jobs": str(jobs), "executions": str(ex)},
         "macro_acp": {"bindings": str(bind), "state_db": str(st), "profile": str(home.resolve())}, "producers": PROD}))
     q = lambda p, sql, *a: (lambda c: (c.execute(sql, a), c.commit(), c.close()))(sqlite3.connect(p))
-    q(kb, "INSERT INTO tasks VALUES ('t1','default','running',1,'lock')")
-    q(kb, "INSERT INTO task_runs VALUES (1,'t1')")
+    tid = kdb.create_task(kb, "default")
+    env_tid[0] = tid
+    assert kdb.claim_task(kb, tid, "lock") == [1, "lock"]
     q(ex, "INSERT INTO executions VALUES ('E1','J1','running')")
     q(st, "INSERT INTO session_admissions (admission_id, target_session_id, status) VALUES ('A1','S1','started')")
     store = store_mod.Store(home)
@@ -46,13 +89,13 @@ def env(home, tmp_path, hermes):
     class E:  # noqa: N801
         pass
     e = E()
-    e.home, e.store, e.kb, e.ex, e.st, e.jobs, e.bind, e.q = home, store, kb, ex, st, jobs, bind, q
+    e.tid, e.home, e.store, e.kb, e.ex, e.st, e.jobs, e.bind, e.q = tid, home, store, kb, ex, st, jobs, bind, q
     e.ing = hi.for_home(home)
     return e
 
 
 def pay(kind, **over):
-    src = {"kanban": {"task_id": "t1", "run_id": 1, "claim_lock": "lock"},
+    src = {"kanban": {"task_id": env_tid[0], "run_id": 1, "claim_lock": "lock"},
            "cron": {"job_id": "J1", "execution_id": "E1"},
            "macro_acp": {"session_id": "S1", "admission_id": "A1"}}[kind]
     base = {"producer": {"kanban": "lin", "cron": "digest", "macro_acp": "macro"}[kind], "action_class": "reversible_question",
@@ -143,48 +186,110 @@ def test_producer_registered_for_another_source_is_refused(env):
     assert env.ing.create(pay("cron", producer="lin"))["error"] == "unregistered_producer"
 
 
+def _block(env, run=1, kind="needs_input"):
+    assert kdb.block_task(env.kb, env.tid, kind, run)
+
+
+def _sql(env, sql, *a):
+    env.q(env.kb, sql, *a)
+
+
 def test_kanban_wrong_claim_assignee_stale_and_unbound_refuse(env):
     bad = pay("kanban")
-    bad["source"] = {"task_id": "t1", "run_id": 1, "claim_lock": "other"}
+    bad["source"] = {"task_id": env.tid, "run_id": 1, "claim_lock": "other"}
     assert env.ing.create(bad)["error"] == "stale_source"
     bad["source"] = {"task_id": "nope", "run_id": 1, "claim_lock": "lock"}
     assert env.ing.create(bad)["error"] == "wrong_scope"
-    env.q(env.kb, "UPDATE tasks SET assignee='thot'")
+    _sql(env, "UPDATE tasks SET assignee='thot'")
     assert env.ing.create(pay("kanban"))["error"] == "wrong_scope"
-    env.q(env.kb, "UPDATE tasks SET assignee='default', status='done'")
+    _sql(env, "UPDATE tasks SET assignee='default', status='done'")
     assert env.ing.create(pay("kanban"))["error"] == "stale_source"
     assert n_props(env) == 0
 
 
+def test_exact_block_1_typed_wait_survives_feed_readback_and_list(env):
+    out = env.ing.create(pay("kanban"))
+    _block(env)
+    read = env.ing.feed_readback(out["key"], pay("kanban")["source"])
+    assert read["ok"] and read["id"] == out["id"], read
+    assert out["id"] in {c["id"] for c in feed(env)}
+    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})["ok"]
+    assert env.ing.consume(out["key"], pay("kanban")["source"])["answer"] == "Tonight"
+
+
+def test_exact_block_2_reassign_after_create_leaves_native_list(env):
+    out = env.ing.create(pay("kanban"))
+    _block(env)
+    assert kdb.assign_task(env.kb, env.tid, "thot")
+    assert out["id"] not in {c["id"] for c in feed(env)}
+    assert env.store.proposal(out["id"])["status"] == "withdrawn"
+    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})["error"] == "not_now"
+
+
+def test_exact_block_2b_round_trip_reassignment_is_still_refused(env):
+    out = env.ing.create(pay("kanban"))
+    _block(env)
+    kdb.assign_task(env.kb, env.tid, "thot")
+    kdb.assign_task(env.kb, env.tid, "default")
+    assert out["id"] not in {c["id"] for c in feed(env)}
+    assert env.ing.create(pay("kanban"))["error"] in ("withdrawn", "stale_source") and n_props(env) == 0
+
+
+def test_exact_block_3_untyped_block_cannot_be_answered_or_listed(env):
+    out = env.ing.create(pay("kanban"))
+    _sql(env, "UPDATE tasks SET status='blocked', current_run_id=NULL, claim_lock=NULL")
+    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tomorrow"})["error"] in ("stale_source", "not_now")
+    assert out["id"] not in {c["id"] for c in feed(env)}
+
+
+def test_exact_block_3b_block_kind_without_matching_event_is_refused(env):
+    out = env.ing.create(pay("kanban"))
+    _sql(env, "UPDATE tasks SET status='blocked', block_kind='needs_input', current_run_id=NULL, claim_lock=NULL")
+    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tomorrow"})["ok"] is False
+
+
+def test_exact_block_non_needs_input_kind_refused(env):
+    out = env.ing.create(pay("kanban"))
+    _block(env, kind="capability")
+    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tomorrow"})["ok"] is False
+
+
+def test_exact_block_replaced_reblocked_and_unblocked_refuse(env):
+    out = env.ing.create(pay("kanban"))
+    _block(env)
+    assert kdb.unblock_task(env.kb, env.tid)
+    assert env.ing.feed_readback(out["key"], pay("kanban")["source"])["ok"] is False
+    assert env.store.proposal(out["id"])["status"] == "withdrawn"
+
+
+def test_exact_block_newer_run_and_wrong_board_refuse(env):
+    out = env.ing.create(pay("kanban"))
+    _block(env)
+    kdb.unblock_task(env.kb, env.tid)
+    kdb.claim_task(env.kb, env.tid, "lock2")
+    _block(env, run=2)  # a re-block of a newer run is a different question
+    assert env.ing.consume(out["key"], pay("kanban")["source"])["ok"] is False
+    wrong = pay("kanban")
+    wrong["source"] = dict(wrong["source"], board="other")
+    assert env.ing.create(wrong)["error"] == "wrong_scope"
+
+
 def test_kanban_reassigned_between_publish_and_answer_refuses_before_commit(env):
     out = env.ing.create(pay("kanban"))
-    env.q(env.kb, "UPDATE tasks SET assignee='thot'")
+    _sql(env, "UPDATE tasks SET assignee='thot'")
     assert env.ing.feed_readback(out["key"], pay("kanban")["source"])["error"] == "reassigned"
     assert feed(env) == [] or all(c["id"] != out["id"] for c in feed(env) if c["status"] == "open")
     assert work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})["error"] in ("not_now", "unknown_choice")
     assert env.ing.consume(out["key"], pay("kanban")["source"])["error"] == "reassigned"
-    # a new owner's replay does not reopen: the key stays withdrawn
-    env.q(env.kb, "UPDATE tasks SET assignee='default'")
+    _sql(env, "UPDATE tasks SET assignee='default'")
     assert env.ing.create(pay("kanban"))["error"] == "withdrawn" and n_props(env) == 0
-
-
-def test_kanban_waiting_blocked_same_run_can_be_answered_but_newer_run_cannot(env):
-    out = env.ing.create(pay("kanban"))
-    env.q(env.kb, "UPDATE tasks SET status='blocked', claim_lock=NULL")  # worker ended, explicit waiting state
-    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})["ok"]
-    assert env.ing.consume(out["key"], pay("kanban")["source"])["answer"] == "Tonight"
-    out2 = env.ing.create(pay("kanban", question_id="q2"))
-    assert out2["error"] == "stale_source"  # no live claim: cannot create from a waiting task
-    env.q(env.kb, "UPDATE tasks SET status='running', claim_lock='lock', current_run_id=2")
-    env.q(env.kb, "INSERT INTO task_runs VALUES (2,'t1')")
-    assert env.ing.consume(out["key"], pay("kanban")["source"])["error"] == "stale_source"
 
 
 def test_kanban_newer_run_invalidates_unanswered_question(env):
     out = env.ing.create(pay("kanban"))
-    env.q(env.kb, "UPDATE tasks SET current_run_id=2")
-    env.q(env.kb, "INSERT INTO task_runs VALUES (2,'t1')")
-    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})["error"] == "stale_source"
+    _sql(env, "UPDATE tasks SET current_run_id=2")
+    _sql(env, "INSERT INTO task_runs (id, task_id, status, started_at) VALUES (2, ?, 'running', 1)", env.tid)
+    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})["error"] in ("stale_source", "not_now")
     assert env.store.proposal(out["id"])["status"] == "withdrawn"
 
 
@@ -200,14 +305,14 @@ def test_cron_disabled_job_independent_fire_and_wrong_job(env):
     bad["source"] = {"job_id": "J1", "execution_id": "E3"}
     assert env.ing.create(bad)["error"] == "wrong_scope"
     env.jobs.write_text(json.dumps({"jobs": [{"id": "J1", "enabled": False}]}))
-    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})["error"] == "stale_source"
+    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})["error"] in ("stale_source", "not_now")
     assert env.ing.create(pay("cron", question_id="q9"))["error"] == "stale_source"
 
 
 def test_cron_fire_cancelled_refuses_answer(env):
     out = env.ing.create(pay("cron"))
     env.q(env.ex, "UPDATE executions SET status='cancelled' WHERE id='E1'")
-    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})["error"] == "stale_source"
+    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})["error"] in ("stale_source", "not_now")
 
 
 def test_macro_unbound_replaced_admission_and_other_profile(env):
@@ -217,7 +322,7 @@ def test_macro_unbound_replaced_admission_and_other_profile(env):
     out = env.ing.create(pay("macro_acp"))
     assert out["ok"]
     env.q(env.st, "INSERT INTO session_admissions (admission_id, target_session_id, status) VALUES ('A2','S1','started')")
-    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})["error"] == "stale_source"
+    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})["error"] in ("stale_source", "not_now")
     assert env.ing.create(pay("macro_acp", question_id="q5"))["error"] == "stale_source"
     assert env.ing.create(pay("macro_acp", question_id="q6", source={"session_id": "S1", "admission_id": "A2"}))["ok"]
 
