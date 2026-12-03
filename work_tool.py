@@ -52,7 +52,6 @@ from __future__ import annotations
 from collections import OrderedDict
 import contextlib
 from copy import deepcopy
-import hashlib
 import itertools
 import json
 import logging
@@ -2422,7 +2421,7 @@ def _with_unsent_brief(store: work_store.Store, work: work_store.Work, words: st
 
 def _deliver(store: work_store.Store, broker: work_broker.Broker, work: work_store.Work, words: str, how: str,
              kind: str = "send", answer: str = "", since: Optional[float] = None, own: bool = False,
-             said: str = "") -> dict:
+             said: str = "", exact_interruption: bool = False) -> dict:
     """Words into a workstream, through the outbox: running work takes them
     as ``how`` says, idle work starts a turn with them (a slot allowing).
     ``answer``: the user's own answer, when the words carry one; a
@@ -2436,6 +2435,13 @@ def _deliver(store: work_store.Store, broker: work_broker.Broker, work: work_sto
         return {"ok": True, "ref": work.ref, "title": work.title, "outcome": "answered",
                 "note": f"{work.ref} was waiting on the user's answer to its question: this answered it, "
                         "and it carries on."}
+    if exact_interruption and not store.reopen(work.ref, running_limit=store.max_running(), interruption=work):
+        current = store.get(work.ref)
+        if (current is None or not _can_continue_interruption(current)
+                or current.session_id != work.session_id or current.interruption_key != work.interruption_key):
+            return _stale_interruption(work)
+        return {"ok": False, "ref": work.ref, "error": "busy",
+                "note": "This bot is at its running workstream limit. Try again when a slot opens."}
     store.set_meta(_STOPPED_START + work.ref, "")  # sent words start it again
     with _wake_lock:
         _stopped_agents.pop((str(home), work.ref), None)
@@ -2443,7 +2449,9 @@ def _deliver(store: work_store.Store, broker: work_broker.Broker, work: work_sto
     # Marked running first: a turn that ends before the send returns then
     # settles the row, and nothing after the send puts it back. Idle work
     # takes a slot under the bot's limit, as a start does.
-    if work.status in _RUNNING_STATES:
+    if exact_interruption:
+        pass  # already claimed transactionally above
+    elif work.status in _RUNNING_STATES:
         store.update(work.ref, closed_at=0.0, resolved_by="", error="")
     elif not store.reopen(work.ref, running_limit=store.max_running()):
         store.outbox_done(item, "refused")
@@ -4936,7 +4944,7 @@ def _turn_finished(session_id: Any, *, failed: bool, interrupted: bool) -> bool:
         with _wake_lock:
             began = _turn_began.pop(_began_key(home, work.ref), None)
         _notice_user_words(home, store, work, began)
-        store.update(work.ref, status="interrupted", last_result=text, only_if=_SETTLES)
+        store.update(work.ref, status="interrupted", last_result=text, interruption_manual=True, only_if=_SETTLES)
         return True
     with _wake_lock:
         began = _turn_began.pop(_began_key(home, work.ref), None)
@@ -5714,6 +5722,41 @@ def app_list(home: Path, *, resolved: bool = False, before: Optional[float] = No
     return deepcopy(out) if not resolved else out
 
 
+def _can_continue_interruption(work: work_store.Work) -> bool:
+    return (work.kind == "workstream" and work.status == "interrupted" and not work.interruption_manual
+            and not work.closed_at and bool(work.session_id))
+
+
+def _stale_interruption(work: work_store.Work) -> dict:
+    return {"ok": False, "ref": work.ref, "error": "invalid",
+            "note": f"{work.ref}'s interruption is no longer resumable."}
+
+
+def interrupted_waits(home: Path, *, _snapshot: Optional[work_store.Store] = None) -> list[dict]:
+    """Read interrupted workstreams that still offer Continue.
+
+    This deliberately bypasses ``app_list``: a waiting-list read must not
+    sweep, recover, replay, or mutate the profile or its filesystem.
+    """
+    home = Path(home)
+    if _snapshot is None:
+        if not work_store.exists(home):
+            return []
+        with work_store.Store(home).read_snapshot() as snapshot:
+            return interrupted_waits(home, _snapshot=snapshot)
+    if _snapshot.home != home or _snapshot.policy() == "off":
+        return []
+    rows = []
+    for work in _snapshot.open_interruptions():
+        if (not _can_continue_interruption(work)
+                or "continue" not in _app_actions(work, _app_uncertain(_snapshot, work))):
+            continue
+        rows.append({"id": work.interruption_key, "kind": "interrupted",
+                     "session_ids": [work.session_id], "title": work.title,
+                     "at": work.updated_at, "work_ref": work.ref})
+    return rows
+
+
 def _panel_data(store: work_store.Store, *, resolved: bool, before: Optional[float]) -> dict:
     """Read the registry in one transaction, without holding a slot for live RPCs."""
     with store.read_snapshot() as db:
@@ -6091,6 +6134,12 @@ def _app_act(store: work_store.Store, broker: work_broker.Broker, ref: str, acti
         return {"ok": False, "error": "no_such_work", "note": "That isn't one of this bot's workstreams."}
     if action in APP_APPROVAL:
         return _app_answer_approval(store, broker, work, action, body)
+    exact_interruption = action == "continue" and "interruption_id" in body
+    if exact_interruption:
+        interruption_id = body.get("interruption_id")
+        if (not isinstance(interruption_id, str) or not interruption_id
+                or not _can_continue_interruption(work) or interruption_id != work.interruption_key):
+            return _stale_interruption(work)
     uncertain = _app_uncertain(store, work)
     allowed = _app_actions(work, uncertain)
     if action not in allowed:
@@ -6145,7 +6194,7 @@ def _app_act(store: work_store.Store, broker: work_broker.Broker, ref: str, acti
             words = APP_CONTINUE_UNCERTAIN.format(step=step or "a step") if uncertain else APP_CONTINUE
             how = "after"
         answer = _deliver(store, broker, work, words, how, kind="user_send",
-                          answer=words if action == "send" else "")
+                          answer=words if action == "send" else "", exact_interruption=exact_interruption)
         if answer.get("ok") and action in ("check", "continue"):
             store.set_meta(_CHECK + work.ref, "")
     now = store.get(work.ref)

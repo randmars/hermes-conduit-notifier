@@ -318,6 +318,72 @@ def test_a_restart_marks_running_work_interrupted(home):
     assert store.get("W1").status == "running"
 
 
+def test_interrupted_waits_is_read_only_scoped_and_excludes_non_resumable_work(home, monkeypatch):
+    first = store_mod.Store(home)
+    resumable = first.add("workstream", title="Verbatim title", session_id="session-a", status="running")
+    first.update(resumable.ref, status="interrupted")
+    stopped = first.add("workstream", title="Stopped", session_id="session-b", status="stopped")
+    resolved = first.add("workstream", title="Resolved", session_id="session-c", status="interrupted")
+    first.update(resolved.ref, closed_at=1.0)
+    first.add("ask_out", title="Other kind", session_id="session-d", status="waiting")
+    other_home = home / "other"
+    other = store_mod.Store(other_home)
+    other_work = other.add("workstream", title="Other profile", session_id="other-session", status="running")
+    other.update(other_work.ref, status="interrupted")
+    before = first.get(resumable.ref).interruption_id
+    monkeypatch.setattr(work, "_sweep", lambda *args: (_ for _ in ()).throw(AssertionError("swept")))
+
+    listed = work.interrupted_waits(home)
+    assert listed == [{"id": before, "kind": "interrupted", "session_ids": ["session-a"],
+                       "title": "Verbatim title", "at": first.get(resumable.ref).updated_at,
+                       "work_ref": resumable.ref}]
+    assert work.interrupted_waits(other_home)[0]["work_ref"] == other_work.ref
+    assert first.get(resumable.ref).interruption_id == before
+
+
+def test_continue_wait_id_is_one_shot_and_reinterruption_gets_a_new_id(on, hermes):
+    start()
+    on.update("W1", status="interrupted")
+    interruption_id = work.interrupted_waits(on.home)[0]["id"]
+    assert work.app_act(on.home, "W1", "continue", {"interruption_id": interruption_id})["ok"]
+    assert work.app_act(on.home, "W1", "continue", {"interruption_id": interruption_id})["error"] == "invalid"
+    on.update("W1", status="interrupted")
+    newer = work.interrupted_waits(on.home)[0]["id"]
+    assert newer != interruption_id
+    assert work.app_act(on.home, "W1", "continue", {"interruption_id": interruption_id})["error"] == "invalid"
+    assert work.app_act(on.home, "W1", "continue", {"interruption_id": 3})["error"] == "invalid"
+    assert work.app_act(on.home, "W1", "continue")["ok"]  # older Work panel clients
+
+
+def test_interruption_from_before_the_schema_change_can_continue_without_read_migration(on, hermes):
+    import sqlite3
+
+    start()
+    on.update("W1", status="interrupted")
+    with sqlite3.connect(on.path) as connection:
+        connection.execute("ALTER TABLE work DROP COLUMN interruption_id")
+        connection.execute("ALTER TABLE work DROP COLUMN interruption_manual")
+    before = on.path.read_bytes()
+    rows = work.interrupted_waits(on.home)
+    assert rows and rows[0]["id"].startswith("iw_")
+    assert work.interrupted_waits(on.home) == rows
+    assert on.path.read_bytes() == before
+    assert work.app_act(on.home, "W1", "continue", {"interruption_id": rows[0]["id"]})["ok"]
+
+
+def test_stale_snapshot_cannot_dispatch_after_another_claim(on, hermes):
+    start()
+    snapshot = on.update("W1", status="interrupted")
+    other = store_mod.Store(on.home)
+    assert other.reopen("W1", running_limit=on.max_running(), interruption=snapshot)
+    newer = other.update("W1", status="interrupted")
+    assert newer.interruption_key != snapshot.interruption_key
+    # Model the other process winning after the in-process app check.
+    refusal = work._deliver(on, None, snapshot, "continue", "after", exact_interruption=True)
+    assert refusal["error"] == "invalid"
+    assert on.get("W1") == newer
+
+
 def test_the_outbox_keeps_what_hermes_never_took(home):
     store = store_mod.Store(home)
     sent = store.outbox_add("W1", "send", "s1", "hello")
@@ -5033,6 +5099,7 @@ def test_a_users_stop_still_leaves_the_work_interrupted(on, hermes, monkeypatch)
     work.turn_started(WORKER_1)
     work.turn_finished(WORKER_1, failed=False, interrupted=True)
     assert on.get("W1").status == "interrupted"
+    assert work.interrupted_waits(on.home) == []  # a manual stop isn't a new prompt
 
 
 def test_a_workstream_cant_save_to_the_bots_memory(on, hermes):
@@ -5639,6 +5706,12 @@ def test_the_work_routes_answer_for_the_named_bot(on, hermes, monkeypatch):
     assert listed.json()["ok"] and listed.json()["work"][0]["ref"] == "W1"
     sent = client.post("/api/plugins/conduit_push/workstreams/W1/send", json={"text": "Also the logs."})
     assert sent.status_code == 200 and sent.json()["outcome"] in ("started", "redirected", "steered", "queued")
+    on.update("W1", status="interrupted")
+    identity = work.interrupted_waits(on.home)[0]["id"]
+    path = "/api/plugins/conduit_push/workstreams/W1/continue"
+    assert client.post(path, json={"interruption_id": identity}).json()["ok"]
+    stale = client.post(path, json={"interruption_id": identity})
+    assert stale.status_code == 400 and stale.json()["code"] == "invalid"
     refused = client.post("/api/plugins/conduit_push/workstreams/W7/stop", json={})
     assert refused.status_code == 404 and refused.json()["code"] == "no_such_work"
     assert client.post("/api/plugins/conduit_push/workstreams/W1/send", content=b"[1]").status_code == 400
