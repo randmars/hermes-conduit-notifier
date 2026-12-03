@@ -6,7 +6,7 @@ from test_work import ROOT
 from test_work_coord import BOT_CHAT, OTHER_CHAT, _chat_db, asked, call, hermes, home, on, work
 
 
-@pytest.mark.parametrize(('choices', 'text'), [(['Yes', 'No'], 'Wait, then ask me again.\nKeep  this spacing.'), ([], 'approved'), ([], 'declined')])
+@pytest.mark.parametrize(('choices', 'text'), [(['Yes', 'No'], 'Wait, then ask me again.\nKeep  this spacing.'), (['Yes', 'No'], 'Yes'), ([], 'approved'), ([], 'declined')])
 def test_card_text_reply_closes_only_that_proposal_and_wakes_its_chat(on, hermes, home, monkeypatch, choices, text):
     monkeypatch.setattr(work, 'WAKE_BATCH_S', 3600.0)
     asked(home)
