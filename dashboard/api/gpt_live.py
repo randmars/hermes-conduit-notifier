@@ -195,11 +195,38 @@ def _gpt_live_model_voice(live: Dict[str, Any]) -> tuple:
             str(live.get("subscription_voice") or "").strip() or GPT_LIVE_DEFAULT_VOICE)
 
 
+# What the voice may say on its own. A realtime model waiting on a slow
+# delegation fills the gap: in a guided review it announced made-up items
+# ("a WhatsApp from Arianna Corrison") and answered follow-ups about them
+# while Hermes was still fetching the real one. The persona's "do not guess
+# the result while waiting" is only in the session's instructions, which
+# gpt-live-1-codex never reads (notifier#719), so on the subscription path
+# this policy also goes in as the last seeded developer item (_seeded_items).
+GPT_LIVE_FACTS_POLICY = (
+    "[Facts policy from the user's Hermes host. It takes precedence over any other guidance in these "
+    "instructions or this call's context, the persona's and the app's included. You know nothing about "
+    "the user's messages, emails, chats, review items, tasks, files, accounts or work except what Hermes "
+    "or Conduit told you on this call. Never say a name, sender, company, subject, message content, "
+    "count, date, recommendation or result that did not come from Hermes or Conduit on this call, never "
+    "make up an example, and never present a guess as fact. While a delegation is still running, say at "
+    "most a short neutral line that you're still on it, with no names or details, or stay quiet: never "
+    "announce the next item, describe what it will be, or answer a question about it before its result "
+    "arrives; if asked, say it isn't back yet. When the result arrives, say what it says and nothing it "
+    "doesn't. Let the user finish speaking before you reply: a pause mid-sentence is not the end of "
+    "their turn. When the user approves, denies or answers something, never say it went through, was "
+    "sent, was approved or is done until Conduit's reply to that delegation says it went through; until "
+    "then say only that you're passing it on. If the reply says it didn't go through, tell the user so "
+    "plainly and that they can answer it in the chat. Never end the call, say goodbye or delegate the "
+    "end of the call while an approval or answer is still on its way: wait for its result first.]"
+)
+
+
 def _gpt_live_instructions(live: Dict[str, Any]) -> str:
     try:
         from tools.voice_live import LIVE_PERSONA as persona
     except ImportError:
         persona = GPT_LIVE_PERSONA
+    persona = f"{persona}\n\n{GPT_LIVE_FACTS_POLICY}"
     extra = str(live.get("instructions") or "").strip()
     return f"{persona}\n\n{extra}" if extra else persona
 
@@ -738,7 +765,7 @@ def _clip_block(briefing: str, tag: str, over_bytes: int) -> tuple:
     return briefing[:start + len(opening)] + kept + _CLIP_MARKER + briefing[end:], True
 
 
-def _seeded_items(history: Optional[list], briefing: Optional[str]) -> tuple:
+def _seeded_items(history: Optional[list], briefing: Optional[str], *, facts_policy: bool = True) -> tuple:
     """(the session's seeded items, whether the briefing is in them, whether it
     was clipped), within CODEX_ITEMS_BUDGET_TOKENS.
 
@@ -748,26 +775,35 @@ def _seeded_items(history: Optional[list], briefing: Optional[str]) -> tuple:
     then the persona, so Conduit's rules, the call's own blocks and the
     language rule always go whole. A briefing whose rules alone don't fit is
     left out (and reported so), and Conduit sends it as context instead, as
-    it does for any host that doesn't take one."""
+    it does for any host that doesn't take one.
+
+    The host's facts policy always goes last, as a developer message of its
+    own after the history, so it has the last word over the briefing and the
+    persona (the model never reads the session's instructions). Codex's GA
+    endpoint passes facts_policy=False: it gets the history alone, as before."""
+    policy = [_briefing_item(GPT_LIVE_FACTS_POLICY)] if facts_policy else []
     kept: list = []
-    history_room = CODEX_HISTORY_MAX_TOKENS if briefing else CODEX_ITEMS_BUDGET_TOKENS
     for item in reversed(history or []):
-        if _estimated_tokens([item, *kept]) > history_room:
+        if briefing:
+            fits = _estimated_tokens([item, *kept]) <= CODEX_HISTORY_MAX_TOKENS
+        else:
+            fits = _estimated_tokens([item, *kept, *policy]) <= CODEX_ITEMS_BUDGET_TOKENS
+        if not fits:
             break
         kept.insert(0, item)
     if not briefing:
-        return kept, False, False
+        return [*kept, *policy], False, False
     text, clipped = briefing, False
     for tag in ("hermes_memory", "hermes_persona"):
         while True:
-            over = _estimated_tokens([_briefing_item(text), *kept]) - CODEX_ITEMS_BUDGET_TOKENS
+            over = _estimated_tokens([_briefing_item(text), *kept, *policy]) - CODEX_ITEMS_BUDGET_TOKENS
             if over <= 0:
-                return [_briefing_item(text), *kept], True, clipped
+                return [_briefing_item(text), *kept, *policy], True, clipped
             text, changed = _clip_block(text, tag, over * 4)
             if not changed:
                 break
             clipped = True
-    return kept, False, False
+    return [*kept, *policy], False, False
 
 
 def _items_carry_briefing(config: Any, briefing: Optional[str]) -> bool:
@@ -875,7 +911,7 @@ def create_gpt_live_session(
     # Codex's GA endpoint drops the request's instructions, and whether it reads seeded items
     # is unverified, so it gets the history alone: Conduit appends the briefing as
     # instructions once the call starts (Conduit issue 2236).
-    ga_config = gpt_live_ga_session_config(_seeded_items(history, None)[0] or None, live)
+    ga_config = gpt_live_ga_session_config(_seeded_items(history, None, facts_policy=False)[0] or None, live)
     result = _plugin_gpt_live_session(sdp, config, post or _post_sdp, ga_config)
     if result.get("events") == "ga":
         return {**result, "source": "plugin", "voice": applied_voice,

@@ -12,11 +12,11 @@ processes that share only this profile's home, so the queue is files under
   computer. ``.claimed`` once the computer took it.
 - ``results/<id>.json``: the computer's answer, read once by the waiting tool.
 - ``grants.json``: which chat each computer let in, and when it was last used.
-  A computer is driven by one chat at a time: the user allows a chat once
-  (Eric 2026-11-27: ask once per chat, on the computer or the phone), and
-  allowing another chat takes it over. Stop forgets the grant, so the next
-  action asks again, and notes when (``stopped``), so the computer's bar goes
-  when Stop was pressed elsewhere.
+  Stop forgets the grant and records when (``stopped``), so the computer's
+  bar goes when Stop was pressed elsewhere.
+- ``control/<computer>.json`` in the installation home: which profile/chat
+  last acted with consent, and the one pending request, if any. This is a
+  scheduling lock; consent and request contents stay in their own profile.
 
 Nothing here holds what was typed or seen beyond the one round trip: the
 request and result files are removed when the tool reads the answer (an
@@ -36,7 +36,7 @@ import re
 import secrets
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -76,6 +76,15 @@ class PcControlError(Exception):
         self.status = status
 
 
+class PcControlBusy(Exception):
+    """Another action or chat has the computer reserved."""
+
+
+class PcControlStopped(Exception):
+    """The user stopped a reserved action before it reached the queue."""
+
+
+
 def clean_id(value: Any, what: str = "id") -> str:
     if not isinstance(value, str) or not ID_RE.match(value):
         raise PcControlError(400, f"{what} must be 8 to 64 letters, digits, - or _")
@@ -89,8 +98,66 @@ def clean_name(value: Any) -> str:
 
 class PcControlStore:
     def __init__(self, home: Path | str, clock: Callable[[], float] = time.time) -> None:
-        self.root = Path(home) / DIR
+        home = Path(home)
+        self.root = home / DIR
+        installation_home = home.parent.parent if home.parent.name == "profiles" else home
+        self.control_root = Path(installation_home) / DIR / "control"
+        self.scope = str(home.resolve())
         self.clock = clock
+
+    # --- per-device arbitration (shared by the installation's profiles) -------
+
+    @contextmanager
+    def _control(self, computer: str) -> Iterator[dict[str, Any]]:
+        path = self.control_root / f"{clean_id(computer, 'computer')}.json"
+        with _file_lock(path):
+            try:
+                state = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                state = {}
+            before = json.dumps(state, sort_keys=True)
+            yield state
+            if json.dumps(state, sort_keys=True) != before:
+                self._write_file(path, state)
+
+    @contextmanager
+    def reserve_action(self, computer: str, session: str, request_id: str) -> Iterator[bool]:
+        """Reserve before notifying the phone or queueing. Yield whether a prior
+        owner makes local consent insufficient; never confer consent here."""
+        with self._control(computer) as state:
+            now = self.clock()
+            pending = state.get("pending") or {}
+            owner = state.get("owner")
+            different = owner is not None and owner != [self.scope, session]
+            if (pending and now - pending["at"] < STALE_S) or (
+                    different and state["used"] is not None and now - state["used"] <= CONTROLLING_S):
+                raise PcControlBusy
+            state["pending"] = {"id": request_id, "home": self.scope, "at": now}
+        try:
+            yield different
+        finally:
+            with self._control(computer) as state:
+                if (state.get("pending") or {}).get("id") == request_id:
+                    del state["pending"]
+
+    def finish_action(self, request: dict[str, Any], result: dict[str, Any]) -> None:
+        """A late result after Stop or replacement cannot restore ownership or consent."""
+        computer, session = request["computer"], request["session"]
+        with self._control(computer) as state:
+            pending = state.get("pending") or {}
+            if pending.get("id") != request["id"] or pending.get("stopped") or (
+                    self.clock() - pending["at"] >= STALE_S or self.stopped_at(computer) > request["at"]):
+                return
+            grant, code = result.get("grant"), result.get("code")
+            if grant in GRANT_STATES:
+                self.record_grant(computer, session, grant, request["chat"])
+            elif not request["needs_ok"] and (result.get("ok") is not False or code not in ("stopped", "denied")):
+                self.touch_grant(computer, session)
+            else:
+                return
+            if grant != "denied" and not self.needs_ok(computer, session):
+                state["owner"] = [self.scope, session]
+                state["used"] = self.clock()
 
     # --- computers ------------------------------------------------------------
 
@@ -186,7 +253,22 @@ class PcControlStore:
         """The user stopped control on that computer: the grant goes, and
         every action queued or under way is answered as stopped unless the
         computer already answered it. The number of actions answered stopped."""
-        computer = clean_id(computer, "computer")
+        # Arbitration is an extra scheduling guard, not a dependency of
+        # revocation. Malformed metadata must never keep Stop from revoking.
+        with ExitStack() as lock:
+            try:
+                state = lock.enter_context(self._control(computer))
+                pending = state.get("pending") or {}
+                if pending.get("home") == self.scope:
+                    pending["stopped"] = True
+                owner = state.get("owner")
+                if owner and owner[0] == self.scope:
+                    state["used"] = None
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                logger.warning("conduit_push: could not clear computer control arbitration", exc_info=True)
+            return self._stop(computer)
+
+    def _stop(self, computer: str) -> int:
         with self._json("grants.json") as grants:
             (grants.get("computers") or {}).pop(computer, None)
             stops = grants.get("stopped") if isinstance(grants.get("stopped"), dict) else {}
@@ -231,16 +313,27 @@ class PcControlStore:
         return secrets.token_urlsafe(12)
 
     def add_request(self, computer: str, session: str, chat: str, action: str, args: dict[str, Any],
-                    request_id: str = "", ask: str = "") -> dict[str, Any]:
+                    request_id: str = "", ask: str = "", *, reserved: bool = False,
+                    force_ask: bool = False) -> dict[str, Any]:
         """``ask``: the phone's copy of the ask (present_store.ask_pc), which the computer's dialog follows."""
+        with self._control(computer) if reserved else nullcontext({}) as state:
+            pending = state.get("pending") or {}
+            if reserved and (pending.get("id") != request_id or pending.get("stopped") or
+                             self.clock() - pending["at"] >= STALE_S):
+                raise PcControlStopped
+            return self._add_request(computer, session, chat, action, args, request_id, ask, force_ask,
+                                     pending["at"] if reserved else self.clock())
+
+    def _add_request(self, computer: str, session: str, chat: str, action: str, args: dict[str, Any],
+                     request_id: str, ask: str, force_ask: bool, started_at: float) -> dict[str, Any]:
         folder = self._dir("requests")
         # Under the queue's lock, which stop() takes too (notifier#1167): the
         # grant is read and the request written either before Stop's scan (Stop
         # answers it stopped) or after Stop forgot the grant (it asks again).
         with _file_lock(self.root / "requests"):
             request = {"id": request_id or self.new_id(), "computer": computer, "session": session,
-                       "chat": chat[:MAX_TITLE_CHARS], "action": action, "args": args, "at": self.clock(),
-                       "needs_ok": self.needs_ok(computer, session)}
+                       "chat": chat[:MAX_TITLE_CHARS], "action": action, "args": args, "at": started_at,
+                       "needs_ok": force_ask or self.needs_ok(computer, session)}
             if ask and request["needs_ok"]:
                 request["ask"] = ask
             current = self.grant(computer)
@@ -358,7 +451,7 @@ class PcControlStore:
             data = _load(path)
             if not isinstance(data, dict) or not isinstance(data.get("id"), str):
                 continue
-            if now - float(data.get("at") or 0) > STALE_S:
+            if now - float(data.get("at") or 0) >= STALE_S:
                 self.drop(data["id"])
                 continue
             if path.suffix == ".json" or include_claimed:

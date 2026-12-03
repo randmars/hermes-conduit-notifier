@@ -4067,9 +4067,12 @@ The user is in charge on that computer:
   from plugin 0.205, on their phone too: a confirm prompt with a notification,
   on a Conduit that says it shows them (`pc-asks` in its present exchange's
   features). The first answer counts; the computer reads the phone's copy
-  while its dialog is up and closes it. One chat drives a computer at a time;
-  allowing another chat takes it over, and turning a chat down leaves the one
-  that has it.
+  while its dialog is up and closes it. Across profiles on one Hermes
+  installation, a competing chat gets a busy response without an approval
+  prompt while an action is pending or the controlling chat has acted in the
+  last minute. After Stop or a minute of inactivity, a different chat can ask
+  for fresh approval. Turning it down does not give it control or replace the
+  previous grant.
 - While a bot drives it, a bar on the screen says so, with Stop and a hotkey,
   and Conduit on the phone says so in that chat, with Stop. Stop answers
   every waiting action as stopped and forgets the chat's permission, so its

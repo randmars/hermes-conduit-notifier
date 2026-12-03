@@ -51,6 +51,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import contextlib
+from copy import deepcopy
 import hashlib
 import itertools
 import json
@@ -68,7 +69,8 @@ import uuid
 from urllib.parse import quote, unquote
 
 from . import (degraded, hermes_store, room_rules, room_work, screen_lock, stamps, work_broker, work_coord,
-               work_models, work_store, work_trees, work_watch)
+               work_models, work_panel_cache, work_store, work_trees, work_watch)
+from .sqlite_reads import bounded_read
 
 logger = logging.getLogger("hermes.plugins.conduit_push")
 
@@ -1791,6 +1793,7 @@ def end_bypasses(home: Path) -> int:
     return left
 
 
+@bounded_read
 def _users_message_at(home: Path, coordinator: str) -> float:
     """When the user's message that started the Bot Chat's current turn was
     written (Hermes' ``timestamp``), or 0 when it can't be told."""
@@ -1817,6 +1820,7 @@ def _users_message_at(home: Path, coordinator: str) -> float:
     return float(row[0]) if row and isinstance(row[0], (int, float)) else 0.0
 
 
+@bounded_read
 def _users_words(home: Path, coordinator: str) -> str:
     """The user's message that started the Bot Chat's current turn, or ''.
 
@@ -1950,6 +1954,7 @@ def _home_of(home: Path, profile: Any) -> Optional[Path]:
     return next((path for name, path in location_profiles.profile_homes(Path(home)) if name == profile), None)
 
 
+@bounded_read
 def _bot_chat_of(home: Path) -> str:
     """A bot's Bot Chat, found by its title as Hermes' relay finds it (its
     hidden one first), or '' when it has none or its store can't be read."""
@@ -2906,9 +2911,15 @@ _WORKTREE = "worktree:"
 
 def _worktree_of(store: work_store.Store, ref: str) -> Optional[dict]:
     try:
-        raw = store.get_meta(_WORKTREE + ref)
-        tree = json.loads(raw) if raw else None
+        return _decode_worktree(store.get_meta(_WORKTREE + ref))
     except Exception:  # noqa: BLE001
+        return None
+
+
+def _decode_worktree(raw: Optional[str]) -> Optional[dict]:
+    try:
+        tree = json.loads(raw) if raw else None
+    except (ValueError, TypeError):
         return None
     return tree if isinstance(tree, dict) and tree.get("path") else None
 
@@ -3404,6 +3415,7 @@ def _replay_one(home: Path, store: work_store.Store, broker: Optional[work_broke
     store.outbox_done(row["id"], "dropped")  # a start (its row says how it went) or a whole update
 
 
+@bounded_read
 def _asked_in(home: Path, session_id: str) -> Optional[bool]:
     """Whether the session holds any message from the user; None when that
     can't be read."""
@@ -3426,6 +3438,7 @@ def _asked_in(home: Path, session_id: str) -> Optional[bool]:
     return row is not None
 
 
+@bounded_read
 def _in_transcript(home: Path, session_id: str, text: str) -> bool:
     """Whether this message is in the session's transcript, as its own
     message or inside one: Hermes joins what's steered into a turn into one
@@ -4339,6 +4352,7 @@ _LINEAGE_HOPS = 8
 _not_compacted: set[str] = set()
 
 
+@bounded_read
 def _compacted_from(home: Path, session_id: str, store: work_store.Store) -> Any:
     """The workstream ``session_id`` continues through compactions, read
     from the bot's own state.db; False when none, None when that can't be
@@ -5640,38 +5654,31 @@ def app_list(home: Path, *, resolved: bool = False, before: Optional[float] = No
     ``coordination``: its ``mode`` and, when it's on, ``items``, what the Bot
     Chat did to keep the work in step over the last day (work_coord.app_items)."""
     home = Path(home)
-    mode = policy(home)
-    out = {"policy": mode, "bot": _bot_name(home), "bot_chat": _bot_chat_of(home),
+    out = {"policy": "off", "bot": _bot_name(home),
+           "bot_chat": work_panel_cache.read(home / "state.db", lambda: _bot_chat_of(home)),
            "bot_chat_agents": bot_chat_agents(home), "work": [],
            "counts": {"working": 0, "needs_you": 0, "ready": 0, "waiting": 0, "questions": 0},
            "max_running": work_store.DEFAULT_MAX_RUNNING, "resolved_count": 0,
-           "workstream_sessions": []}
-    # Who drives the bot's screen now, apart from who used it last
-    # (screen_lock; Eric 2026-11-05): any of its chats may hold it.
-    out["screen"] = _screen_snapshot(home)
+           "workstream_sessions": [], "screen": _screen_snapshot(home)}
     if resolved:
         out["more"] = False
     if not work_store.exists(home):
+        out["policy"] = policy(home)
         return out
     store = work_store.Store(home)
-    if mode != "off" and copy_for(home) is sys.modules[__name__]:
-        # Only the copy whose hooks see this bot's turns recovers its work,
-        # and only while its workstreams are on, as the tools do.
+    if (str(home) not in _swept and copy_for(home) is sys.modules[__name__]
+            and policy(home) != "off"):
+        # Only the copy whose hooks see this bot's turns recovers its work.
         try:
             _sweep(home, store)
         except Exception:  # noqa: BLE001 — the panel still shows the work as it is
             logger.debug("conduit_push: work sweep failed", exc_info=True)
-    out["max_running"] = store.max_running()
-    out["resolved_count"] = store.count(closed=True)
-    # Every workstream's chat, listed or not, so Conduit keeps a resolved
-    # one out of its chat lists as Hermes does.
-    out["workstream_sessions"] = store.session_ids()
-    screen = out["screen"]
-    # Open work stays listed however old: it leaves when the user or the
-    # bot resolves it (nothing resolves itself, Eric 2026-11-01).
-    open_rows = store.list(limit=-1, by_change=True)
+    data = (_panel_data(store, resolved=True, before=before) if resolved else
+            work_panel_cache.read(store.path, lambda: _panel_data(store, resolved=False, before=None)))
+    out.update(data["fields"])
+    on = out["policy"] != "off"
     counts = out["counts"]
-    for work in open_rows:
+    for work in data["open"]:
         if work.kind == "workstream" and work.status in ("starting", "running"):
             counts["working"] += 1
         elif work.kind == "workstream" and (work.status in ("needs_you", "interrupted") or _row_screen_ask(work)):
@@ -5680,37 +5687,65 @@ def app_list(home: Path, *, resolved: bool = False, before: Optional[float] = No
             counts["ready"] += 1
         elif work.kind == "ask_out" and work.status == "waiting":
             counts["waiting"] += 1
-    asked: Optional[list] = None
-    if mode != "off" and work_coord.mode(store) != "off":
-        # What the Bot Chat asked the user and waits on: theirs to answer,
-        # counted apart so an older app's "needs you" stays its workstreams'.
-        asked = work_coord.open_questions(store)
-        counts["questions"] = len(asked)
-    if resolved:
-        rows = store.resolved(before=before, limit=APP_RESOLVED_ROWS + 1)
-        out["more"] = len(rows) > APP_RESOLVED_ROWS
-        out["work"] = [_app_row(store, work, on=mode != "off", screen=screen) for work in rows[:APP_RESOLVED_ROWS]]
-        return out
-
-    # Every open row: active work and work cut off first, then the rest
-    # by when it last changed.
-    rows = sorted(open_rows, key=lambda work: (not work.active and work.status != "interrupted", -work.updated_at))
-    # A workstream waiting on an approval shows it, read from Hermes in the
-    # process its sessions run in.
-    broker = None
-    if mode != "off" and not work_broker.unavailable_reason() and any(work.status == "needs_you" for work in rows):
-        broker = work_broker.Broker(home)
-    out["work"] = [_app_row(store, work, on=mode != "off", broker=broker, screen=screen) for work in rows]
-    # What the Bot Chat did to keep the work in step, with why (work_coord).
-    setting = work_coord.mode(store)
-    out["coordination"] = {"mode": setting, "items": []}
-    if mode != "off" and setting != "off":
+    asked = []
+    if data["questions"] is not None:
         try:
-            # Titles of only the work the items cite (notifier issue 822).
-            out["coordination"]["items"] = work_coord.app_items(store, asked=asked)
-        except Exception:  # noqa: BLE001 — the panel still shows the work
-            logger.debug("conduit_push: couldn't read the coordination list", exc_info=True)
-    return out
+            asked = work_coord.current_questions(store, *data["questions"])
+        except sqlite3.Error:
+            pass  # A failed withdrawal is not a usable list of questions.
+        counts["questions"] = len(asked)
+    rows = data["rows"]
+    broker = None
+    if resolved:
+        out["more"] = len(rows) > APP_RESOLVED_ROWS
+        rows = rows[:APP_RESOLVED_ROWS]
+    elif on and not work_broker.unavailable_reason() and any(work.status == "needs_you" for work in rows):
+        broker = work_broker.Broker(home)
+    out["work"] = [_app_row(store, item, on=on, broker=broker, screen=out["screen"], details=data["details"])
+                   for item in rows]
+    if not resolved:
+        out["coordination"] = {"mode": data["coordination"], "items": []}
+        if data["items"] is not None:
+            try:
+                out["coordination"]["items"] = work_coord.render_app_items(asked, data["items"])
+            except Exception:  # noqa: BLE001 — the panel still shows the work
+                logger.debug("conduit_push: couldn't render the coordination list", exc_info=True)
+    # Do not let callers mutate a cached checklist or list of session ids.
+    return deepcopy(out) if not resolved else out
+
+
+def _panel_data(store: work_store.Store, *, resolved: bool, before: Optional[float]) -> dict:
+    """Read the registry in one transaction, without holding a slot for live RPCs."""
+    with store.read_snapshot() as db:
+        try:
+            mode = db.policy()
+        except Exception:  # noqa: BLE001 — the existing strict fallback
+            mode = "strict"
+        fields = {"policy": mode, "max_running": db.max_running(), "resolved_count": db.count(closed=True),
+                  "workstream_sessions": db.session_ids()}
+        open_rows = db.list(limit=-1, by_change=True)
+        rows = (db.resolved(before=before, limit=APP_RESOLVED_ROWS + 1) if resolved else
+                sorted(open_rows, key=lambda item: (not item.active and item.status != "interrupted", -item.updated_at)))
+        displayed = rows[:APP_RESOLVED_ROWS] if resolved else rows
+        workstreams = [item for item in displayed if item.kind == "workstream"]
+        details = db.panel_details([_WORKTREE + item.ref for item in workstreams]
+                                   + [_CHECK + item.ref for item in workstreams
+                                      if item.status in ("interrupted", "stopped")],
+                                   [item.ref for item in workstreams if item.status in _RUNNING_STATES])
+        setting = work_coord.mode(db)
+        questions = items = None
+        if mode != "off" and setting != "off":
+            try:
+                questions = work_coord.open_question_data(db)
+            except sqlite3.Error:
+                pass  # The rest of Work is still usable.
+            if not resolved:
+                try:
+                    items = work_coord.app_item_data(db, questions[0] if questions is not None else [])
+                except Exception:  # noqa: BLE001 — the panel still shows the work
+                    logger.debug("conduit_push: couldn't read the coordination list", exc_info=True)
+        return {"fields": fields, "open": open_rows, "rows": rows, "details": details,
+                "coordination": setting, "questions": questions, "items": items}
 
 
 def _app_model(work: work_store.Work) -> Optional[dict]:
@@ -5719,7 +5754,8 @@ def _app_model(work: work_store.Work) -> Optional[dict]:
 
 
 def _app_row(store: work_store.Store, work: work_store.Work, *, on: bool = True,
-             broker: Optional[work_broker.Broker] = None, screen: Optional[dict] = None) -> dict:
+             broker: Optional[work_broker.Broker] = None, screen: Optional[dict] = None,
+             details: Optional[tuple[dict, dict]] = None) -> dict:
     row = {"ref": work.ref, "kind": work.kind, "status": work.status, "title": work.title,
            "goal": _cut(work.goal, APP_GOAL_CHARS), "session_id": work.session_id,
            "profile": str((work.executor or {}).get("bot") or "") if work.kind == "workstream" else "",
@@ -5737,15 +5773,20 @@ def _app_row(store: work_store.Store, work: work_store.Work, *, on: bool = True,
         row["manage"] = _app_manage(work) if on else []
         return row
     if work.status in _RUNNING_STATES:
-        open_steps = store.steps(work.ref, open_only=True, limit=1)
-        if open_steps:
-            step = open_steps[-1]
+        if details is None:
+            open_steps = store.steps(work.ref, open_only=True, limit=1)
+            step = open_steps[-1] if open_steps else None
+        else:
+            step = details[1].get(work.ref)
+        if step:
             row["step"] = _shown_tool(step["tool"]) + (f": {step['summary']}" if step["summary"] else "")
-    row["uncertain"] = _app_uncertain(store, work)
+    row["uncertain"] = (_app_uncertain(store, work) if details is None else
+                        work.status in ("interrupted", "stopped") and bool(details[0].get(_CHECK + work.ref)))
     # Its own turn has ended and this many delegate agents it started still
     # run: its card says it waits for them (app issue 2142).
     row["agents"] = awaited_agents(store.home, work.ref) if work.status in _RUNNING_STATES else 0
-    tree = _worktree_of(store, work.ref)
+    tree = (_worktree_of(store, work.ref) if details is None else
+            _decode_worktree(details[0].get(_WORKTREE + work.ref)))
     # Its own branch, for the user to merge (M4); "" when it has none.
     row["branch"] = str(tree.get("branch") or "") if tree else ""
     # A call's job (M5): "phone" or "watch", else "".
@@ -6514,6 +6555,7 @@ def screen_block(session_id: Any, tool_name: Any, args: Any) -> Optional[dict[st
         return None
 
 
+@bounded_read
 def _compacted_into(home: Path, old: str, session_id: str) -> bool:
     """Whether ``session_id`` continues ``old`` through compactions, read
     from the bot's own state.db (False when that can't be read)."""

@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import json
 import pathlib
+import sqlite3
 import sys
 import types
 
@@ -85,6 +86,24 @@ def test_a_computer_asking_for_rings_can_ring_with_no_iphone(home):
     http.put(f"{BASE}/calls", json={"settings": {"enabled": True}})
     response = http.post(f"{BASE}/calls/watches", json={"session_ids": ["st-1"], "title": "Build"})
     assert response.status_code == 200, response.text
+
+
+def test_fresh_computer_ring_poll_loads_the_calls_file_once(home, monkeypatch):
+    store_type = api.hermes_calls._calls_store().CallStore
+    store = store_type(home)
+    store.note_computer()
+    store.add_ring({"id": "watch_abcdefgh", "kind": "done", "title": "Build", "session_ids": ["s1"]}, name="Atlas")
+    load = store_type._load
+    reads = []
+
+    def counted(self, **kwargs):
+        reads.append(self.path)
+        return load(self, **kwargs)
+
+    monkeypatch.setattr(store_type, "_load", counted)
+    body = _http().get(f"{BASE}/calls/rings").json()
+    assert [ring["id"] for ring in body["rings"]] == ["watch_abcdefgh"]
+    assert len(reads) == 1
 
 
 def test_a_computer_with_no_iphone_tells_hermes_of_a_missed_call(home):
@@ -362,7 +381,8 @@ def test_the_waiting_list_names_every_chat_hermes_waits_on_but_workstreams(paire
     store.note_waiting(["rt-1", "st-1"], "approval", description="Run the migration?",
                        command="rm -rf build", title="Release prep")
     store.note_waiting("w-1", "approval", description="Push it?", command="git push", title="W3")
-    monkeypatch.setattr(api.waiting, "_workstream_sessions", lambda home: ["w-1"])
+    registry = api.core._plugin_package_module("work_store").Store(paired)
+    registry.add("workstream", title="Build", goal="One workstream", session_id="w-1")
     response = http.get(f"{BASE}/waiting")
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
@@ -390,7 +410,7 @@ def test_the_waiting_list_names_no_gateway_for_an_unpaired_profile(home):
 
 def test_the_waiting_list_reads_an_unreadable_registry_as_no_workstreams(paired, monkeypatch):
     monkeypatch.setattr(api.core, "_plugin_package_module", lambda name: (_ for _ in ()).throw(RuntimeError(name)))
-    assert api.waiting._workstream_sessions(paired) == []
+    assert _http().get(f"{BASE}/waiting").json() == {"ok": True, "waiting": [], "gateway_id": "g"}
 
 
 def test_the_waiting_list_names_the_questions_that_wait_past_their_turn(paired, monkeypatch):
@@ -404,7 +424,18 @@ def test_the_waiting_list_names_the_questions_that_wait_past_their_turn(paired, 
     answered = store.proposal_add([], "Restart it?", chat="chat-2")
     store.proposal_answer(answered, "approved")
     monkeypatch.setattr(api.core._plugin_package_module("work_coord"), "_chat_gone", lambda home, chat: False)
+    reads = []
+    connect = sqlite3.connect
+
+    def trace(path, *args, **kwargs):
+        db = connect(path, *args, **kwargs)
+        if path == store.path:
+            db.set_trace_callback(lambda sql: reads.append(sql) if sql == "BEGIN DEFERRED" else None)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", trace)
     questions = _http().get(f"{BASE}/waiting").json()["questions"]
+    assert len(reads) == 1
     assert [(item["id"], item["chat"], item["actions"]) for item in questions] == [
         (asked, "chat-1", ["answer", "dismiss"]), ("P2", "", ["approve", "decline", "dismiss"])]
     assert questions[0]["choices"] == ["Roll back", "Wait"] and questions[0]["recommended"] == "Roll back"

@@ -1174,11 +1174,17 @@ class CallStore:
     def note_computer(self) -> None:
         """Conduit on a computer asked for rings: with no iPhone paired, calls
         ring it while it keeps asking."""
-        at = self._load()["computer_at"]
+        self._note_computer_at(self._load()["computer_at"])
+
+    def _note_computer_at(self, at: float) -> None:
         if at and self.clock() - at < COMPUTER_NOTE_EVERY_S:
             return
         with self._locked() as state:
-            state["computer_at"] = self.clock()
+            # Another polling thread or process may have refreshed it since
+            # the optimistic read. Only the first one needs to write.
+            now = self.clock()
+            if not state["computer_at"] or now - state["computer_at"] >= COMPUTER_NOTE_EVERY_S:
+                state["computer_at"] = now
 
     def computer_listens(self) -> bool:
         """Whether a computer asked for rings in the last COMPUTER_LISTENS_S."""
@@ -1191,7 +1197,7 @@ class CallStore:
         at = self._load()["computer_at"]
         return bool(at) and self.clock() - at < COMPUTER_KNOWN_S
 
-    def rings(self, after: Any = None) -> dict[str, Any]:
+    def rings(self, after: Any = None, *, record_computer: bool = False) -> dict[str, Any]:
         """The calls of the last RING_TTL_S seconds that went out or settled
         after ``after`` (the ``now`` an earlier answer gave), oldest first:
         each with its ``state`` (RING_STATES), so a computer still ringing
@@ -1199,9 +1205,11 @@ class CallStore:
         since = float(after) if isinstance(after, (int, float)) and not isinstance(after, bool) else None
         # Read before the clock: a ring kept in between is in this answer,
         # or newer than its ``now`` and in the next one.
-        kept = self._load()["rings"]
+        state = self._load()
         now = self.clock()
-        rings = [dict(ring) for ring in kept if since is None or ring["changed"] > since]
+        rings = [dict(ring) for ring in state["rings"] if since is None or ring["changed"] > since]
+        if record_computer:
+            self._note_computer_at(state["computer_at"])
         return {"rings": rings, "now": now}
 
     def _settle_rings(self, state: dict[str, Any], outcome: str, call_id: str | None = None) -> None:

@@ -29,6 +29,46 @@ BOT_CHAT = "20261031_120000_botchat"
 OTHER_CHAT = "20261031_120000_other"
 
 
+def test_work_panel_reuses_one_registry_read_and_refreshes_after_wal_commit(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+
+    store = store_mod.Store(tmp_path)
+    store.set_policy("off")
+    row = store.add("workstream", title="Before", goal="Goal", status="ready", session_id=BOT_CHAT)
+    store.set_meta("worktree:" + row.ref, json.dumps({"path": "/generated", "branch": "fixture"}))
+    real_connect = sqlite3.connect
+    reads = []
+
+    def connect(path, *args, **kwargs):
+        db = real_connect(path, *args, **kwargs)
+        if str(store.path) in str(path):
+            db.set_trace_callback(lambda sql: reads.append(sql) if sql == "BEGIN DEFERRED" else None)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    # Hold the writer open so its committed change lives in -wal, not the main DB.
+    with closing(real_connect(store.path)) as writer:
+        first = threading.Barrier(8)
+
+        def poll(_):
+            first.wait(timeout=10)
+            return work.app_list(tmp_path)
+
+        with ThreadPoolExecutor(8) as pool:
+            panels = list(pool.map(poll, range(8)))
+        assert all(panel == panels[0] for panel in panels)
+        assert panels[0]["work"][0]["branch"] == "fixture"
+        assert len(reads) == 1
+
+        before = store.path.stat().st_mtime_ns
+        writer.execute("UPDATE work SET title='After' WHERE ref=?", (row.ref,))
+        writer.commit()
+        assert store.path.stat().st_mtime_ns == before
+        assert work.app_list(tmp_path)["work"][0]["title"] == "After"
+        assert len(reads) == 2
+
+
 # A stand-in for Hermes' session API (tui_gateway.server and .transport) ----------
 
 class FakeHermes:

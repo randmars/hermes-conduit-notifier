@@ -13,8 +13,8 @@ The user is in charge on the computer (Eric 2026-11-27):
   that computer, and only the bots they pick there can reach it.
 - The first action of each chat asks them (Allow or Don't Allow), on the
   computer and, as a confirm prompt with a notification, on their phone;
-  the first answer counts. One chat drives the computer at a time, and
-  allowing another takes it over.
+  the first answer counts. While a chat is using the computer, other chats
+  on this installation get a busy response rather than an approval prompt.
 - While a bot drives it, a bar on the computer's screen says so, with Stop
   (and a hotkey); Stop answers what's waiting as stopped and the next action
   asks again.
@@ -34,7 +34,7 @@ from hermes_constants import get_hermes_home
 
 from . import client, session_titles
 from .events import push_event
-from .pc_control_store import PcControlStore
+from .pc_control_store import PcControlBusy, PcControlStopped, PcControlStore
 from .present_store import PresentError, PresentStore
 
 logger = logging.getLogger("hermes.plugins.conduit_push")
@@ -190,14 +190,33 @@ def _handle(args: dict[str, Any], session_id: Any, is_child: Callable[[Any], boo
     computer, info = picked
     chat = session_titles.title(session)
     request_id = store.new_id()
-    ask = ""
-    if store.needs_ok(computer, session):
-        ask = _ask_phone(present, push, profile, computer, info, request_id, chat,
-                         _takes_over(store, computer, session))
     try:
+        with store.reserve_action(computer, session, request_id) as force_ask:
+            return _run_reserved(args, session, chat, action, store, sleep, profile, present, push,
+                                 computer, info, request_id, force_ask)
+    except PcControlBusy:
+        store.log(computer, session, action, "busy")
+        return _answer(ok=False, error="busy", computer=info["name"],
+                       note=f"{info['name']} already has a computer-control action or chat in progress. "
+                            "No action or permission prompt was sent. Don't retry in a loop or switch to another "
+                            "tool to take control; wait for the current work to finish.")
+    except PcControlStopped:
+        store.log(computer, session, action, "stopped")
+        return _stopped(info["name"])
+
+
+def _run_reserved(args: dict[str, Any], session: str, chat: str, action: str, store: PcControlStore,
+                  sleep: Callable[[float], None], profile: str, present: PresentStore | None,
+                  push: Callable[[dict[str, Any]], Any] | None, computer: str, info: dict[str, Any],
+                  request_id: str, force_ask: bool) -> Any:
+    ask = ""
+    try:
+        if force_ask or store.needs_ok(computer, session):
+            ask = _ask_phone(present, push, profile, computer, info, request_id, chat,
+                             _takes_over(store, computer, session))
         request = store.add_request(computer, session, chat, action,
                                     {key: args[key] for key in _ARG_KEYS if key in args}, request_id=request_id,
-                                    ask=ask)
+                                    ask=ask, reserved=True, force_ask=force_ask)
         return _wait_for(store, request, computer, info, session, action, args, sleep)
     finally:
         if ask:
@@ -227,14 +246,7 @@ def _wait_for(store: PcControlStore, request: dict[str, Any], computer: str, inf
                        note=f"{info['name']} didn't answer in time; it may be busy or asleep. Capture again before "
                             "retrying an action that changes something.")
     grant = result.get("grant")
-    # Stop pressed while this action was under way: its answer stands, but it lets nobody back in.
-    stopped_since = store.stopped_at(computer) >= float(request.get("at") or 0)
-    if stopped_since:
-        pass
-    elif grant in ("allowed", "denied"):
-        store.record_grant(computer, session, grant, request["chat"])
-    elif result.get("ok") is not False or result.get("code") not in ("stopped", "denied"):
-        store.touch_grant(computer, session)
+    store.finish_action(request, result)
     code = result.get("code")
     store.log(computer, session, action, "ok" if result.get("ok") else str(code or "failed"))
     if grant == "denied" or code == "denied":
@@ -242,13 +254,17 @@ def _wait_for(store: PcControlStore, request: dict[str, Any], computer: str, inf
                        note=f"The user didn't allow this chat to control {info['name']}. Don't try again unless "
                             "they ask you to.")
     if code == "stopped":
-        return _answer(ok=False, error="stopped", computer=info["name"],
-                       note=f"The user stopped you controlling {info['name']}. Don't try again unless they ask.")
+        return _stopped(info["name"])
     if code == "off":
         return _answer(ok=False, error="off", computer=info["name"],
                        note=f"Control from Hermes is off on {info['name']}, or this bot isn't one the user picked "
                             "there. Tell them they can turn it on in Conduit's Settings on that computer.")
     return _shaped(result, action, info["name"])
+
+
+def _stopped(name: str) -> str:
+    return _answer(ok=False, error="stopped", computer=name,
+                   note=f"The user stopped you controlling {name}. Don't try again unless they ask.")
 
 
 def _takes_over(store: PcControlStore, computer: str, session: str) -> str:

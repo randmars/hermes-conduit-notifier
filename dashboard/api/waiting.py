@@ -16,6 +16,7 @@ the pairing like a notification's (hermes-conduit issue 2683).
 from __future__ import annotations
 
 from pathlib import Path
+import sqlite3
 from typing import Any, Dict, Optional
 
 from fastapi import HTTPException, Response
@@ -51,32 +52,36 @@ def _clarify_timeout() -> Optional[float]:
     return value if value > 0 else None
 
 
-def _workstream_sessions(home: Any) -> list:
-    """A bot's workstreams, whose Work panel answers their approvals; none
-    when the registry can't be read."""
-    try:
-        return core._plugin_package_module("work_store").Store(Path(home)).session_ids()
-    except Exception:  # noqa: BLE001 — an unreadable registry leaves nothing out
-        return []
+def _work_waits(home: Path) -> tuple[list, list]:
+    """Workstream session ids and persistent question cards from one snapshot.
 
-
-def _open_questions(home: Any) -> list:
-    """The questions the bot asked that wait on the user's answer past their
-    turn (work_propose, and clarify questions kept after they ran out), each
-    as its card: answered with a tap through ``/workstreams/<id>/...``. A
-    ``chat`` of "" is the Bot Chat's. None when the registry can't be read."""
+    A deleted chat may withdraw a question; validate it after the registry
+    transaction closes, before placing cards on Needs you.
+    """
+    sessions = []
     try:
         work_store = core._plugin_package_module("work_store")
-        if not work_store.exists(Path(home)):
-            return []
+        if not work_store.exists(home):
+            return [], []
         work_coord = core._plugin_package_module("work_coord")
-        store = work_store.Store(Path(home))
-        rows = work_coord.open_questions(store)
-        # Each card names the work it's about, as the Work panel's do.
-        titles = store.titles([ref for row in rows for ref in work_store.proposal_refs(row)])
-        cards = [work_coord.question_card(row, titles) for row in rows]
+        store = work_store.Store(home)
+        with store.read_snapshot() as snapshot:
+            try:
+                sessions = snapshot.session_ids()
+            except sqlite3.Error:
+                pass  # An unreadable registry must not hide a current wait.
+            rows, closed = work_coord.open_question_data(snapshot)
+            titles = snapshot.titles([ref for row in rows for ref in work_store.proposal_refs(row)])
+        cards = [work_coord.question_card(row, titles)
+                 for row in work_coord.current_questions(store, rows, closed)]
     except Exception:  # noqa: BLE001 — the waits still list
-        return []
+        return sessions, []
+    return sessions, _locate_question_chats(home, cards)
+
+
+def _locate_question_chats(home: Path, cards: list) -> list:
+    if not cards:
+        return cards
     bot_chat = ""
     if any(not card["chat"] for card in cards):
         try:
@@ -104,8 +109,8 @@ def waiting_list() -> Dict[str, Any]:
     if clarify is not None:
         ages["question"] = clarify + WAITING_GRACE_S
     store = hermes_calls._calls_store().CallStore(home)
-    listed: Dict[str, Any] = {"waiting": store.waiting_list(max_age=ages, leave_out=_workstream_sessions(home))}
-    questions = _open_questions(home)
+    sessions, questions = _work_waits(home)
+    listed: Dict[str, Any] = {"waiting": store.waiting_list(max_age=ages, leave_out=sessions)}
     if questions:
         listed["questions"] = questions
     # The relay gateway this profile pairs through: a question's card drawn

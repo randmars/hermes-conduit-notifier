@@ -108,12 +108,17 @@ def test_first_action_asks_then_the_chat_keeps_it(store):
     assert "enter" not in "".join(log)
 
 
-def test_another_chat_asks_and_takes_over(store):
+def test_another_chat_asks_and_takes_over_once_idle(tmp_path):
+    now = [1000.0]
+    store = store_mod.PcControlStore(tmp_path, clock=lambda: now[0])
     store.note_computer(PC, "Asuka", "windows")
-    store.record_grant(PC, SESSION, "allowed", "Tidy my downloads")
+    first, _ = run_tool(store, {"action": "capture"}, answer=lambda r: {"ok": True, "grant": "allowed"})
+    assert json.loads(first)["ok"] is True
+    now[0] += store_mod.CONTROLLING_S + 1
+    store.note_computer(PC, "Asuka", "windows")
     _, desktop = run_tool(store, {"action": "capture"}, session="other-session",
                           answer=lambda r: {"ok": True, "grant": "allowed"})
-    assert desktop.seen[0]["needs_ok"] is True and desktop.seen[0]["takes_over"] == "Tidy my downloads"
+    assert desktop and desktop.seen[0]["needs_ok"] is True and desktop.seen[0]["takes_over"] == "Tidy my downloads"
     assert store.grant(PC)["session"] == "other-session"
 
 
@@ -399,6 +404,32 @@ def test_next_marks_the_computer_online_and_hands_over_work(client):
     assert client.store.take_result(request["id"]) == {"ok": True}
 
 
+def test_busy_and_stop_through_the_desktop_polling_routes(client):
+    params = {"computer": PC, "name": "Stud", "platform": "mac", "wait": 0}
+    assert client.get(f"{BASE}/pc/next", params=params).json()["requests"] == []
+
+    def perform(session, needs_ok):
+        results = []
+        worker = threading.Thread(target=lambda: results.append(run_tool(
+            client.store, {"action": "capture"}, session=session)[0]), daemon=True)
+        worker.start()
+        polled = client.get(f"{BASE}/pc/next", params={**params, "wait": 2}).json()["requests"]
+        assert len(polled) == 1 and polled[0]["needs_ok"] is needs_ok
+        result = {"ok": True, **({"grant": "allowed"} if needs_ok else {})}
+        assert client.post(f"{BASE}/pc/result", json={"id": polled[0]["id"], "computer": PC,
+                                                     "result": result}).json()["taken"] is True
+        worker.join(3)
+        assert len(results) == 1 and json.loads(results[0])["ok"] is True
+
+    perform(SESSION, True)
+    blocked, _ = run_tool(client.store, {"action": "capture"}, session="other-session")
+    assert json.loads(blocked).get("error") == "busy"
+    assert client.get(f"{BASE}/pc/next", params=params).json()["requests"] == []
+    perform(SESSION, False)
+    assert client.post(f"{BASE}/pc/stop", json={"computer": PC}).status_code == 200
+    perform("other-session", True)
+
+
 def test_next_waits_for_work_that_arrives(client):
     client.store.note_computer(PC, "Asuka", "windows")
     timer = threading.Timer(0.3, lambda: client.store.add_request(PC, SESSION, "A", "capture", {}))
@@ -437,6 +468,95 @@ PHONE = "phone-install-1"
 
 def _phone(present, features=("pc-asks",), results=()):
     return present.exchange({"installation_id": PHONE, "features": list(features), "results": list(results)})
+
+
+@pytest.mark.parametrize("other_profile", [False, True], ids=["same-profile", "another-profile"])
+def test_a_competing_chat_cannot_prompt_on_the_mac_or_phone(tmp_path, other_profile):
+    first = store_mod.PcControlStore(tmp_path)
+    second_home = tmp_path / "profiles" / "second" if other_profile else tmp_path
+    second = store_mod.PcControlStore(second_home)
+    present = present_mod.PresentStore(second_home)
+    _phone(present)
+    for store in (first, second):
+        store.note_computer(PC, "Stud", "mac")
+    action = {"action": "capture"}
+    _, desktop = run_tool(first, action, answer=lambda r: {"ok": True, "grant": "allowed"})
+    assert desktop and desktop.seen[0]["needs_ok"] is True
+
+    pushed = []
+    for _ in range(3):
+        result, desktop = run_tool(second, action, session="other-session", present=present,
+                                   push=pushed.append, answer=lambda r: {"ok": True, "grant": "allowed"})
+        assert json.loads(result).get("error") == "busy"
+        assert desktop and desktop.seen == [] and pushed == [] and _phone(present)["prompts"] == []
+        result, desktop = run_tool(first, action, answer=lambda r: {"ok": True})
+        assert json.loads(result)["ok"] is True and desktop and desktop.seen[0]["needs_ok"] is False
+
+    first.stop(PC)
+    _, desktop = run_tool(second, action, session="other-session", present=present,
+                          push=pushed.append, answer=lambda r: {"ok": True, "grant": "allowed"})
+    assert desktop and desktop.seen[0]["needs_ok"] is True and len(pushed) == 1
+
+
+def test_competing_first_actions_only_make_one_ask_when_the_mac_was_idle(tmp_path):
+    first = store_mod.PcControlStore(tmp_path)
+    other_home = tmp_path / "profiles" / "second"
+    second = store_mod.PcControlStore(other_home)
+    first_phone = present_mod.PresentStore(tmp_path)
+    second_phone = present_mod.PresentStore(other_home)
+    for phone in (first_phone, second_phone):
+        _phone(phone)
+    for store in (first, second):
+        store.note_computer(PC, "Stud", "mac")
+    asking, resume = threading.Event(), threading.Event()
+    owner_results, second_pushes = [], []
+
+    def hold_first_ask(_event):
+        asking.set()
+        if not resume.wait(5):
+            raise RuntimeError("test didn't release held phone ask")
+
+    owner = threading.Thread(target=lambda: owner_results.append(run_tool(
+        first, {"action": "capture"}, present=first_phone, push=hold_first_ask,
+        answer=lambda r: {"ok": True, "grant": "allowed"})), daemon=True)
+    owner.start()
+    try:
+        assert asking.wait(3)
+        assert not first.has_waiting(PC)  # the reservation is earlier than the desktop queue
+        result, desk = run_tool(second, {"action": "capture"}, session="other-session",
+                                present=second_phone, push=second_pushes.append,
+                                answer=lambda r: {"ok": True, "grant": "allowed"})
+        assert json.loads(result).get("error") == "busy"
+        assert desk and not desk.seen and not second_pushes and not _phone(second_phone)["prompts"]
+    finally:
+        resume.set()
+        owner.join(5)
+    assert len(owner_results) == 1
+    result, desk = owner_results[0]
+    assert json.loads(result)["ok"] is True and desk and desk.seen[0]["needs_ok"] is True
+
+
+def test_switching_profiles_does_not_reuse_the_previous_chats_grant(tmp_path):
+    now = [1000.0]
+    primary = store_mod.PcControlStore(tmp_path, clock=lambda: now[0])
+    secondary = store_mod.PcControlStore(tmp_path / "profiles" / "second", clock=lambda: now[0])
+    action = {"action": "capture"}
+    allow = lambda r: {"ok": True, "grant": "allowed"}
+    primary.note_computer(PC, "Stud", "mac")
+    run_tool(primary, action, answer=allow)
+    now[0] += store_mod.CONTROLLING_S + 1
+    secondary.note_computer(PC, "Stud", "mac")
+    # Use the same session ID on purpose: approval must include the profile.
+    result, desk = run_tool(secondary, action, answer=allow)
+    assert json.loads(result)["ok"] and desk and desk.seen[0]["needs_ok"]
+    now[0] += store_mod.CONTROLLING_S + 1
+    primary.note_computer(PC, "Stud", "mac")
+    assert primary.grant(PC) and not primary.needs_ok(PC, SESSION)  # stale local grant still on disk
+    result, desk = run_tool(primary, action, answer=lambda r: {"ok": False, "grant": "denied"})
+    assert json.loads(result)["error"] == "denied" and desk and desk.seen[0]["needs_ok"]
+    secondary.note_computer(PC, "Stud", "mac")
+    result, desk = run_tool(secondary, action, answer=lambda r: {"ok": True})
+    assert json.loads(result)["ok"] and desk and not desk.seen[0]["needs_ok"]
 
 
 def test_the_ask_goes_to_a_phone_that_shows_them_and_its_allow_lets_the_chat_in(store, tmp_path):
@@ -557,6 +677,28 @@ def test_stop_while_the_first_action_ran_lets_nobody_back_in(store):
 
     run_tool(store, {"action": "capture"}, answer=answer)
     assert store.grant(PC) is None
+
+
+def test_stop_before_the_first_action_is_queued_cancels_it(store, tmp_path):
+    present = present_mod.PresentStore(tmp_path)
+    _phone(present)
+    store.note_computer(PC, "Stud", "mac")
+    result, desktop = run_tool(store, {"action": "capture"}, present=present,
+                               push=lambda _: store.stop(PC), answer=lambda r: {"ok": True, "grant": "allowed"})
+    assert json.loads(result)["error"] == "stopped"
+    assert desktop and not desktop.seen and _phone(present)["prompts"] == []
+    assert store.grant(PC) is None
+
+
+def test_invalid_arbitration_state_does_not_prevent_stop(store):
+    store.note_computer(PC, "Stud", "mac")
+    run_tool(store, {"action": "capture"}, answer=lambda r: {"ok": True, "grant": "allowed"})
+    (store.root / "control" / f"{PC}.json").write_text("{broken")
+    request = store.add_request(PC, SESSION, "A", "capture", {})
+    assert store.stop(PC) == 1
+    assert store.grant(PC) is None and store.take_result(request["id"])["code"] == "stopped"
+    result, desktop = run_tool(store, {"action": "capture"}, answer=lambda r: {"ok": True, "grant": "allowed"})
+    assert json.loads(result)["error"] == "unavailable" and desktop and not desktop.seen
 
 
 def test_a_long_name_still_reaches_the_phone_and_a_finished_ask_never_breaks_loads(store, tmp_path):

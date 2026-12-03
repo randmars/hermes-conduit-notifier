@@ -1620,6 +1620,10 @@ class _Agent:
         self._pending_steer_parts.append((None, text))
         self._pending_steer = "\n".join(part for _, part in self._pending_steer_parts)
 
+    def _drain_pending_steer(self):
+        text, self._pending_steer, self._pending_steer_parts = self._pending_steer, None, []
+        return text
+
 
 def _app_gateway(monkeypatch, record, busy_mode="steer"):
     """Hermes' app gateway as the loop reads it: the chat's record on this
@@ -1671,6 +1675,42 @@ def test_a_message_written_over_a_question_withdraws_it(monkeypatch):
     while not fake.cancelled_ids and time.monotonic() < deadline:
         time.sleep(0.01)
     assert fake.cancelled_ids == [fake.enqueued[0]["decision"]["request_id"]]
+
+
+def _one_card_args():
+    return {"questions": [{"question": "Jeremy?", "choices": ["Draft a reply", "Skip", "Hold", "Archive"]}]}
+
+
+def test_a_spoken_choice_over_a_card_answers_it_instead_of_withdrawing_it(monkeypatch):
+    fake = _FakeState([])
+    _install(fake)
+    monkeypatch.setattr(loop, "CALL_ANSWER_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(loop, "_poll_delay", lambda polls: 30.0)
+    agent = _Agent()
+    record = {"agent": agent}
+    original, cancelled = _app_gateway(monkeypatch, record)
+    threading.Timer(0.2, agent.steer, args=("(voice) Archive",)).start()
+
+    result = json.loads(loop.middleware(**_kwargs(original, _one_card_args())))
+    assert result["outcome"] == "submitted"
+    assert result["responses"][0]["user_response"] == "Archive"
+    assert cancelled == [("sid-1", "resolved", "clarify")]
+    # The turn doesn't also run the words as a new request.
+    assert agent._drain_pending_steer() in (None, "")
+
+
+def test_other_spoken_words_over_a_card_still_withdraw_it(monkeypatch):
+    fake = _FakeState([])
+    _install(fake)
+    monkeypatch.setattr(loop, "CALL_ANSWER_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(loop, "_poll_delay", lambda polls: 30.0)
+    agent = _Agent()
+    original, cancelled = _app_gateway(monkeypatch, {"agent": agent})
+    threading.Timer(0.2, agent.steer, args=("(voice) Have Nelly read it",)).start()
+
+    result = json.loads(loop.middleware(**_kwargs(original, _one_card_args())))
+    assert result["outcome"] == "cancelled"
+    assert cancelled == [("sid-1", "superseded", "clarify")]
 
 
 def test_a_steer_waiting_before_the_question_doesnt_withdraw_it(monkeypatch):

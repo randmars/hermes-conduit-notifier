@@ -35,7 +35,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable
 
-from . import calls, client, room_rules, turn_surface
+from . import calls, calls_store, client, room_rules, turn_surface
 from .session_titles import bot_name, title as chat_title, titled
 from .events import (
     card_choice_labels,
@@ -404,6 +404,12 @@ def _first_answer_wins(
             return outcome["original"]
         wrote = writes.wrote()
         if wrote:
+            spoken = _spoken_choice(writes, batch) if wrote == "steered" else ""
+            if spoken:
+                _release_decision(request_id, relay_won)
+                _close_hermes_prompt(writes.session, prompts_before, batch, RESOLVED)
+                calls.forget_waiting_card(request_id)
+                return _call_answer_result(batch, batch_protocol, {batch[0]["qid"]: spoken})
             return _withdrawn(request_id, relay_won, writes, prompts_before, batch, locked_answers, wrote)
         if client.notifications_paused():
             # The relay refused this pairing after the push was queued: the
@@ -561,6 +567,11 @@ def _first_answer_wins(
             return _call_answer_result(batch, batch_protocol, call_answers)
         wrote = writes.wrote()
         if wrote:
+            spoken = _spoken_choice(writes, batch) if wrote == "steered" else ""
+            if spoken:
+                _close_hermes_prompt(writes.session, prompts_before, batch, RESOLVED)
+                calls.forget_waiting_card(request_id)
+                return _call_answer_result(batch, batch_protocol, {batch[0]["qid"]: spoken})
             return _withdrawn(request_id, True, writes, prompts_before, batch, locked_answers, wrote)
         time.sleep(POLL_INTERVAL_SECONDS)
     if "original_error" in outcome:
@@ -768,6 +779,9 @@ class _UserWrites:
         except Exception:  # noqa: BLE001 - an unreadable record reads as nothing sent
             return self._steers, self._queued
 
+    def queued_wrote(self) -> bool:
+        return self._counts()[1] > self._queued
+
     def wrote(self) -> str:
         if not isinstance(self.session, dict):
             return ""
@@ -808,6 +822,45 @@ def _withdrawn(request_id: str, relay_won: bool, writes: _UserWrites, before: An
     _close_hermes_prompt(writes.session, before, batch, SUPERSEDED)
     return _format_batch_result(batch, locked, outcome="cancelled",
                                 notice=SUPERSEDED_QUEUED_NOTICE if wrote == "queued" else SUPERSEDED_NOTICE)
+
+
+# A spoken line the call sent into the chat while a card waits ("(voice) Archive"
+# is how Conduit's voice thread writes it). When it names one of a single
+# question's choices it is that card's answer, not a message written past it.
+_VOICE_LINE = "(voice) "
+_VOICE_CONTEXT_MARK = "  [Recent voice conversation"
+
+
+def _spoken_choice(writes: "_UserWrites", batch: list[dict[str, Any]]) -> str:
+    """The choice a steered voice line picks for the one question waiting, \"\"
+    when the steer is anything else (then the question is withdrawn as for any
+    message). Takes the steer off the agent so the turn doesn't also run it."""
+    session = writes.session
+    agent = session.get("agent") if isinstance(session, dict) else None
+    if agent is None or len(batch) != 1 or writes.queued_wrote():
+        return ""
+    # The same record _UserWrites counts: the steers as (ticket, text) pairs.
+    raw = vars(agent).get("_pending_steer_parts") if hasattr(agent, "__dict__") else None
+    parts = [item[1] for item in raw or [] if isinstance(item, (tuple, list)) and len(item) == 2]
+    heard = []
+    for text in parts:
+        line = str(text).strip()
+        if not line.startswith(_VOICE_LINE):
+            return ""
+        heard.append(line[len(_VOICE_LINE):].split(_VOICE_CONTEXT_MARK, 1)[0].strip())
+    if len(heard) != 1 or not heard[0]:
+        return ""
+    entry = batch[0]
+    offered = list(entry["choices"])
+    if not offered or entry["multi_select"]:
+        return ""
+    value, labels = calls_store.map_answer(heard[0], offered, False)
+    if not labels:
+        return ""
+    drain = getattr(agent, "_drain_pending_steer", None)
+    if callable(drain):
+        drain()
+    return value
 
 
 def _gateway_prompt_ids() -> frozenset[str]:

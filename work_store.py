@@ -30,10 +30,12 @@ import re
 import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
+
+from .sqlite_reads import reader_slot
 
 DIRECTORY = "conduit"
 FILE_NAME = "workstreams.db"
@@ -280,11 +282,30 @@ class Store:
     def __init__(self, home: Path) -> None:
         self.home = Path(home)
         self.path = path_for(self.home)
+        self._read_connection = None
+
+    @contextmanager
+    def read_snapshot(self) -> Iterator[Store]:
+        """A private, synchronous read view. Never share it or write through it."""
+        with self._db(write=False) as con:
+            view = Store(self.home)
+            view._read_connection = con
+            yield view
 
     @contextmanager
     def _db(self, write: bool = True) -> Iterator[sqlite3.Connection]:
         """A transaction: a write takes the lock up front; a read (the hooks
         read on every tool call) never waits on one under WAL."""
+        if self._read_connection is not None:
+            if write:
+                raise RuntimeError("cannot write through a Work read snapshot")
+            yield self._read_connection
+            return
+        with (nullcontext() if write else reader_slot()), self._transaction(write) as con:
+            yield con
+
+    @contextmanager
+    def _transaction(self, write: bool) -> Iterator[sqlite3.Connection]:
         if write:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         con = sqlite3.connect(self.path, timeout=10, isolation_level=None)
@@ -316,6 +337,33 @@ class Store:
         with self._db(write=False) as con:
             row = con.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return row["value"] if row else default
+
+    def panel_details(self, meta_keys: list[str], step_refs: list[str]) -> tuple[dict, dict]:
+        """Read the displayed rows' metadata and latest unfinished steps in batches."""
+        meta, steps = {}, {}
+        with self._db(write=False) as con:
+            for start in range(0, len(meta_keys), 400):
+                keys = meta_keys[start:start + 400]
+                marks = ','.join('?' for _ in keys)
+                meta.update(con.execute("SELECT key, value FROM meta WHERE key IN (" + marks + ")", keys))
+            for start in range(0, len(step_refs), 400):
+                refs = step_refs[start:start + 400]
+                marks = ','.join('?' for _ in refs)
+                query = ("SELECT * FROM steps WHERE id IN (SELECT max(id) FROM steps "
+                         "WHERE ended_at = 0 AND ref IN (" + marks + ") GROUP BY ref)")
+                steps.update((row["ref"], dict(row)) for row in con.execute(query, refs))
+        return meta, steps
+
+    def closed_times(self, refs: list[str]) -> dict[str, float]:
+        """Just the resolution times needed to validate related questions."""
+        refs = list(dict.fromkeys(refs))
+        found = {}
+        with self._db(write=False) as con:
+            for start in range(0, len(refs), 400):
+                batch = refs[start:start + 400]
+                marks = ','.join('?' for _ in batch)
+                found.update(con.execute("SELECT ref, closed_at FROM work WHERE ref IN (" + marks + ")", batch))
+        return found
 
     def meta_keys(self, prefix: str) -> list[str]:
         """The keys that start with ``prefix`` and hold a value."""

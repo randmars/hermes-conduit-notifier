@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import stamps, work_store
+from .sqlite_reads import bounded_read, reader_slot
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +211,7 @@ def _carries_ask(store: Optional[work_store.Store], content: str) -> bool:
                for row in rows)
 
 
+@bounded_read
 def _turn_prompts(home: Path, session_id: Any) -> Optional[list[tuple[str, Any]]]:
     """The prompts of the turn under way in this chat, each with its
     display kind: the user rows since the last reply that ended a turn (an
@@ -341,22 +343,23 @@ def read_user_words(home: Path, store: work_store.Store, work: work_store.Work) 
         cursor = int(store.get_meta(_WORDS_AT + work.ref) or 0)
     except ValueError:
         cursor = 0
-    try:
-        db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1.0)
-    except sqlite3.Error:
-        return 0
-    try:
-        columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
-        active = " AND active = 1" if "active" in columns else ""
-        kind = "display_kind" if "display_kind" in columns else "NULL"
-        stamp = "timestamp" if "timestamp" in columns else "0"
-        rows = db.execute(f"SELECT id, content, {kind}, {stamp} FROM messages WHERE session_id = ? AND "
-                          f"role = 'user'{active} AND id > ? ORDER BY id LIMIT 200",
-                          (work.session_id, cursor)).fetchall()
-    except sqlite3.Error:
-        return 0
-    finally:
-        db.close()
+    with reader_slot():
+        try:
+            db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1.0)
+        except sqlite3.Error:
+            return 0
+        try:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
+            active = " AND active = 1" if "active" in columns else ""
+            kind = "display_kind" if "display_kind" in columns else "NULL"
+            stamp = "timestamp" if "timestamp" in columns else "0"
+            rows = db.execute(f"SELECT id, content, {kind}, {stamp} FROM messages WHERE session_id = ? AND "
+                              f"role = 'user'{active} AND id > ? ORDER BY id LIMIT 200",
+                              (work.session_id, cursor)).fetchall()
+        except sqlite3.Error:
+            return 0
+        finally:
+            db.close()
     if not rows:
         return 0
     ours = [row["text"] for sent_kind in _OURS for row in store.outbox_rows(work.ref, sent_kind) if row["text"]]
@@ -565,22 +568,37 @@ def forget_open_questions() -> None:
 def _open_questions(store: work_store.Store) -> Optional[list[dict]]:
     """open_questions, read now; None when the registry can't be read."""
     try:
-        rows = store.proposals_open()
-        gone = []
-        for row in rows:
-            if row.get("chat"):
-                if _chat_gone(store.home, row["chat"]):
-                    gone.append(row["id"])
-                continue
-            works = [store.get(ref) for ref in work_store.proposal_refs(row)]
-            # Resolved since it was asked: one about work that was already
-            # closed then ("Start W1 over") still has its decision to make.
-            if works and all(work is None or work.closed_at > row["created_at"] for work in works):
-                gone.append(row["id"])
-        if gone:
-            store.proposals_withdraw(gone)
+        with store.read_snapshot() as snapshot:
+            rows, closed = open_question_data(snapshot)
+        return current_questions(store, rows, closed)
     except sqlite3.Error:
         return None
+
+
+def open_question_data(store: work_store.Store) -> tuple[list[dict], dict[str, float]]:
+    rows = store.proposals_open()
+    refs = [ref for row in rows if not row.get("chat") for ref in work_store.proposal_refs(row)]
+    return rows, store.closed_times(refs)
+
+
+def current_questions(store: work_store.Store, rows: list[dict], closed: dict[str, float]) -> list[dict]:
+    """Check live chat deletion and withdraw outside the registry read transaction."""
+    gone = set()
+    deleted_chats = {}
+    for row in rows:
+        chat = row.get("chat")
+        if chat:
+            if chat not in deleted_chats:
+                deleted_chats[chat] = _chat_gone(store.home, chat)
+            if deleted_chats[chat]:
+                gone.add(row["id"])
+            continue
+        refs = work_store.proposal_refs(row)
+        # Work that was already closed when asked still has a decision to make.
+        if refs and all(ref not in closed or closed[ref] > row["created_at"] for ref in refs):
+            gone.add(row["id"])
+    if gone:
+        store.proposals_withdraw(sorted(gone))
     return [row for row in rows if row["id"] not in gone]
 
 
@@ -1176,30 +1194,37 @@ def app_items(store: work_store.Store, titles: Optional[dict[str, str]] = None,
     ``open_questions(store)`` when the caller has read it already.
     ``titles`` defaults to the titles of the work the items cite, read
     for those refs only (notifier issue 822)."""
+    if asked is None:
+        asked = open_questions(store)
+    return render_app_items(asked, app_item_data(store, asked, titles))
+
+
+def app_item_data(store: work_store.Store, asked: list[dict], titles: Optional[dict[str, str]] = None) -> tuple:
     now = time.time()
     since = now - BOARD_AGE_S
     known = store.ledger(since=since - APP_WHY_BEFORE_S, kinds=("found", "assumes", "changed", "user", "flag"),
                          limit=400)
-    by_id = {event["id"]: event for event in known}
     listed = store.ledger(since=since, kinds=("flag", "sent"), limit=200)
-    # Every open question is listed, past both limits: each is counted as
-    # needing the user (counts.questions), so each has its card to answer on.
-    if asked is None:
-        asked = open_questions(store)  # one about resolved work is off the list
     # The answered ones have their own dozen, the latest answered: one asked
     # long ago and answered just now is among them.
     answered = store.proposals_answered(since=since, limit=PROPOSALS_SHOWN)
     if titles is None:
         titles = store.titles([event["ref"] for event in known + listed]
                               + [ref for row in asked + answered for ref in work_store.proposal_refs(row)])
+    states = store.outbox_states_of([event["source"].split(":")[1] for event in listed
+                                     if event["kind"] == "sent" and event["source"].count(":") >= 2])
+    return known, listed, answered, titles, states
+
+
+def render_app_items(asked: list[dict], data: tuple) -> list[dict]:
+    known, listed, answered, titles, states = data
+    by_id = {event["id"]: event for event in known}
 
     def line(event: dict) -> dict:
         return {"ref": event["ref"], "title": titles.get(event["ref"], ""), "kind": event["kind"],
                 "text": event["text"], "at": event["at"]}
 
     items: list[dict] = []
-    states = store.outbox_states_of([event["source"].split(":")[1] for event in listed
-                                     if event["kind"] == "sent" and event["source"].count(":") >= 2])
     for event in listed:
         item = {"id": f"E{event['id']}", "kind": event["kind"], "ref": event["ref"],
                 "title": titles.get(event["ref"], ""), "at": event["at"], "text": event["text"]}

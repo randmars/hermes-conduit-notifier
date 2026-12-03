@@ -639,8 +639,8 @@ def test_every_open_question_is_listed_with_its_card(on, hermes, home, monkeypat
     woken(home)
     asked = [on.proposal_add("", f"Question {number} about the release plan.") for number in range(1, 35)]
     reads = []
-    real_open_questions = coord.open_questions
-    monkeypatch.setattr(coord, "open_questions", lambda store: reads.append(1) or real_open_questions(store))
+    real_proposals_open = type(on).proposals_open
+    monkeypatch.setattr(type(on), "proposals_open", lambda store: reads.append(1) or real_proposals_open(store))
     listed = work.app_list(on.home)
     # The count and the cards come from one read of the open questions (notifier #764).
     assert len(reads) == 1

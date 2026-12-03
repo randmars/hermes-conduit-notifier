@@ -27,6 +27,8 @@ def _load_plugin_api():
 api = _load_plugin_api()
 # The real transport, before the openai fixture stubs it.
 REAL_POST_SDP = api.gpt_live._post_sdp
+# The host's facts policy: the last seeded item of every subscription session.
+POLICY = api.gpt_live._briefing_item(api.gpt_live.GPT_LIVE_FACTS_POLICY)
 
 
 def _jwt(claims):
@@ -121,7 +123,7 @@ def test_session_uses_the_codex_sign_in_and_keeps_it_on_the_host(client, openai)
     assert body["session"]["model"] == "gpt-live-1-codex"
     assert body["session"]["audio"] == {"output": {"voice": "cove"}}
     assert body["session"]["delegation"] == {"type": "client"}
-    assert "initial_items" not in body["session"]
+    assert body["session"]["initial_items"] == [POLICY], "only the host's facts policy"
     assert GOOD_TOKEN not in response.text and "acct-1" not in response.text
 
 
@@ -136,7 +138,7 @@ def test_session_reads_the_profile_config_and_seeds_history(client, hermes, open
     assert session["model"] == "gpt-live-2-codex"
     assert session["audio"] == {"output": {"voice": "ember"}}
     assert session["instructions"].endswith("\n\nSpeak French.\n\n" + api.gpt_live.GPT_LIVE_WAIT_FOR_USER)
-    assert session["initial_items"] == history[-api.gpt_live.GPT_LIVE_MAX_HISTORY_ITEMS:]
+    assert session["initial_items"] == [*history[-api.gpt_live.GPT_LIVE_MAX_HISTORY_ITEMS:], POLICY]
     assert hermes.entered == ["coder"]
 
 
@@ -151,8 +153,10 @@ def test_session_voice_from_conduit_overrides_the_configured_voice(client, herme
 
 
 def _developer_text(session):
+    """The briefing's text: the first seeded item when it's a developer message
+    other than the host's facts policy."""
     first = (session.get("initial_items") or [{}])[0]
-    if first.get("role") != "developer":
+    if first.get("role") != "developer" or first == POLICY:
         return None
     return first["content"][0]["text"]
 
@@ -166,7 +170,7 @@ def test_session_briefing_is_the_first_seeded_item_not_the_instructions(client, 
     assert body["briefing_applied"] is True and body["briefing_clipped"] is False
     session = openai.calls[0][2]["session"]
     assert session["initial_items"] == [{"type": "message", "role": "developer",
-                                         "content": [{"type": "input_text", "text": "[Conduit rules]"}]}, *history]
+                                         "content": [{"type": "input_text", "text": "[Conduit rules]"}]}, *history, POLICY]
     assert "[Conduit rules]" not in session["instructions"]
     assert session["instructions"].endswith("Speak French.\n\n" + api.gpt_live.GPT_LIVE_WAIT_FOR_USER)
 
@@ -278,6 +282,9 @@ def test_seeded_items_never_exceed_the_codex_budget(client, openai, monkeypatch,
     # Counted on the wire, as posted (non-ASCII escaped), independently of the plugin's estimator.
     assert len(json.dumps(items)) / 4 <= api.gpt_live.CODEX_ITEMS_BUDGET_TOKENS
     assert api.gpt_live.CODEX_ITEMS_BUDGET_TOKENS < api.gpt_live.CODEX_ITEMS_MAX_TOKENS
+    # The host's facts policy always goes, last, whatever else had to be cut.
+    assert items[-1] == POLICY
+    items = items[:-1]
     seeded = items[0]["content"][0]["text"] if items and items[0]["role"] == "developer" else None
     if (briefing and "<hermes_" in briefing) or briefing == _briefing():
         # The rules, the call's own blocks and the language rule always go whole.
@@ -312,7 +319,7 @@ def test_a_briefing_whose_rules_alone_dont_fit_is_left_to_conduit():
     history = [_turn("user", "hi")]
     rules = "[Conduit rules. " + "x" * (api.gpt_live.CODEX_ITEMS_MAX_TOKENS * 4) + "]"
     items, applied, clipped = api.gpt_live._seeded_items(history, _briefing(rules=rules, memory="Likes tea. " * 500))
-    assert items == history and applied is False and clipped is False, "dropped, not reported as cut"
+    assert items == [*history, POLICY] and applied is False and clipped is False, "dropped, not reported as cut"
 
 
 def test_a_bracketed_line_that_doesnt_name_the_block_stays():
@@ -324,11 +331,14 @@ def test_a_bracketed_line_that_doesnt_name_the_block_stays():
 def test_history_keeps_its_newest_items_within_its_share():
     history = [_turn("user", f"{i} " + "words " * 200) for i in range(40)]
     items, applied, _ = api.gpt_live._seeded_items(history, _briefing())
+    assert items[-1] == POLICY
+    items = items[:-1]
     assert applied and items[-1] == history[-1]
     assert api.gpt_live._estimated_tokens(items[1:]) <= api.gpt_live.CODEX_HISTORY_MAX_TOKENS
     assert items[1:] == history[-(len(items) - 1):], "oldest turns go first, in order"
     alone, applied, _ = api.gpt_live._seeded_items(history, None)
-    assert not applied and len(alone) > len(items) - 1, "without a briefing the history has the whole budget"
+    assert alone[-1] == POLICY
+    assert not applied and len(alone) - 1 > len(items) - 1, "without a briefing the history has the whole budget"
 
 
 def test_the_api_path_keeps_the_briefing_in_its_instructions(client, hermes, openai):
@@ -340,6 +350,87 @@ def test_the_api_path_keeps_the_briefing_in_its_instructions(client, hermes, ope
     assert response.status_code == 200, response.text
     session = openai.calls[0][2]["session"]
     assert "[Conduit rules]" in session["instructions"]
+
+
+# --- The voice speaks only what Hermes returned (Rand's review, 2026-11-23) ------
+#
+# While Hermes fetched the next review item, the voice announced items that
+# exist nowhere ("a WhatsApp from Arianna Corrison", "John Ward cancelled lunch
+# with Sarah") and answered follow-ups about them. The persona's "don't guess
+# while waiting" is in the instructions, which gpt-live-1-codex never reads
+# (notifier#719), so the host's facts policy has to be a seeded item.
+
+# A review call as Conduit seeds it: its rules say to keep talking after a delegation.
+REVIEW_RULES = ("[Conduit voice app rules. Before delegating, acknowledge it out loud. Then keep "
+                "talking; the job's result arrives later on that delegation.]")
+REVIEW_HISTORY = [_turn("user", "Done and next"), _turn("assistant", "Done, moving on.")]
+
+
+@pytest.mark.parametrize("upstream", [False, True], ids=["plugin", "hermes"])
+@pytest.mark.parametrize("request_extra", [{}, {"briefing": REVIEW_RULES}, {"briefing": REVIEW_RULES, "call_opening": True},
+                                           {"greeting": "Hi"}], ids=["bare", "briefing", "hermes-called", "greeting"])
+def test_every_subscription_call_ends_its_seeded_items_with_the_facts_policy(client, openai, monkeypatch, upstream, request_extra):
+    calls = []
+    if upstream:
+        voice_live = _upstream(monkeypatch, calls)
+        voice_live.build_session_config = lambda history=None, *, live=None: {"session": {"initial_items": history}}
+    body = client.post(f"{BASE}/gpt-live/session", json={"sdp": OFFER, "history": REVIEW_HISTORY, **request_extra}).json()
+    assert body["ok"] is True
+    items = (calls[-1][2] if upstream else openai.calls[0][2])["session"]["initial_items"]
+    # Last, after Conduit's rules and the history, so the model reads it as the final word.
+    assert items[-1] == POLICY
+    assert items[-1 - len(REVIEW_HISTORY):-1] == REVIEW_HISTORY
+    if "briefing" in request_extra:
+        assert items[0] == api.gpt_live._briefing_item(REVIEW_RULES) and body["briefing_applied"] is True
+
+
+def test_the_facts_policy_forbids_inventing_items_while_a_delegation_runs():
+    policy = api.gpt_live.GPT_LIVE_FACTS_POLICY
+    for rule in ("takes precedence over any other guidance",  # over the app's "keep talking"
+                 "except what Hermes or Conduit told you on this call",
+                 "Never say a name, sender, company, subject, message content, count, date, recommendation or result",
+                 "never make up an example",
+                 "While a delegation is still running",
+                 "never announce the next item",
+                 "say it isn't back yet",
+                 "Let the user finish speaking"):
+        assert rule in policy
+    # It names no example people or items the model could repeat.
+    for invented in ("Arianna", "Corrison", "John Ward", "Yaroslav", "WhatsApp", "Slack", "LinkedIn"):
+        assert invented not in policy
+
+
+def test_the_facts_policy_never_claims_a_decision_went_through_before_conduit_says_so():
+    # A spoken yes reported as "sending that approval through now", then the call hung up
+    # before the approval reached Hermes (Studio, 2026-11-23 19:29).
+    policy = api.gpt_live.GPT_LIVE_FACTS_POLICY
+    for rule in ("never say it went through",
+                 "until Conduit's reply to that delegation says it went through",
+                 "say only that you're passing it on",
+                 "If the reply says it didn't go through",
+                 "Never end the call, say goodbye or delegate the end of the call while an approval or answer is still on its way"):
+        assert rule in policy
+    # Still the last seeded item, so it has the final word on the subscription path.
+    items, _, _ = api.gpt_live._seeded_items(REVIEW_HISTORY, None)
+    assert items[-1] == POLICY
+
+
+def test_the_api_path_and_the_ga_endpoint_get_the_policy_where_they_read_it(client, hermes, openai, monkeypatch):
+    # The public API's gpt-live-1 reads its instructions: the policy is there, after the persona.
+    hermes.config = {"voice": {"gpt_live": {"conduit_api_billing": True, "api_key": "sk-test", "instructions": "English only."}}}
+    openai.reply.update({"status": 200, "answer": json.dumps({"session": {"id": "s1"}, "transport": {"type": "webrtc", "sdp": ANSWER}}),
+                         "location": None})
+    assert client.post(f"{BASE}/gpt-live/session", json={"sdp": OFFER, "billing": "api"}).status_code == 200
+    instructions = openai.calls[0][2]["session"]["instructions"]
+    assert api.gpt_live.GPT_LIVE_FACTS_POLICY in instructions
+    assert instructions.index("Delegation policy:") < instructions.index("[Facts policy") < instructions.index("English only.")
+    # The subscription's own instructions carry it too, in case a model reads them.
+    hermes.config = {}
+    openai.calls.clear()
+    client.post(f"{BASE}/gpt-live/session", json={"sdp": OFFER})
+    assert api.gpt_live.GPT_LIVE_FACTS_POLICY in openai.calls[0][2]["session"]["instructions"]
+    # Codex's GA endpoint keeps the history alone, as before: Conduit appends its rules there.
+    assert api.gpt_live._seeded_items(REVIEW_HISTORY, None, facts_policy=False) == (REVIEW_HISTORY, False, False)
 
 
 @pytest.mark.parametrize("briefing", [5, "x" * (api.gpt_live.GPT_LIVE_MAX_BRIEFING_CHARS + 1), "😀" * (api.gpt_live.GPT_LIVE_MAX_BRIEFING_CHARS + 1)])
@@ -479,7 +570,7 @@ def test_hands_off_to_hermes_when_it_ships_the_exchange(client, hermes, openai, 
                     "briefing_clipped": False, "greeting_applied": False,
                     "session": {"id": "rtc_up"}, "transport": {"type": "webrtc", "sdp": ANSWER}}
     # Subscription is forced even when the desktop's own setting says api.
-    assert calls[0] == ("build", [{"type": "message"}], {"auth": "subscription", "subscription_voice": "ember",
+    assert calls[0] == ("build", [{"type": "message"}, POLICY], {"auth": "subscription", "subscription_voice": "ember",
                                                              "instructions": api.gpt_live.GPT_LIVE_WAIT_FOR_USER})
     assert calls[1] == ("exchange", OFFER, {"model": "upstream-model"})
     assert openai.calls == []
@@ -495,7 +586,7 @@ def test_hermes_path_reports_the_briefing_only_when_its_config_carries_it(client
     body = client.post(f"{BASE}/gpt-live/session", json={"sdp": OFFER, "briefing": "[Conduit rules]"}).json()
     assert body["briefing_applied"] is False, "Hermes dropped it, so Conduit must still send it"
     # Hermes is handed the briefing as the first seeded item, not in the instructions.
-    assert calls[0][1] == [api.gpt_live._briefing_item("[Conduit rules]")]
+    assert calls[0][1] == [api.gpt_live._briefing_item("[Conduit rules]"), POLICY]
     assert "[Conduit rules]" not in calls[0][2].get("instructions", "")
     _upstream(monkeypatch, [], built=lambda live: {"session": {"instructions": live.get("instructions", ""),
                                                                "audio": {"output": {"voice": "Marin"}}}})
@@ -530,7 +621,7 @@ def test_hermes_path_leaves_the_opening_to_conduit(client, openai, monkeypatch):
     calls.clear()
     body = client.post(f"{BASE}/gpt-live/session", json={"sdp": OFFER, "briefing": "About this call", "call_opening": True}).json()
     assert body["greeting_applied"] is False
-    assert calls[0][0] == "build" and calls[0][1] == [api.gpt_live._briefing_item("About this call")]
+    assert calls[0][0] == "build" and calls[0][1] == [api.gpt_live._briefing_item("About this call"), POLICY]
     assert "instructions" not in calls[0][2]
 
 
