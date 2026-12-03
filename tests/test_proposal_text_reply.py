@@ -75,7 +75,7 @@ def test_conduit_http_reply_is_recorded_and_reaches_asking_chat(on, hermes, home
         body = {'text': 'Next Friday after 4 ET.', 'at': card['at']}
         assert 'reply_text' in card['actions']
         path = f'{base}/{card_id}/reply_text'
-        assert client.post(path, json={'text': body['text']}).status_code == 409
+        assert client.post(path, json={'text': body['text'], 'at': card['at'] - 5}).status_code == 409
         answer = client.post(path, json=body)
         assert answer.status_code == 200 and answer.json()['status'] == 'answered'
         assert client.get(base).json()['counts']['questions'] == 0

@@ -6022,7 +6022,14 @@ def _app_answer(home: Path, item: str, action: str, body: Optional[dict] = None,
         # for the chat are one write (the outbox row).
         if as_text:
             current = store.proposal(item)
-            if current is None or current["status"] != "open" or body.get("at") != current["created_at"]:
+            # A card drawn without its stamp (herbot) or with a rounded one (JSON) still
+            # answers the open question: only a re-asked card must be refreshed.
+            at = body.get("at")
+            try:
+                stale = current is not None and at is not None and abs(float(at) - float(current["created_at"])) > 0.001
+            except (TypeError, ValueError):
+                stale = True
+            if current is None or current["status"] != "open" or stale:
                 return {"ok": False, "id": item, "error": "not_now", "note": "Refresh the card before replying."}
             if not coordinator:
                 return {"ok": False, "id": item, "error": "not_now", "note": "The chat that asked is unavailable."}
