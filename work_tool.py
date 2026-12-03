@@ -6131,10 +6131,16 @@ def _app_answer(home: Path, item: str, action: str, body: Optional[dict] = None,
     asked = store.proposal(item)
     if asked is None:
         return {"ok": False, "error": "no_such_work", "note": "That isn't one of this bot's questions."}
-    if not asked.get("chat") and policy(home) == "off":
+    headless = asked.get("source") in ("headless", "headless_free")
+    if headless:
+        from . import headless_ingress
+        ingress = headless_ingress.for_home(home)
+    else:
+        ingress = None
+    if not headless and not asked.get("chat") and policy(home) == "off":
         return {"ok": False, "error": "off", "note": "Bot workstreams are off for this bot."}
     # Asked before the lock: _bot_chat_of may read the bot's settings.
-    coordinator = asked.get("chat") or _bot_chat_of(home)
+    coordinator = "" if headless else (asked.get("chat") or _bot_chat_of(home))
     with _app_lock:
         # One about work resolved since the card was drawn has nothing left to decide.
         work_coord.open_questions(store)
@@ -6151,9 +6157,10 @@ def _app_answer(home: Path, item: str, action: str, body: Optional[dict] = None,
                 stale = True
             if current is None or current["status"] != "open" or stale:
                 return {"ok": False, "id": item, "error": "not_now", "note": "Refresh the card before replying."}
-            if not coordinator:
+            if not coordinator and not headless:
                 return {"ok": False, "id": item, "error": "not_now", "note": "The chat that asked is unavailable."}
-        done = work_coord.answer_tapped(store, item, answer, coordinator, choice, note, as_text=as_text)
+        done = work_coord.answer_tapped(store, item, answer, coordinator, choice, note, as_text=as_text,
+                                        ingress=ingress)
     line, kept = done.pop("line", ""), done.pop("outbox", "")
     if line:
         _queue_wake(home, coordinator, line, kind="answer", item=kept)

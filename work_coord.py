@@ -833,7 +833,8 @@ def _chat_gone(home: Path, chat: str) -> bool:
 
 def free_answer(row: dict) -> bool:
     """Whether the legacy `answer` action takes text (a kept, no-choice clarify)."""
-    return row.get("source") == "clarify" and not work_store.proposal_choices(row)
+    return ((row.get("source") == "clarify" or row.get("source") == "headless_free")
+            and not work_store.proposal_choices(row))
 
 
 def _answer(row: dict, given: str, *, as_text: bool = False) -> tuple[str, str]:
@@ -1095,7 +1096,7 @@ def is_question(ref: Any) -> bool:
 
 
 def answer_tapped(store: work_store.Store, item: str, answer: str, coordinator: str = "",
-                  choice: str = "", note: str = "", *, as_text: bool = False) -> dict:
+                  choice: str = "", note: str = "", *, as_text: bool = False, ingress: Any = None) -> dict:
     """The user's own answer to an open question, tapped on its card in
     Conduit: kept as theirs with no Bot Chat turn to record it. ``answer``
     is approved or declined, or "answered" with the ``choice`` they picked.
@@ -1110,6 +1111,18 @@ def answer_tapped(store: work_store.Store, item: str, answer: str, coordinator: 
     if row is None or row["status"] != "open":
         return {"ok": False, "id": item, "error": "not_now",
                 "note": f"{item} isn't waiting on an answer any more."}
+    headless = row.get("source") in ("headless", "headless_free")
+    if headless:
+        # Source-owned: no ingress wired, or a stale source, refuses before any write.
+        from . import headless_ingress
+        if ingress is None:
+            return {"ok": False, "id": item, "error": "unavailable", "note": "headless ingress is not wired"}
+        refused = headless_ingress.answer_gate(ingress, row, answer)
+        if refused:
+            return refused
+        if as_text:  # approval-looking or typed text is only data; no coordinator line
+            coordinator = ""
+        coordinator = ""  # headless: no chat wake, the source receipt is the only consumer
     choices = work_store.proposal_choices(row)
     if as_text:
         if answer != "answered" or not choice.strip() or len(choice) > REPLY_TEXT_CHARS:
@@ -1147,8 +1160,12 @@ def answer_tapped(store: work_store.Store, item: str, answer: str, coordinator: 
                                   or bool(row.get("going_ahead")))
     note = _short(note, PROPOSAL_CHARS)
     kept = (f"{choice}: {note}" if choice else note) if note else choice
+    record = None
+    if headless:
+        from . import headless_ingress
+        record = headless_ingress.record_answer
     done = store.proposal_answer(item, answer, kept, target=coordinator if told else "",
-                                 line=line if told else None)
+                                 line=line if told else None, record=record)
     if done is None:
         return {"ok": False, "id": item, "error": "not_now",
                 "note": f"{item} isn't waiting on an answer any more."}

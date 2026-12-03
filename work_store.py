@@ -979,7 +979,8 @@ class Store:
         return next((row for row in rows if wanted & set(proposal_refs(row))), None)
 
     def proposal_answer(self, item: str, status: str, answer: str = "", *, target: str = "",
-                        line: Optional[Callable[[dict], str]] = None) -> Optional[dict]:
+                        line: Optional[Callable[[dict], str]] = None,
+                        record: Optional[Callable[[Any, dict], None]] = None) -> Optional[dict]:
         """The user's answer to an open proposal; None when it isn't open.
         With ``target`` and ``line`` (the answer's line for that Bot Chat's
         next work update), the line is in the outbox in the same write, as
@@ -992,6 +993,8 @@ class Store:
                                   "status = 'open'", (status, answer, time.time(), item)).rowcount
             row = con.execute("SELECT * FROM proposals WHERE id = ?", (item,)).fetchone() if changed else None
             done = dict(row) if row else None
+            if done is not None and record is not None:
+                record(con, done)  # headless source receipt: same transaction as the answer
             if done is not None and target and line is not None:
                 done["outbox"] = f"out-{uuid.uuid4().hex[:16]}"
                 done["line"] = line(done)
