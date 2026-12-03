@@ -5958,12 +5958,17 @@ def _answer_for_another_chat(home: Path, args: dict, session_id: Any, chat: str)
         return None
     if not work_coord.user_wrote(home, session_id):
         return None
-    status, choice = work_coord.answer_given(asked, " ".join(str(args.get("answer") or "").split()))
+    explicit = args.get("as_text") is True
+    status, choice = work_coord.answer_given(asked, str(args.get("answer") or ""), as_text=explicit)
     if not status:
         return None
     words = " ".join(str(args.get("note") or "").split())
     if status == "answered":
-        done = _app_answer(home, wanted, work_coord.APP_PICK, {"choice": choice}, note=words)
+        if work_coord.is_text_answer(asked, choice, explicit):
+            done = _app_answer(home, wanted, work_coord.APP_TEXT, {"text": choice, "at": asked["created_at"]},
+                               note=words)
+        else:
+            done = _app_answer(home, wanted, work_coord.APP_PICK, {"choice": choice}, note=words)
     else:
         done = _app_answer(home, wanted, next(key for key, value in work_coord.APP_ANSWERS.items() if value == status),
                            note=words)
@@ -5984,7 +5989,15 @@ def _app_answer(home: Path, item: str, action: str, body: Optional[dict] = None,
     Bot Chat, or the other chat the question was asked in. A Bot Chat's no
     to a question it waited on only stays on its board."""
     body = body if isinstance(body, dict) else {}
-    if action == work_coord.APP_PICK:
+    as_text = action == work_coord.APP_TEXT
+    if as_text:
+        choice = body.get("text")
+        if not isinstance(choice, str) or not choice.strip():
+            return {"ok": False, "error": "missing", "note": "Give the text of your reply."}
+        if len(choice) > work_coord.REPLY_TEXT_CHARS:
+            return {"ok": False, "error": "too_long", "note": "Keep your reply to 3000 characters."}
+        answer = "answered"
+    elif action == work_coord.APP_PICK:
         answer, choice = "answered", " ".join(str(body.get("choice") or "").split())
     elif action == work_coord.APP_DISMISS:
         answer, choice = "dismissed", ""
@@ -6007,7 +6020,13 @@ def _app_answer(home: Path, item: str, action: str, body: Optional[dict] = None,
         work_coord.open_questions(store)
         # One answer: a second tap finds it answered. The answer and its line
         # for the chat are one write (the outbox row).
-        done = work_coord.answer_tapped(store, item, answer, coordinator, choice, note)
+        if as_text:
+            current = store.proposal(item)
+            if current is None or current["status"] != "open" or body.get("at") != current["created_at"]:
+                return {"ok": False, "id": item, "error": "not_now", "note": "Refresh the card before replying."}
+            if not coordinator:
+                return {"ok": False, "id": item, "error": "not_now", "note": "The chat that asked is unavailable."}
+        done = work_coord.answer_tapped(store, item, answer, coordinator, choice, note, as_text=as_text)
     line, kept = done.pop("line", ""), done.pop("outbox", "")
     if line:
         _queue_wake(home, coordinator, line, kind="answer", item=kept)

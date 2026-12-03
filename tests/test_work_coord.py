@@ -566,7 +566,7 @@ def test_a_question_is_answered_with_a_tap_and_a_yes_is_the_users_turn(on, herme
     listed = work.app_list(on.home)
     assert listed["counts"]["questions"] == 1 and listed["counts"]["needs_you"] == 0
     shown = next(item for item in listed["coordination"]["items"] if item["id"] == first)
-    assert shown["actions"] == ["approve", "decline", "dismiss"]
+    assert shown["actions"] == ["approve", "decline", "reply_text", "dismiss"]
     assert work.app_act(on.home, first, "stop")["error"] == "unknown_action"
     assert work.app_act(on.home, "P9", "approve")["error"] == "no_such_work"
     done = work.app_act(on.home, "p1", "approve")
@@ -798,7 +798,7 @@ def test_another_chat_asks_with_choices_and_the_tapped_answer_goes_back_there(on
                                   "choices": ["Roll back", "Keep diagnosing"]}, session_id=OTHER_CHAT)
     assert again["error"] == "already_asked"
     card = coord.question_card(row)
-    assert card["chat"] == OTHER_CHAT and card["actions"] == ["answer", "dismiss"]
+    assert card["chat"] == OTHER_CHAT and card["actions"] == ["answer", "reply_text", "dismiss"]
     assert card["choices"] == ["Roll back", "Keep diagnosing"] and card["recommended"] == "Roll back"
     shown = next(entry for entry in work.app_list(on.home)["coordination"]["items"] if entry["id"] == item)
     assert shown["chat"] == OTHER_CHAT
@@ -949,7 +949,7 @@ def test_a_clarify_that_ran_out_is_kept_and_answered_in_words_or_with_a_choice(o
     assert "P1, P2" in kept["notice"] and "Needs you" in kept["notice"]
     first, second = on.proposal("P1"), on.proposal("P2")
     assert first["source"] == "clarify" and first["source_id"] == "conduit-push-abc" and first["chat"] == OTHER_CHAT
-    assert coord.question_card(first)["actions"] == ["answer", "dismiss"] and coord.question_card(second)["actions"] == ["answer", "dismiss"]
+    assert coord.question_card(first)["actions"] == ["answer", "reply_text", "dismiss"] and coord.question_card(second)["actions"] == ["answer", "reply_text", "dismiss"]
     assert work.app_act(on.home, "P2", "answer", {"choice": "Ship it Friday"})["answer"] == "Ship it Friday"
     batched()
     # Answered, submitted or a refused unsealed answer: nothing is kept.
@@ -1000,7 +1000,7 @@ def test_a_reworded_question_takes_its_new_choices_and_a_peers_chat_asks_nothing
     row = on.proposal(item)
     assert work.work_store.proposal_choices(row) == ["Restart now", "Wait for tonight"]
     assert row["recommended"] == "Wait for tonight" and row["going_ahead"]
-    assert coord.question_card(row)["actions"] == ["answer", "dismiss"]
+    assert coord.question_card(row)["actions"] == ["answer", "reply_text", "dismiss"]
     assert out["going_ahead"] and "«Wait for tonight»" in out["note"]
     # A reword that only adds evidence keeps its choices, recommended one and going ahead.
     kept = call("work_propose", {"replaces": item, "text": "How should the watcher come back? It crashed twice."},

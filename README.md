@@ -1865,8 +1865,11 @@ question or a small task doesn't start a workstream. Change it in Conduit
   list past the turn and restarts until you answer or dismiss it, she
   withdraws it, or you delete its chat (filing the chat keeps it). Dismiss
   takes it off your list with no answer, and she's told it was dismissed,
-  never a yes, no or pick (plugin 0.195.0+). Your tap goes back to the
-  chat that asked as a message she acts on. Under `auto` she may carry on
+  never a yes, no or pick (plugin 0.195.0+). Your answer goes back to the
+  chat that asked. Clients that see `reply_text` on a question can offer
+  a typed reply beside its buttons: send `text` and the card's `at` to
+  the `reply_text` action. Your words close the question and reach that chat
+  without approving or declining anything, even if you type those words. Under `auto` she may carry on
   with her recommendation meanwhile and undo it if you pick otherwise; under
   `ask` she waits, and she always waits on a step that can't be undone. A
   clarify question nobody answers in time (one asked as a question batch,

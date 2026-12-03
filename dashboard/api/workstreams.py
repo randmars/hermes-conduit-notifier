@@ -205,7 +205,10 @@ async def post_workstream_action(ref: str, action: str, request: Request, respon
     With a question's id for ``ref`` (P1, from ``coordination``'s items or
     ``/waiting``'s ``questions``, whose ``actions`` name these while it's
     open): ``approve`` or ``decline``, or ``answer`` ({"choice"}: one of its
-    ``choices``, or the user's words for a kept clarify question), the user's
+    ``choices``, or the user's words for a kept clarify question), or
+    ``reply_text`` ({"text": verbatim reply, "at": the card's creation timestamp}).
+    ``reply_text`` is advertised in open cards' actions and never records
+    approval or decline, even if the text says so. This is the user's
     own answer to what the bot asked them. It goes to the chat that asked
     (the Bot Chat, or the question's ``chat``) as a work update it acts on;
     the answer has ``id`` and ``status``."""
