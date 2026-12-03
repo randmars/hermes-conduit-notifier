@@ -52,7 +52,6 @@ from __future__ import annotations
 from collections import OrderedDict
 import contextlib
 from copy import deepcopy
-import hashlib
 import itertools
 import json
 import logging
@@ -2420,9 +2419,14 @@ def _with_unsent_brief(store: work_store.Store, work: work_store.Work, words: st
     return f"{briefs[-1]['text']}\n\n{words}"
 
 
+def _send_unconfirmed(error: Exception) -> bool:
+    return isinstance(error, work_broker.BrokerError) and (
+        error.reason == work_broker.OWNER_UNCONFIRMED or (error.timed_out and error.submitted))
+
+
 def _deliver(store: work_store.Store, broker: work_broker.Broker, work: work_store.Work, words: str, how: str,
              kind: str = "send", answer: str = "", since: Optional[float] = None, own: bool = False,
-             said: str = "") -> dict:
+             said: str = "", exact_interruption: bool = False, continuing: bool = False) -> dict:
     """Words into a workstream, through the outbox: running work takes them
     as ``how`` says, idle work starts a turn with them (a slot allowing).
     ``answer``: the user's own answer, when the words carry one; a
@@ -2436,6 +2440,12 @@ def _deliver(store: work_store.Store, broker: work_broker.Broker, work: work_sto
         return {"ok": True, "ref": work.ref, "title": work.title, "outcome": "answered",
                 "note": f"{work.ref} was waiting on the user's answer to its question: this answered it, "
                         "and it carries on."}
+    if exact_interruption and not store.reopen(work.ref, running_limit=store.max_running(), interruption=work):
+        current = store.get(work.ref)
+        if not _same_resumable_interruption(current, work):
+            return _stale_interruption(work)
+        return {"ok": False, "ref": work.ref, "error": "busy",
+                "note": "This bot is at its running workstream limit. Try again when a slot opens."}
     store.set_meta(_STOPPED_START + work.ref, "")  # sent words start it again
     with _wake_lock:
         _stopped_agents.pop((str(home), work.ref), None)
@@ -2443,7 +2453,9 @@ def _deliver(store: work_store.Store, broker: work_broker.Broker, work: work_sto
     # Marked running first: a turn that ends before the send returns then
     # settles the row, and nothing after the send puts it back. Idle work
     # takes a slot under the bot's limit, as a start does.
-    if work.status in _RUNNING_STATES:
+    if exact_interruption:
+        pass  # already claimed transactionally above
+    elif work.status in _RUNNING_STATES:
         store.update(work.ref, closed_at=0.0, resolved_by="", error="")
     elif not store.reopen(work.ref, running_limit=store.max_running()):
         store.outbox_done(item, "refused")
@@ -2463,12 +2475,17 @@ def _deliver(store: work_store.Store, broker: work_broker.Broker, work: work_sto
         with _wake_lock:
             _redirecting.discard(pending)
         store.outbox_done(item, "refused")
-        store.update(work.ref, status=work.status, closed_at=work.closed_at, error=work.error, only_if=("running",))
+        maybe_sent = _send_unconfirmed(error)
+        # Store the hold in the same transaction as restoring the idle row.
+        # A lost receipt must not surface a fresh Continue, even after reload.
+        hold = {"continue_unconfirmed": True} if continuing and maybe_sent else {}
+        store.update(work.ref, status=work.status, closed_at=work.closed_at, error=work.error,
+                     only_if=("running",), **hold)
         if not isinstance(error, work_broker.BrokerError):
             logger.warning("conduit_push: sending to a workstream failed", exc_info=True)
             return {"ok": False, "ref": work.ref, "title": work.title, "error": "hermes",
                     "note": f"Hermes couldn't take it: {type(error).__name__}"}
-        if error.reason == work_broker.OWNER_UNCONFIRMED or (error.timed_out and error.submitted):
+        if maybe_sent:
             # Hermes may already have it queued: sent again, it would run twice.
             # (A timeout while reopening the session isn't this: nothing was
             # submitted yet.)
@@ -3098,6 +3115,8 @@ def _recover(home: Path, store: work_store.Store, broker: Optional[work_broker.B
 
 def _recover_one(home: Path, store: work_store.Store, broker: Optional[work_broker.Broker], work: work_store.Work,
                  mode: str, gap: Optional[dict]) -> None:
+    if work.continue_unconfirmed:
+        return  # a prior Continue may still run; a restart is not a receipt
     ref = work.ref
     if _from_call(work):
         # Its call is gone with the restart, and nobody would hear what a
@@ -3111,14 +3130,26 @@ def _recover_one(home: Path, store: work_store.Store, broker: Optional[work_brok
                           "check": gap.get("check")})
     finished = [step for step in steps if step["ended_at"] and step["outcome"] == "ok"
                 and not _reads_only(step["tool"])]
-    store.close_open_steps(ref, "interrupted")
-    store.set_meta(_CHECK + ref, "")  # an earlier restart's step isn't this one's
-    # Read before a continue is sent: the turn it starts clears the disk copy.
-    held = _kept_held(store, ref)
+
     # A row from before turns were stamped can still have run: its steps say so.
     # A job a call started: the phone sent its prompt itself, so it may
     # have begun whether or not its first turn was seen.
     began = bool(work.turn_at) or bool(store.steps(ref, limit=1)) or bool(_call_of(work))
+    claimed = False
+    if began and not uncertain and mode == "continue" and not store.get_meta(_CONTINUED + ref) and broker is not None:
+        # Recovery's journal describes this interruption, not whatever state
+        # a tap, another sweep or a new turn has since left in the row.
+        claimed = store.reopen(ref, running_limit=store.max_running(), interruption=work)
+        if not claimed and not _same_resumable_interruption(store.get(ref), work):
+            return  # obsolete, or a Continue may already be queued; not a slot refusal
+
+    def settle_journal() -> str:
+        store.close_open_steps(ref, "interrupted")
+        store.set_meta(_CHECK + ref, "")  # an earlier restart's step isn't this one's
+        # Read before a continue is sent: the turn it starts clears the disk copy.
+        return _kept_held(store, ref)
+
+    held = "" if claimed else settle_journal()
     briefs = store.outbox_rows(ref, "start") if not began and work.session_id else []
     if any(row["accepted_at"] or _in_transcript(home, work.session_id, row["text"]) for row in briefs):
         # Hermes took the brief, but no turn of it was seen to start: it may
@@ -3152,14 +3183,14 @@ def _recover_one(home: Path, store: work_store.Store, broker: Optional[work_brok
                 "instructions). That step may or may not have taken effect, so it wasn't continued. Ask the "
                 "user whether to check first, continue or stop it. To check first, work_send it: "
                 f"“{check}”")
-    elif mode == "continue" and not store.get_meta(_CONTINUED + ref) and broker is not None \
-            and store.reopen(ref, running_limit=store.max_running(), if_open=True):
+    elif claimed and broker is not None:
         done = ("Steps that already finished (don't repeat them): "
                 + "; ".join(_cut(f"{_shown_tool(step['tool'])}: {step['summary']}", 120) for step in finished[-8:])
                 + ". ") if finished else ""
         text = CONTINUE.format(done=done)
         item = ""
         try:
+            held = settle_journal()
             item = store.outbox_add(ref, "continue", work.session_id, text)
             # Before the send: a crash once Hermes has it must not continue it again.
             store.set_meta(_CONTINUED + ref, str(time.time()))
@@ -3167,13 +3198,18 @@ def _recover_one(home: Path, store: work_store.Store, broker: Optional[work_brok
             yolo = _yolo(home, store, ref)
             outcome, tip = broker.send(work.session_id, text, "after", yolo=yolo)
             _yolo_sent(store, ref, yolo)
-        except Exception as error:  # noqa: BLE001 — it stays interrupted, for the user to continue
+        except Exception as error:  # noqa: BLE001 — free the slot without reoffering an uncertain send
             store.set_meta(_CONTINUED + ref, "")
-            store.update(ref, status="interrupted", only_if=("running",))
+            maybe_sent = _send_unconfirmed(error)
+            store.update(ref, status="interrupted", only_if=("running",), continue_unconfirmed=maybe_sent)
             if item:
                 store.outbox_done(item, "refused")
-            line = (f"- {ref} “{work.title}” stopped when Hermes restarted, with nothing uncertain in flight, "
-                    f"but couldn't be continued ({_cut(error, 120)}). work_send continues it.")
+            if maybe_sent:
+                line = (f"- Hermes couldn't confirm it continued {ref} “{work.title}” after the restart. It may "
+                        "already be queued; don't continue it again. Check its chat for the next update.")
+            else:
+                line = (f"- {ref} “{work.title}” stopped when Hermes restarted, with nothing uncertain in flight, "
+                        f"but couldn't be continued ({_cut(error, 120)}). work_send continues it.")
         else:
             store.outbox_done(item, "queued" if outcome == "queued" else "accepted")
             if tip and tip != work.session_id:
@@ -4824,7 +4860,16 @@ def _turn_started(session_id: Any) -> bool:
     # On disk too: after a restart, the steps since then are the turn it stopped.
     # Its host is the process running this turn, wherever it was started or
     # sent from, so only a restart of this one takes it for stopped (notifier#744).
-    work_store.Store(home).update(work.ref, turn_at=began, host=_host_stamp())
+    store = work_store.Store(home)
+    stamp = {"turn_at": began, "host": _host_stamp(), "continue_unconfirmed": False}
+    if work.status == "interrupted":
+        # Withdraw Continue in the same commit that releases its hold. A
+        # real turn takes its slot even past the limit, unlike a dispatch.
+        if store.update(work.ref, status="running", closed_at=0.0, resolved_by="", error="",
+                        only_if=("interrupted",), **stamp) is None:
+            store.update(work.ref, only_if=_RUNNING_STATES, **stamp)  # a concurrent claim may have won
+    else:
+        store.update(work.ref, only_if=(work.status,), **stamp)
     if work_store.Store(home).get_meta(_CHECK + work.ref):
         work_store.Store(home).set_meta(_CHECK + work.ref, "")  # a new turn: nothing left to check first
     _watch_shutdown()  # so a restart during it is told from a user's stop
@@ -4844,13 +4889,14 @@ def _turn_started(session_id: Any) -> bool:
         threading.Thread(target=_stop_late_turn, args=(home, str(session_id)),
                          name="conduit-work-stop", daemon=True).start()
         return True
-    if work.status not in _RUNNING_STATES or work.status == "starting":
+    if work.status == "interrupted":
+        pass  # handled with the turn stamp above
+    elif work.status not in _RUNNING_STATES or work.status == "starting":
         # A turn of it began, so its brief went in. Already running in Hermes, so it takes its slot even past the limit;
         # work_start and work_send keep to the count.
-        work_store.Store(home).update(work.ref, status="running", closed_at=0.0, resolved_by="",
-                                      error="", only_if=(work.status,))
+        store.update(work.ref, status="running", closed_at=0.0, resolved_by="", error="", only_if=(work.status,))
     elif work.error == _BRIEF_UNSENT:
-        work_store.Store(home).update(work.ref, error="")  # its brief came, and a turn of it ran
+        store.update(work.ref, error="")  # its brief came, and a turn of it ran
     if (work.progress or {}).get("ready") or (work.progress or {}).get("screen"):
         # A new turn: its own result says again whether it's for the user to
         # look at, and whether it needs them on the screen.
@@ -4936,7 +4982,7 @@ def _turn_finished(session_id: Any, *, failed: bool, interrupted: bool) -> bool:
         with _wake_lock:
             began = _turn_began.pop(_began_key(home, work.ref), None)
         _notice_user_words(home, store, work, began)
-        store.update(work.ref, status="interrupted", last_result=text, only_if=_SETTLES)
+        store.update(work.ref, status="interrupted", last_result=text, interruption_manual=True, only_if=_SETTLES)
         return True
     with _wake_lock:
         began = _turn_began.pop(_began_key(home, work.ref), None)
@@ -5714,6 +5760,47 @@ def app_list(home: Path, *, resolved: bool = False, before: Optional[float] = No
     return deepcopy(out) if not resolved else out
 
 
+def _can_continue_interruption(work: work_store.Work) -> bool:
+    return (work.kind == "workstream" and work.status == "interrupted" and not work.interruption_manual
+            and not work.continue_unconfirmed
+            and not work.closed_at and bool(work.session_id))
+
+
+def _same_resumable_interruption(current: Optional[work_store.Work], previous: work_store.Work) -> bool:
+    return bool(current and _can_continue_interruption(current) and current.session_id == previous.session_id
+                and current.interruption_key == previous.interruption_key)
+
+
+def _stale_interruption(work: work_store.Work) -> dict:
+    return {"ok": False, "ref": work.ref, "error": "invalid",
+            "note": f"{work.ref}'s interruption is no longer resumable."}
+
+
+def interrupted_waits(home: Path, *, _snapshot: Optional[work_store.Store] = None) -> list[dict]:
+    """Read interrupted workstreams that still offer Continue.
+
+    This deliberately bypasses ``app_list``: a waiting-list read must not
+    sweep, recover, replay, or mutate the profile or its filesystem.
+    """
+    home = Path(home)
+    if _snapshot is None:
+        if not work_store.exists(home):
+            return []
+        with work_store.Store(home).read_snapshot() as snapshot:
+            return interrupted_waits(home, _snapshot=snapshot)
+    if _snapshot.home != home or _snapshot.policy() == "off":
+        return []
+    rows = []
+    for work in _snapshot.open_interruptions():
+        if (not _can_continue_interruption(work)
+                or "continue" not in _app_actions(work, _app_uncertain(_snapshot, work))):
+            continue
+        rows.append({"id": work.interruption_key, "kind": "interrupted",
+                     "session_ids": [work.session_id], "title": work.title,
+                     "at": work.updated_at, "work_ref": work.ref})
+    return rows
+
+
 def _panel_data(store: work_store.Store, *, resolved: bool, before: Optional[float]) -> dict:
     """Read the registry in one transaction, without holding a slot for live RPCs."""
     with store.read_snapshot() as db:
@@ -5880,8 +5967,12 @@ def _app_actions(work: work_store.Work, uncertain: bool) -> list[str]:
         # Nothing ran: the user's reply is its brief.
         return ["stop", "send"] if work.status == "interrupted" else ["send"]
     if work.status == "interrupted":
+        if work.continue_unconfirmed:
+            return ["stop", "send"]
         return ["check", "continue", "stop", "send"] if uncertain else ["continue", "stop", "send"]
     if work.status == "stopped":
+        if work.continue_unconfirmed:
+            return ["send"]
         return ["check", "continue", "send"] if uncertain else ["continue", "send"]
     return ["send"]
 
@@ -6098,6 +6189,15 @@ def _app_act(store: work_store.Store, broker: work_broker.Broker, ref: str, acti
         return {"ok": False, "error": "no_such_work", "note": "That isn't one of this bot's workstreams."}
     if action in APP_APPROVAL:
         return _app_answer_approval(store, broker, work, action, body)
+    exact_interruption = action == "continue" and "interruption_id" in body
+    if exact_interruption:
+        interruption_id = body.get("interruption_id")
+        if (not isinstance(interruption_id, str) or not interruption_id
+                or not _can_continue_interruption(work) or interruption_id != work.interruption_key):
+            return _stale_interruption(work)
+    elif action == "continue" and work.continue_unconfirmed:
+        return {"ok": False, "ref": work.ref, "error": "maybe_sent",
+                "note": "Continue may already be queued. Don't send it again; open the chat to check."}
     uncertain = _app_uncertain(store, work)
     allowed = _app_actions(work, uncertain)
     if action not in allowed:
@@ -6151,8 +6251,12 @@ def _app_act(store: work_store.Store, broker: work_broker.Broker, ref: str, acti
                     if work.error else "")
             words = APP_CONTINUE_UNCERTAIN.format(step=step or "a step") if uncertain else APP_CONTINUE
             how = "after"
+        # Old Work panels omit the ID. Their snapshot is still the claim key
+        # when continuing a resumable interruption; manual stops keep their legacy path.
+        claim_interruption = action == "continue" and _can_continue_interruption(work)
         answer = _deliver(store, broker, work, words, how, kind="user_send",
-                          answer=words if action == "send" else "")
+                          answer=words if action == "send" else "", exact_interruption=claim_interruption,
+                          continuing=action == "continue")
         if answer.get("ok") and action in ("check", "continue"):
             store.set_meta(_CHECK + work.ref, "")
     now = store.get(work.ref)
