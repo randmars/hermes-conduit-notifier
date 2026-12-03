@@ -649,7 +649,7 @@ SCHEMA = {
                     "the answer can come later: the question stays on the user's Needs you list until they "
                     "answer or dismiss it or you withdraw it, past this turn and restarts, and their answer comes "
                     "back to this chat as a new message. Call it with text (the question, with what you found and what "
-                    "you recommend) and, for options, choices (two to four) with the one you recommend; you get "
+                    "you recommend) and choices (always two to four specific options) with the one you recommend; you get "
                     "an id (P1), and ask them in your reply. going_ahead says you carry on with your "
                     "recommendation until they answer; only when the coordination setting is Auto, and never "
                     "for a step that can't be undone (sending outside, deleting, paying, merging, changing "
@@ -669,7 +669,8 @@ SCHEMA = {
         "text": {"type": "string", "description": "The question or what you propose, with the evidence, in a line "
                                                   "or two."},
         "choices": {"type": "array", "items": {"type": "string"},
-                    "description": "Two to four short options, when it isn't a yes or no."},
+                    "description": "Required: two to four short, specific options (a yes or no written out); "
+                                   "the user can also type their own answer."},
         "recommended": {"type": "string", "description": "The choice you recommend, one of choices."},
         "going_ahead": {"type": "boolean",
                         "description": "You carry on with your recommendation until they answer (Auto only, "
