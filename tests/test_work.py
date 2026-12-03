@@ -355,6 +355,45 @@ def test_continue_wait_id_is_one_shot_and_reinterruption_gets_a_new_id(on, herme
     assert work.app_act(on.home, "W1", "continue")["ok"]  # older Work panel clients
 
 
+@pytest.mark.parametrize("reason,timed_out,submitted", [
+    ("SESSION_OWNER_UNCONFIRMED", False, False), ("", True, True), ("", True, False),
+])
+def test_interrupted_continue_is_not_reoffered_after_a_lost_receipt(on, hermes, monkeypatch,
+                                                                  reason, timed_out, submitted):
+    start()
+    on.update("W1", status="interrupted")
+    first, = work.interrupted_waits(on.home)
+    broker = sys.modules["conduit_push.work_broker"]
+    attempts = []
+
+    def lost_receipt(*args, **kwargs):
+        attempts.append(args)
+        error = broker.BrokerError("No receipt", reason=reason, timed_out=timed_out)
+        error.submitted = submitted
+        raise error
+
+    monkeypatch.setattr(broker.Broker, "send", lost_receipt)
+    answer = work.app_act(on.home, "W1", "continue", {"interruption_id": first["id"]})
+    assert answer["error"] == ("maybe_sent" if reason or submitted else "hermes")
+    if not reason and not submitted:
+        assert len(work.interrupted_waits(on.home)) == 1  # nothing sent; retry remains possible
+        return
+    assert work.interrupted_waits(on.home) == []
+    assert "continue" not in answer["work"]["actions"]
+    held = store_mod.Store(on.home).get("W1")
+    assert held.continue_unconfirmed
+    work._recover_one(on.home, on, broker.Broker(on.home), held, "continue", None)
+    assert not work.app_act(on.home, "W1", "continue", {"interruption_id": first["id"]})["ok"]
+    assert not work.app_act(on.home, "W1", "continue", {"interruption_id": held.interruption_key})["ok"]
+    assert work.app_act(on.home, "W1", "continue")["error"] == "maybe_sent"
+    assert len(attempts) == 1
+    assert not on.outbox_pending()
+    work.turn_started(WORKER_1)
+    on.update("W1", status="interrupted")  # later interruption after observed turn
+    latest, = work.interrupted_waits(on.home)
+    assert latest["id"] != first["id"]
+
+
 def test_interruption_from_before_the_schema_change_can_continue_without_read_migration(on, hermes):
     import sqlite3
 
@@ -363,6 +402,7 @@ def test_interruption_from_before_the_schema_change_can_continue_without_read_mi
     with sqlite3.connect(on.path) as connection:
         connection.execute("ALTER TABLE work DROP COLUMN interruption_id")
         connection.execute("ALTER TABLE work DROP COLUMN interruption_manual")
+        connection.execute("ALTER TABLE work DROP COLUMN continue_unconfirmed")
     before = on.path.read_bytes()
     rows = work.interrupted_waits(on.home)
     assert rows and rows[0]["id"].startswith("iw_")

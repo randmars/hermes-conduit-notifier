@@ -190,7 +190,8 @@ _ADDED_COLUMNS = (("progress", "TEXT NOT NULL DEFAULT '{}'"), ("turn_at", "REAL 
                   ("reopened_at", "REAL NOT NULL DEFAULT 0"), ("left_alone_at", "REAL NOT NULL DEFAULT 0"),
                   ("host", "TEXT NOT NULL DEFAULT ''"),
                   ("interruption_id", "TEXT NOT NULL DEFAULT ''"),
-                  ("interruption_manual", "INTEGER NOT NULL DEFAULT 0"))
+                  ("interruption_manual", "INTEGER NOT NULL DEFAULT 0"),
+                  ("continue_unconfirmed", "INTEGER NOT NULL DEFAULT 0"))
 # The same for the outbox: when a send showed in its target's saved messages,
 # and whether a turn the Bot Chat started itself sent it (work_coord).
 _ADDED_OUTBOX_COLUMNS = (("delivered_at", "REAL NOT NULL DEFAULT 0"), ("own", "INTEGER NOT NULL DEFAULT 0"),
@@ -263,6 +264,7 @@ class Work:
     # Opaque generation for the current interrupted state.
     interruption_id: str = ""
     interruption_manual: bool = False
+    continue_unconfirmed: bool = False
 
     @property
     def interruption_key(self) -> str:
@@ -682,7 +684,8 @@ class Store:
                 row = con.execute("SELECT * FROM work WHERE ref = ?", (ref,)).fetchone()
                 current = _work(row) if row else None
                 if (current is None or current.kind != "workstream" or current.status != "interrupted"
-                        or current.closed_at or current.interruption_manual or not current.session_id
+                        or current.closed_at or current.interruption_manual or current.continue_unconfirmed
+                        or not current.session_id
                         or current.session_id != interruption.session_id
                         or current.interruption_key != interruption.interruption_key):
                     return False
@@ -705,7 +708,7 @@ class Store:
         those states)."""
         allowed = {"session_id", "status", "last_result", "error", "title", "goal", "cwd", "repo", "seen_at",
                    "closed_at", "turn_at", "pinned_at", "resolved_by", "reopened_at", "left_alone_at", "host",
-                   "interruption_manual",
+                   "interruption_manual", "continue_unconfirmed",
                    *_JSON_FIELDS}
         unknown = set(fields) - allowed
         if unknown:
@@ -719,7 +722,7 @@ class Store:
         values = {key: (json.dumps(value) if key in _JSON_FIELDS else value) for key, value in fields.items()}
         # Seen marks, a worker's checklist and the user's pin aren't changes
         # the coordinator's "new since your last turn" is about, nor is which process runs it.
-        if set(fields) - {"seen_at", "progress", "turn_at", "pinned_at", "left_alone_at", "host"}:
+        if set(fields) - {"seen_at", "progress", "turn_at", "pinned_at", "left_alone_at", "host", "continue_unconfirmed"}:
             values["updated_at"] = time.time()
         if not values:
             return self.get(ref)
@@ -1151,6 +1154,7 @@ def _work(row: sqlite3.Row) -> Work:
     data = dict(row)
     data.setdefault("interruption_id", "")
     data["interruption_manual"] = bool(data.get("interruption_manual"))
+    data["continue_unconfirmed"] = bool(data.get("continue_unconfirmed"))
     for key in _JSON_FIELDS:
         try:
             value = json.loads(data.get(key) or "{}")
