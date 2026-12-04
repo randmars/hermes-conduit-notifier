@@ -297,8 +297,23 @@ class ScheduledWindowAdapter(Adapter):
         self.bindings, self.profile, self.target = Path(bindings), profile, target
 
     def _binding(self, job_id):
-        data = json.loads(self.bindings.read_text())
-        return next((b for b in data.get("bindings", []) if b.get("job_id") == job_id), None)
+        """One typed snapshot of the job's binding, or a structured refusal if the file or the
+        entry is malformed. Never returns a partially trusted entry."""
+        try:
+            data = json.loads(self.bindings.read_text())
+            items = data["bindings"]
+            if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+                raise ValueError("bindings shape")
+            b = next((i for i in items if i.get("job_id") == job_id), None)
+            if b is not None:
+                classes = b.get("classes", [])
+                if not isinstance(classes, list) or not all(isinstance(c, str) for c in classes) \
+                        or not isinstance(b.get("producer"), str) \
+                        or not all(isinstance(b.get(k), str) for k in ("owner", "target")):
+                    raise ValueError("binding fields")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            raise Refusal("stale_source", "binding unreadable or malformed")
+        return b
 
     def _scope(self, source):
         if not isinstance(source, dict) or set(source) != self.SOURCE_FIELDS:
@@ -322,7 +337,7 @@ class ScheduledWindowAdapter(Adapter):
         if source["target"] != self.target:
             raise Refusal("wrong_scope", "target is not this profile's own Needs you feed")
         b = self._binding(job)
-        if b is None or not b.get("enabled", False):
+        if b is None or b.get("enabled") is not True:
             raise Refusal("stale_source", "no enabled binding for this job")
         if b.get("owner") != self.profile or b.get("target") != self.target:
             raise Refusal("wrong_scope", "binding owner or target differs")
@@ -345,7 +360,7 @@ class ScheduledWindowAdapter(Adapter):
         return json.dumps([job, self.profile, self.target])
 
     def _verify(self, b, payload):
-        if b is None or not b.get("enabled", False):
+        if b is None or b.get("enabled") is not True:
             raise Refusal("stale_source", "no enabled binding for this job")
         if b.get("owner") != self.profile or b.get("target") != self.target:
             raise Refusal("wrong_scope", "binding owner or target differs")

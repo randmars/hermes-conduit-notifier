@@ -203,3 +203,40 @@ def test_binding_replacement_during_validation_cannot_mix_versions(wenv):
     assert n_props(wenv) == 1
     del ad._binding
     assert wenv.ing.create_notice(wpay())["replayed"] is True
+
+
+import pytest
+
+_MALFORMED = [
+    lambda g: dict(g, enabled="false"), lambda g: dict(g, enabled=1), lambda g: dict(g, enabled="yes"),
+    lambda g: dict(g, enabled=None), lambda g: dict(g, enabled=False),
+    lambda g: dict(g, classes="notice"), lambda g: dict(g, classes=[1]), lambda g: dict(g, classes=None),
+    lambda g: dict(g, producer=["x"]), lambda g: dict(g, owner=5), lambda g: dict(g, target=None),
+]
+
+
+def _assert_bare(res):
+    assert res["ok"] is False and not ({"key", "id", "accepted_at", "card", "receipt"} & set(res)), res
+
+
+@pytest.mark.parametrize("mut", range(len(_MALFORMED)))
+def test_malformed_or_nonboolean_binding_refuses_new_and_replay(wenv, mut):
+    first = wenv.ing.create_notice(wpay())
+    assert first["ok"]
+    good = json.loads(wenv.wb.read_text())
+    good_b = good["bindings"][0]
+    n = n_props(wenv)
+    wenv.wb.write_text(json.dumps({"bindings": [_MALFORMED[mut](good_b)]}))
+    _assert_bare(wenv.ing.create_notice(wpay()))                    # replay
+    _assert_bare(wenv.ing.create_notice(wpay(notice_id="W9")))      # new
+    assert n_props(wenv) == n
+    wenv.wb.write_text(json.dumps(good))
+    assert wenv.ing.create_notice(wpay())["replayed"] is True
+
+
+@pytest.mark.parametrize("raw", ['{"bindings": 5}', '{"bindings": [3]}', '[]', 'null', '{}', '{not json'])
+def test_malformed_binding_file_structure_refuses_without_raising(wenv, raw):
+    assert wenv.ing.create_notice(wpay())["ok"]
+    wenv.wb.write_text(raw)
+    _assert_bare(wenv.ing.create_notice(wpay()))
+    _assert_bare(wenv.ing.create_notice(wpay(notice_id="W9")))
