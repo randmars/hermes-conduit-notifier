@@ -43,6 +43,7 @@ DIRECTORY = "conduit"
 FILE_NAME = "workstreams.db"
 PRIVATE_DRAFT_SOURCE = "kanban_draft"
 PRIVATE_DRAFT_CHOICES = ("Reviewed", "Needs changes")
+PRIVATE_DRAFT_DIRECTORY = "private-drafts"
 SCHEMA_VERSION = 1
 
 # What a Bot Chat may do itself (designs/bot-mode-coordinator C.4; work_tool
@@ -184,8 +185,8 @@ CREATE TABLE IF NOT EXISTS proposals (
     created_at REAL NOT NULL,
     answered_at REAL NOT NULL DEFAULT 0
 );
--- Never join this table into a feed, prompt, event or generic receipt.
-CREATE TABLE IF NOT EXISTS private_drafts (
+-- Only a reference lives in SQLite; the draft itself is in an owner-only file.
+CREATE TABLE IF NOT EXISTS private_draft_refs (
     board TEXT NOT NULL,
     card TEXT NOT NULL,
     conversation TEXT NOT NULL,
@@ -193,7 +194,6 @@ CREATE TABLE IF NOT EXISTS private_drafts (
     sha256 TEXT NOT NULL,
     length INTEGER NOT NULL,
     item TEXT NOT NULL UNIQUE REFERENCES proposals(id),
-    body BLOB NOT NULL,
     PRIMARY KEY (board, card, conversation, part, sha256)
 );
 """
@@ -968,41 +968,84 @@ class Store:
                      json.dumps(list(choices or [])), recommended, int(bool(going_ahead)), source, source_id))
         return item
 
-    def _require_private_store(self, *, create=False):
-        # SQLite files and sidecars must stay within an owner-only directory.
-        directory = self.path.parent
+    @contextmanager
+    def _draft_directory(self, *, create=False) -> Iterator[int]:
+        # The ordinary store may predate this feature and be readable by others.
+        # Never put bytes in its existing DB inode, WAL or backup stream.
+        parent = self.path.parent
         if create:
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise PermissionError("private draft store is not owner-only")
-        for suffix in ("", "-wal", "-shm", "-journal"):
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent_fd = os.open(parent, flags)
+        try:
+            info = os.fstat(parent_fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise PermissionError("private draft parent is not controlled by its owner")
+            if create:
+                try:
+                    os.mkdir(PRIVATE_DRAFT_DIRECTORY, mode=0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    pass
+            fd = os.open(PRIVATE_DRAFT_DIRECTORY, flags, dir_fd=parent_fd)
             try:
-                info = self.path.with_name(self.path.name + suffix).lstat()
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
-                raise PermissionError("private draft store file is not local to its owner")
+                info = os.fstat(fd)
+                if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    raise PermissionError("private draft directory is not owner-only")
+                if create:
+                    os.fsync(parent_fd)
+                yield fd
+            finally:
+                os.close(fd)
+        finally:
+            os.close(parent_fd)
 
     @staticmethod
-    def _verified_draft(row):
-        body = row["body"]
-        if not isinstance(body, bytes) or len(body) != row["length"] or sha256(body).hexdigest() != row["sha256"]:
+    def _verified_draft(directory: int, digest: str, length: int) -> tuple[str, int, bytes]:
+        if not re.fullmatch(r"[0-9a-f]{64}", digest) or not isinstance(length, int) or length < 1:
             raise ValueError("draft integrity check failed")
-        return row["sha256"], row["length"], body
+        fd = os.open(digest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as artifact:
+            info = os.fstat(artifact.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_nlink != 1):
+                raise PermissionError("private draft file is not owner-only")
+            if info.st_size != length:
+                raise ValueError("draft integrity check failed")
+            body = artifact.read(length + 1)
+        if len(body) != length or sha256(body).hexdigest() != digest:
+            raise ValueError("draft integrity check failed")
+        return digest, length, body
+
+    @staticmethod
+    def _write_draft(directory: int, digest: str, body: bytes) -> None:
+        # Called with the store's write lock. Publish only a complete file before
+        # committing its reference. An interrupted transaction may leave an
+        # unreferenced private file; it cannot leave a committed partial draft.
+        temporary = f".draft-{uuid.uuid4().hex}"
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as artifact:
+                artifact.write(body)
+                artifact.flush()
+                os.fsync(artifact.fileno())
+            os.rename(temporary, digest, src_dir_fd=directory, dst_dir_fd=directory)
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass
 
     def proposal_private_draft(self, key: tuple[str, str, str, str], text: str, body: bytes) -> dict:
         """Create/get one exact revision. Only this method writes draft bytes."""
         digest = sha256(body).hexdigest()
-        self._require_private_store(create=True)
-        with self._db() as con:
+        with self._draft_directory(create=True) as directory, self._db() as con:
             row = con.execute(
-                "SELECT d.*, p.status FROM private_drafts d JOIN proposals p ON p.id = d.item "
+                "SELECT d.item, d.length, p.status FROM private_draft_refs d JOIN proposals p ON p.id = d.item "
                 "WHERE d.board = ? AND d.card = ? AND d.conversation = ? AND d.part = ? AND d.sha256 = ? "
                 "AND p.source = 'kanban_draft' AND p.source_id = d.card", (*key, digest),
             ).fetchone()
             if row is not None:
-                if self._verified_draft(row)[2] != body:
+                if self._verified_draft(directory, digest, row["length"])[2] != body:
                     raise ValueError("draft integrity check failed")
                 item, status = row["item"], row["status"]
             else:
@@ -1010,31 +1053,55 @@ class Store:
                 # but retain its receipt and never reopen it on a delayed retry.
                 con.execute(
                     "UPDATE proposals SET status = 'withdrawn', answered_at = ? WHERE status = 'open' "
-                    "AND id IN (SELECT item FROM private_drafts WHERE board = ? AND card = ? "
+                    "AND id IN (SELECT item FROM private_draft_refs WHERE board = ? AND card = ? "
                     "AND conversation = ? AND part = ?)", (time.time(), *key),
                 )
                 item = self._insert_proposal(con, [], text, "", "", PRIVATE_DRAFT_CHOICES,
                                              "", False, PRIVATE_DRAFT_SOURCE, key[1])
-                con.execute("INSERT INTO private_drafts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                            (*key, digest, len(body), item, body))
+                con.execute("INSERT INTO private_draft_refs "
+                            "(board, card, conversation, part, sha256, length, item) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (*key, digest, len(body), item))
+                try:
+                    existing = self._verified_draft(directory, digest, len(body))[2]
+                except FileNotFoundError:
+                    self._write_draft(directory, digest, body)
+                else:
+                    if existing != body:
+                        raise ValueError("draft integrity check failed")
+                os.fsync(directory)
                 status = "open"
         return {"id": item, "status": status, "sha256": digest, "length": len(body)}
 
     def private_draft(self, board: str, card: str, conversation: str, part: str,
                       item: str) -> Optional[tuple[str, int, bytes]]:
-        """Owner-local exact byte read, not a tool/feed response or an ACL grant."""
+        """Owner-local exact byte read with the producer's source selectors."""
+        return self._private_draft(item, (board, card, conversation, part))
+
+    def private_draft_for_item(self, item: str) -> Optional[tuple[str, int, bytes]]:
+        """Resolve a displayed P# in this owner store without the producer's receipt.
+
+        The persisted reference belongs to this item, even after it is answered
+        or superseded. Local Python only; neither a feed response nor an ACL grant.
+        """
+        return self._private_draft(item)
+
+    def _private_draft(self, item: str, source: tuple[str, ...] = ()) -> Optional[tuple[str, int, bytes]]:
         if not self.path.exists():
             return None
-        self._require_private_store()
+        selectors = " AND d.board = ? AND d.card = ? AND d.conversation = ? AND d.part = ?" if source else ""
         with self._db(write=False) as con:
-            if not con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'private_drafts'").fetchone():
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                               "AND name = 'private_draft_refs'").fetchone():
                 return None  # read-only access to a store that has not run the migration
             row = con.execute(
-                "SELECT d.sha256, d.length, d.body FROM private_drafts d JOIN proposals p ON p.id = d.item "
-                "WHERE d.board = ? AND d.card = ? AND d.conversation = ? AND d.part = ? AND d.item = ? "
-                "AND p.source = 'kanban_draft' AND p.source_id = d.card", (board, card, conversation, part, item),
+                "SELECT d.sha256, d.length FROM private_draft_refs d JOIN proposals p ON p.id = d.item "
+                "WHERE d.item = ? AND p.source = 'kanban_draft' AND p.source_id = d.card" + selectors,
+                (item, *source),
             ).fetchone()
-        return self._verified_draft(row) if row is not None else None
+        if row is None:
+            return None
+        with self._draft_directory() as directory:
+            return self._verified_draft(directory, row["sha256"], row["length"])
 
     def proposal_reword(self, item: str, refs: list[str], text: str, new: Optional[str] = None, *,
                         choices: list[str], recommended: str = "",
