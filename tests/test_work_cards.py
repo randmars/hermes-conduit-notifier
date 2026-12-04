@@ -127,3 +127,51 @@ def test_a_card_workstream_never_gets_the_approval_bypass(on, hermes):
     on.set_workstream_approvals("off")
     assert card()["ok"]
     assert hermes.named("config.set") == []
+
+
+def _sessions(home, *rows):
+    import sqlite3
+
+    home.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(home / "state.db")
+    db.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, parent_session_id TEXT)")
+    db.executemany("INSERT OR REPLACE INTO sessions VALUES (?, ?)", rows)
+    db.commit()
+    db.close()
+
+
+def test_the_hold_follows_a_session_hermes_moves_to_a_new_id(on, hermes):
+    """Compaction and branching give the session a new id, saved with its parent."""
+    assert card()["ok"]
+    home = work._home()
+    _sessions(home, (CARD, None), ("compacted_1", CARD), ("compacted_2", "compacted_1"))
+    for successor in ("compacted_2", "compacted_1"):
+        assert cards.tool_block(home, successor, "terminal") == {"action": "block", "message": cards.BLOCK}
+        assert cards.tool_block(home, successor, "clarify") is None
+    cards._known.clear()
+    assert on.get_meta(cards.META + "compacted_2", "") == "1"  # kept under the new id
+
+
+def test_unrelated_chains_stay_free_and_a_row_not_written_yet_is_asked_again(on, hermes):
+    assert card()["ok"]
+    home = work._home()
+    _sessions(home, ("other", None), ("other_child", "other"))
+    assert cards.tool_block(home, "other_child", "terminal") is None
+    assert cards.tool_block(home, "late", "terminal") is None  # no row yet: not remembered
+    _sessions(home, ("late", CARD))
+    assert cards.tool_block(home, "late", "terminal") is not None
+
+
+def test_a_chain_that_cannot_be_read_blocks_the_call(on, hermes):
+    assert card()["ok"]
+    home = work._home()
+    (home / "state.db").write_bytes(b"this is not a database" * 100)
+    with pytest.raises(Exception):
+        cards.tool_block(home, "someone", "terminal")
+
+
+def test_a_card_start_takes_no_folder_worktree_model_or_ask(on, hermes, tmp_path):
+    for extra in ({"worktree": True}, {"cwd": str(tmp_path)}, {"model": "gpt-x"}, {"ask": "A1"}, {"reasoning_effort": "high"}):
+        out = card(**extra)
+        assert out["error"] == "card_options", (extra, out)
+    assert on.list() == [] and hermes.named("session.create") == []  # nothing was allocated

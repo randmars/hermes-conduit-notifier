@@ -21,6 +21,7 @@ pass it: the most a card workstream can do is ask the user a question.
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 from pathlib import Path
 from typing import Any, Optional
@@ -34,6 +35,11 @@ NO_ID = "Hermes gave no stored id before the first prompt, so the card workstrea
 _lock = threading.Lock()
 _known: dict[tuple[str, str], bool] = {}
 _KNOWN_MAX = 4096
+_MAX_CHAIN = 256
+# A card start takes these and nothing else: no folder, worktree, model or ask
+# to act on before the worker exists and is held.
+ARGS = frozenset({"title", "instructions", "new", "card"})
+REFUSED = "A card workstream takes a title and instructions only: no folder, worktree, model or ask."
 
 
 def bind(store: work_store.Store, home: Path, session_id: str) -> None:
@@ -47,22 +53,68 @@ def bind(store: work_store.Store, home: Path, session_id: str) -> None:
 
 
 def is_card(home: Optional[Path], session_id: Any) -> bool:
-    """Whether this session is a card workstream of ``home``. A session is
-    bound before it runs, so one seen as not a card stays so and is asked of
-    the store only once per process."""
+    """Whether this session is a card workstream of ``home``, itself or through
+    an earlier id: Hermes moves a session to a new id when it compacts or
+    branches it, and saves the new row with its parent's id before the switch,
+    so the hold follows ``parent_session_id`` and is then kept under the new id
+    too. Raises when the chain cannot be read (the hook then blocks the call)."""
     if home is None or not isinstance(session_id, str) or not session_id:
         return False
     key = (str(home), session_id)
     with _lock:
         if key in _known:
             return _known[key]
-    found = work_store.Store(home).get_meta(META + session_id, "") == "1"
+    store = work_store.Store(home)
+    if store.get_meta(META + session_id, "") == "1":
+        _remember(key, True)
+        return True
+    if not store.meta_keys(META):
+        return False  # no card workstream was ever started here: nothing to follow
+    found, settled = False, False
+    for ancestor, known_row in _ancestors(home, session_id):
+        settled = settled or known_row
+        if ancestor and store.get_meta(META + ancestor, "") == "1":
+            found = True
+            break
+    if found:
+        bind(store, home, session_id)  # kept under the new id: the chain need not be walked again
+        return True
+    if settled:
+        _remember(key, False)  # its row exists and no earlier id is a card: it never becomes one
+    return False
+
+
+def _remember(key: tuple[str, str], card: bool) -> None:
     with _lock:
         if len(_known) >= _KNOWN_MAX:
-            for stale in [k for k, card in _known.items() if not card]:
+            for stale in [k for k, held in _known.items() if not held]:
                 del _known[stale]
-        _known[key] = found
-    return found
+        _known[key] = card
+
+
+def _ancestors(home: Path, session_id: str):
+    """(parent id or "", whether the session's own row was found) up the chain."""
+    path = Path(home) / "state.db"
+    if not path.is_file():
+        return
+    db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+    try:
+        if "parent_session_id" not in {row[1] for row in db.execute("PRAGMA table_info(sessions)")}:
+            return
+        current, seen, first = session_id, {session_id}, True
+        while len(seen) <= _MAX_CHAIN:
+            row = db.execute("SELECT parent_session_id FROM sessions WHERE id = ?", (current,)).fetchone()
+            if row is None:
+                return
+            parent = str(row[0] or "")
+            yield parent, first
+            first = False
+            if not parent or parent in seen:
+                return
+            seen.add(parent)
+            current = parent
+    finally:
+        db.close()
 
 
 def tool_block(home: Optional[Path], session_id: Any, tool_name: Any) -> Optional[dict]:

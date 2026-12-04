@@ -1422,6 +1422,8 @@ def _start(home: Path, store: work_store.Store, broker: work_broker.Broker, args
     # card: a workstream held to one clarify call from before its first
     # prompt, whose prompt is the instructions alone (work_cards). Never in a room.
     card = card and room is None
+    if card and any(value not in (None, "", False) for name, value in args.items() if name not in work_cards.ARGS):
+        return {"ok": False, "error": "card_options", "note": work_cards.REFUSED}
     # A model that guessed the schema (behind Tool Search) names the task
     # goal or task; a missing title comes from the instructions.
     instructions = next((str(args[key]).strip() for key in ("instructions", "goal", "task", "prompt")
