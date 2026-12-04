@@ -177,3 +177,29 @@ def test_replay_with_unreadable_bindings_refuses(wenv):
     assert res["ok"] is False and res["error"] == "stale_source" and "key" not in res
     wenv.wb.unlink()
     assert wenv.ing.create_notice(wpay())["error"] == "stale_source"
+
+
+def test_binding_replacement_during_validation_cannot_mix_versions(wenv):
+    """Each binding version fails a different condition; alternating reads would pass every
+    separate check. One snapshot per call means each call refuses, new admission and replay alike."""
+    first = wenv.ing.create_notice(wpay())
+    assert first["ok"]
+    good = json.loads(wenv.wb.read_text())["bindings"][0]
+    a = dict(good, classes=[])                      # right owner/target, class not allowed
+    b = dict(good, owner="/somebody/else")          # class allowed, wrong owner
+    ad = wenv.ing.adapters["scheduled_window"]
+    reads = []
+
+    def flip(job_id):
+        reads.append(job_id)
+        return (a, b)[(len(reads) - 1) % 2]
+    ad._binding = flip
+    for start in (0, 1):
+        for payload in (wpay(), wpay(notice_id="W2")):
+            reads.clear()
+            reads.extend([None] * start)   # start on either version
+            res = wenv.ing.create_notice(payload)
+            assert res["ok"] is False and "key" not in res and "id" not in res, res
+    assert n_props(wenv) == 1
+    del ad._binding
+    assert wenv.ing.create_notice(wpay())["replayed"] is True

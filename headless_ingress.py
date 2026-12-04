@@ -78,6 +78,14 @@ class Adapter:
         """Authority a producer must hold again before any notice response (including a replay of an
         accepted key) exposes a receipt or card. Default none: cron notices outlive their run."""
 
+    def authorize_notice(self, payload: dict):
+        """Authority for one notice call, evaluated before any response exposes a receipt or card.
+        Returns the epoch to pin on a new admission, or None to derive it via epoch()/check().
+        Default: check_payload then check_replay (separate reads; fine for non-mutable authorities)."""
+        self.check_payload(payload)
+        self.check_replay(payload["source"])
+        return None
+
     def needs_delivery(self, source: dict, epoch: str) -> bool:
         return False
 
@@ -323,6 +331,26 @@ class ScheduledWindowAdapter(Adapter):
 
     def check_replay(self, source):
         self.check(source, "", answering=False)
+
+    def authorize_notice(self, payload):
+        """Full scheduled authority (target, owner, enabled, producer, class) from ONE read of the
+        bindings file, so a replacement mid-validation cannot mix two versions. The epoch is built
+        from the same snapshot and used for admission, so no later re-read is needed."""
+        source = payload["source"]
+        job, _ = self._scope(source)
+        if source["target"] != self.target:
+            raise Refusal("wrong_scope", "target is not this profile's own Needs you feed")
+        b = self._binding(job)  # the single snapshot read
+        self._verify(b, payload)
+        return json.dumps([job, self.profile, self.target])
+
+    def _verify(self, b, payload):
+        if b is None or not b.get("enabled", False):
+            raise Refusal("stale_source", "no enabled binding for this job")
+        if b.get("owner") != self.profile or b.get("target") != self.target:
+            raise Refusal("wrong_scope", "binding owner or target differs")
+        if payload.get("producer") != b.get("producer") or payload.get("action_class") not in set(b.get("classes", [])):
+            raise Refusal("hard_gated", "producer or class is outside the binding")
 
     def check_payload(self, payload):
         b = self._binding(payload["source"]["job_id"])
@@ -575,9 +603,12 @@ class Ingress:
     def create_notice(self, payload: dict) -> dict:
         """Admit one reminder/report into this profile's own feed. Idempotent on (source object,
         notice_id): a retry after a timeout returns the same card without re-reading the source, so a
-        source that finished meanwhile cannot lose or double the notice. The source is checked at
+        source that finished meanwhile cannot lose or double the notice. Cron: the source is checked at
         admission only (wrong owner, stale, unbound refuse); an admitted notice stays until the user
-        dismisses it, because a reminder outlives the run that made it."""
+        dismisses it, because a reminder outlives the run that made it, and a replay re-reads nothing.
+        Scheduled window: every response that exposes a receipt or card, replay and conflict included,
+        first needs the current binding (owner, target, enabled, producer, class) judged together from
+        one read of the bindings file; new admission uses the same snapshot."""
         try:
             n = validate_notice(payload, self.producers)
             stype = payload["source_type"]
@@ -586,9 +617,8 @@ class Ingress:
                 raise Refusal("unbound", "no adapter for this source")
             source, nid = payload["source"], payload["notice_id"]
             try:
-                adapter.check_payload(payload)
                 ref = adapter.ref(source)
-                adapter.check_replay(source)
+                pinned_epoch = adapter.authorize_notice(payload)
             except (KeyError, TypeError, OSError, ValueError) as exc:
                 raise Refusal("stale_source", f"source unreadable: {type(exc).__name__}") from exc
             key = self._key("notice:" + stype, ref, nid)
@@ -605,8 +635,11 @@ class Ingress:
                     return {"ok": True, "replayed": True, "key": key, "id": row["proposal"],
                             "revision": row["revision"], "accepted_at": rec["at"], "state": row["state"]}
                 try:
-                    epoch = adapter.epoch(source)
-                    adapter.check(source, epoch, answering=False)
+                    if pinned_epoch is None:
+                        epoch = adapter.epoch(source)
+                        adapter.check(source, epoch, answering=False)
+                    else:
+                        epoch = pinned_epoch
                 except Refusal:
                     raise
                 except (KeyError, TypeError, OSError, ValueError, sqlite3.Error) as exc:
