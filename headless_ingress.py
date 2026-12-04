@@ -483,6 +483,10 @@ class Ingress:
                                (key, meta["revision"])).fetchone()
         if rec is None:
             return {"ok": False, "error": "no_answer"}
+        with self.store._db(write=False) as con:
+            if con.execute("SELECT 1 FROM headless_receipts WHERE key = ? AND kind = 'abandoned' AND revision = ?",
+                           (key, meta["revision"])).fetchone():
+                return {"ok": False, "error": "stale_source", "note": "abandoned: source moved on"}
         if done is not None:
             return {"ok": True, "delivered": True, "replayed": True, "destination": done["status"]}
         receipt = _digest([key, meta["proposal"], meta["revision"]])[:16]
@@ -500,15 +504,34 @@ class Ingress:
                         "VALUES (?, 'delivered', ?, ?, ?, ?)", (key, meta["proposal"], meta["revision"], dest, time.time()))
         return {"ok": True, "delivered": True, "replayed": False, "destination": dest}
 
+    TERMINAL = ("reassigned", "stale_source", "wrong_scope")
+
     def retry_pending(self) -> list[dict]:
-        """Restart/retry path: re-deliver every answered, not-yet-delivered receipt (same-profile only)."""
+        """Owner-native retry trigger (run on every native feed read and after a restart): re-deliver
+        each answered, not-yet-delivered receipt of this profile. A live claim is a no-op (the worker
+        reads the receipt itself); the answer waits and lands once the exact typed wait is parked.
+        A source that moved on (reassigned, newer run, unblocked, other board/profile) is abandoned
+        for good with a receipt, so it is neither retried nor delivered to a newer wait. A transient
+        failure stays pending."""
         with self.store._db(write=False) as con:
             if not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'headless_receipts'").fetchone():
                 return []
             keys = [r[0] for r in con.execute(
                 "SELECT a.key FROM headless_receipts a WHERE a.kind = 'answered' AND NOT EXISTS (SELECT 1 FROM "
-                "headless_receipts d WHERE d.key = a.key AND d.kind = 'delivered' AND d.revision = a.revision)")]
-        return [self.deliver(k) for k in keys]
+                "headless_receipts d WHERE d.key = a.key AND d.kind IN ('delivered', 'abandoned') "
+                "AND d.revision = a.revision)")]
+        out = []
+        for k in keys:
+            res = self.deliver(k)
+            if res.get("error") in self.TERMINAL:
+                meta = self._meta(k)
+                if meta is not None:
+                    with self.store._db() as con:
+                        con.execute("INSERT INTO headless_receipts (key, kind, proposal, revision, status, at) "
+                                    "VALUES (?, 'abandoned', ?, ?, ?, ?)",
+                                    (k, meta["proposal"], meta["revision"], res["error"], time.time()))
+            out.append(res)
+        return out
 
     def consume(self, key: str, source: dict, *, ack: bool = False) -> dict:
         """The answer receipt, to the same profile's same source object only. Reading it does not

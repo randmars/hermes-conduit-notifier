@@ -503,3 +503,42 @@ def test_cron_and_macro_have_no_destination_write(env):
     work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})
     assert env.ing.deliver(out["key"]) == {"ok": True, "delivered": False, "note": "source has no destination"}
     assert env.ing.consume(out["key"], pay("cron")["source"], ack=True)["acked"]
+
+
+def test_answer_before_park_lands_on_next_feed_read_once(env):
+    out = env.ing.create(pay("kanban"))
+    r = work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})  # worker still live
+    assert r["ok"] and _comments(env) == []
+    assert not env.store._read("SELECT 1 FROM headless_receipts WHERE kind='delivered'")
+    feed(env)                                                           # live: nothing parked, nothing written
+    assert _comments(env) == [] and _state(env)[0] == "running"
+    _block(env)                                                         # worker parks
+    feed(env); feed(env)                                                # native feed reads
+    got = _comments(env)
+    assert len(got) == 1 and "Tonight" in got[0] and _state(env) == ("blocked", "needs_input", None, None, "default")
+    assert env.ing.retry_pending() == []
+
+
+def test_answer_before_park_stale_wait_is_abandoned_never_delivered(env):
+    out = env.ing.create(pay("kanban"))
+    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})["ok"]
+    _block(env)
+    kdb.assign_task(env.kb, env.tid, "thot"); kdb.assign_task(env.kb, env.tid, "default")  # round trip
+    feed(env)
+    assert _comments(env) == []
+    assert env.store._read("SELECT 1 FROM headless_receipts WHERE kind='abandoned'")
+    kdb.unblock_task(env.kb, env.tid); kdb.claim_task(env.kb, env.tid, "l2"); _block(env, run=2)  # newer wait
+    feed(env)
+    assert _comments(env) == [] and env.ing.retry_pending() == []
+
+
+def test_transient_failure_stays_pending_then_delivers_once(env, monkeypatch):
+    out = env.ing.create(pay("kanban"))
+    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})["ok"]
+    _block(env)
+    real = _patch_deliver(monkeypatch, lambda real, self, *a: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
+    feed(env)
+    assert _comments(env) == [] and not env.store._read("SELECT 1 FROM headless_receipts WHERE kind='abandoned'")
+    monkeypatch.setattr(hi.KanbanAdapter, "deliver", real)
+    feed(env); feed(env)
+    assert len(_comments(env)) == 1

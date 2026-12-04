@@ -543,6 +543,18 @@ def _live_headless(store, rows) -> bool:
     return headless_ingress.for_home(store.home) is not None
 
 
+def _retry_headless_answers(store: work_store.Store) -> None:
+    """A reply that won the race against the worker parking is delivered on the next native feed
+    read, to the exact typed wait only (same-profile; never raises into the feed)."""
+    try:
+        from . import headless_ingress
+        ingress = headless_ingress.for_home(store.home)
+        if ingress is not None and ingress.adapters:
+            ingress.retry_pending()
+    except Exception:  # noqa: BLE001 - delivery is best effort; the answer stays pending
+        pass
+
+
 def open_questions(store: work_store.Store) -> list[dict]:
     """The questions still waiting on the user, oldest first. One whose
     workstreams have all been resolved since is withdrawn first: nothing is
@@ -596,6 +608,7 @@ def open_question_data(store: work_store.Store) -> tuple[list[dict], dict[str, f
 
 def current_questions(store: work_store.Store, rows: list[dict], closed: dict[str, float]) -> list[dict]:
     """Check live chat deletion and withdraw outside the registry read transaction."""
+    _retry_headless_answers(store)  # answered rows are not open: retry them on every feed read
     gone = set()
     deleted_chats = {}
     for row in rows:
