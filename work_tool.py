@@ -5899,7 +5899,12 @@ def _act_on_interrupted(home: Path, item: str, done: dict) -> None:
         profile, ref = row["source_id"].split(":", 1)
         root = home if profile == "default" else home / "profiles" / profile
         act = "stop" if (row.get("answer") or "").strip().lower().startswith("stop") else "continue"
-        logger.info("needs-you interrupted %s:%s -> %s: %s", profile, ref, act, app_act(root, ref, act))
+        result = app_act(root, ref, act)
+        if act == "continue" and not result.get("ok") and result.get("error") == "not_now":
+            # A resolved interrupted work must be reopened before it can continue.
+            logger.info("needs-you interrupted %s:%s reopen: %s", profile, ref, app_act(root, ref, "reopen"))
+            result = app_act(root, ref, act)
+        logger.info("needs-you interrupted %s:%s -> %s: %s", profile, ref, act, result)
     except Exception:  # noqa: BLE001 - the answer stands; the bridge job retries
         logger.warning("needs-you interrupted action failed for %s", item, exc_info=True)
 
