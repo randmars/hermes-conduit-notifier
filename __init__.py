@@ -23,7 +23,7 @@ from . import (bot_chat_adopt, bot_chat_desktop, call_tool, call_watches, calls,
                room_asks, room_chats, room_cleanup, room_cutoff, room_free_busy, room_identity, room_invites,
                room_memory, room_planner, room_posts, room_rules, room_tool,
                push_place, room_wakeups, screen_lock, session_titles, settings_tool, show_tool, turn_surface, voice_archive,
-               work_tool)
+               work_cards, work_tool)
 from .session_titles import bot_name as _bot_name, title as _session_title, titled as _titled
 from .client import enqueue
 from .present_store import PresentStore
@@ -326,6 +326,11 @@ def _pre_tool_call(**kwargs: Any) -> dict[str, str] | None:
     # the room session's id) and a delegated child's (room_rules follows it to
     # the room it works for) included. Fails closed, so outside _quietly.
     block = _room_tool_block(kwargs)
+    if block is not None:
+        return block
+    # A card workstream makes its one clarify call and nothing else (work_cards).
+    # Fails closed: outside _quietly, so a raise blocks the call.
+    block = work_cards.tool_block(work_tool._home(), kwargs.get("session_id"), kwargs.get("tool_name"))
     if block is not None:
         return block
     child = _is_child(kwargs.get("session_id"))

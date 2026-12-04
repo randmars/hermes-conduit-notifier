@@ -1,0 +1,129 @@
+"""Card workstreams (work_cards): held to clarify from before the first
+prompt, given the starter's words alone, and not held back by Ask."""
+
+import sys
+
+import pytest
+
+from test_work import (BOT_CHAT, broker_mod, call, home, hermes, on, plugin, start, store_mod,  # noqa: F401
+                       work)
+
+cards = sys.modules["conduit_push.work_cards"]
+coord = sys.modules["conduit_push.work_coord"]
+
+CARD = "20261031_work_1"
+TEXT = 'Call clarify once with {"questions": [{"question": "[Hermes card 1a2b3c4d] stand-in", "choices": ["OK"]}]}'
+
+
+@pytest.fixture(autouse=True)
+def fresh_cache(monkeypatch):
+    monkeypatch.setattr(cards, "_known", {})
+
+
+def card(**extra):
+    return start("Card 1a2b3c4d", TEXT, card=True, new=True, **extra)
+
+
+def prompts(hermes):
+    return [c[1]["text"] for c in hermes.named("prompt.submit")]
+
+
+def test_a_card_workstream_gets_the_starters_words_and_nothing_else(on, hermes):
+    call("work_note", {"text": "Rand never sends email himself"})
+    assert card()["ok"]
+    assert prompts(hermes) == [TEXT]  # no coordinator notes, no rules, no quoted user words
+    assert start("Login bug", "Find out why the login page is slow.")["ok"]
+    assert "Rand never sends email himself" in prompts(hermes)[-1]  # an ordinary one still gets its brief
+
+
+def test_it_is_bound_before_its_first_prompt_goes_in(on, hermes, monkeypatch):
+    seen = {}
+    submit = hermes.prompt_submit
+
+    def watched(params):
+        seen["bound"] = cards.is_card(on.home if hasattr(on, "home") else work._home(), CARD)
+        seen["stored"] = on.get_meta(cards.META + CARD, "")
+        return submit(params)
+
+    monkeypatch.setattr(hermes, "prompt_submit", watched)
+    assert card()["ok"]
+    assert seen == {"bound": True, "stored": "1"}
+
+
+def test_every_tool_but_clarify_is_blocked_from_its_first_call(on, hermes):
+    assert card()["ok"]
+    for tool in ("terminal", "work_start", "send_message", "browser_exec", "execute_code", "patch"):
+        block = plugin._pre_tool_call(session_id=CARD, tool_name=tool, args={}, turn_id="t1", tool_call_id="c1")
+        assert block == {"action": "block", "message": cards.BLOCK}, tool
+    assert cards.tool_block(work._home(), CARD, "clarify") is None
+
+
+def test_another_process_holds_it_too(on, hermes):
+    """The session may run in a different Hermes process from the one that started it."""
+    assert card()["ok"]
+    cards._known.clear()  # as a process that never saw the launch
+    assert cards.tool_block(work._home(), CARD, "terminal") == {"action": "block", "message": cards.BLOCK}
+
+
+def test_an_ordinary_workstream_and_other_chats_are_untouched(on, hermes):
+    assert start()["ok"]
+    assert cards.tool_block(work._home(), CARD, "terminal") is None
+    assert cards.tool_block(work._home(), BOT_CHAT, "terminal") is None
+    assert cards.tool_block(None, CARD, "terminal") is None
+    assert cards.tool_block(work._home(), "", "terminal") is None
+
+
+def test_a_launch_whose_id_is_not_known_before_the_prompt_is_ended_not_run(on, hermes, monkeypatch):
+    create = hermes.session_create
+
+    def nameless(params):
+        made = create(params)
+        made.pop("stored_session_id")
+        return made
+
+    monkeypatch.setattr(hermes, "session_create", nameless)
+    monkeypatch.setattr(broker_mod.Broker, "_stored_id", lambda self, runtime: "")
+    out = card()
+    assert not out["ok"] and "no stored id before the first prompt" in out["note"]
+    assert hermes.named("prompt.submit") == []  # nothing was ever submitted
+    assert hermes.named("session.close") or hermes.named("session.interrupt")  # and the session was ended
+    assert on.get("W1").status == "failed"
+
+
+def test_a_launch_that_cannot_be_recorded_is_ended_not_run(on, hermes, monkeypatch):
+    def broken(store, home, session_id):
+        raise RuntimeError("meta store is read-only")
+
+    monkeypatch.setattr(cards, "bind", broken)
+    out = card()
+    assert not out["ok"]
+    assert hermes.named("prompt.submit") == []
+    assert on.get("W1").status == "failed"
+
+
+def test_ask_does_not_hold_a_card_back_but_still_holds_ordinary_work(on, hermes, monkeypatch):
+    on.set_coordination("ask")
+    monkeypatch.setattr(coord, "self_started", lambda home, session_id, store=None: True)
+    assert start()["error"] == "ask_first"
+    out = card()
+    assert out["ok"], out
+    assert prompts(hermes) == [TEXT]
+
+
+def test_card_must_be_exactly_true(on, hermes, monkeypatch):
+    on.set_coordination("ask")
+    monkeypatch.setattr(coord, "self_started", lambda home, session_id, store=None: True)
+    for value in ("true", 1, "yes", None):
+        assert start("Card x", TEXT, card=value, new=True)["error"] == "ask_first", value
+
+
+def test_a_card_workstream_still_counts_against_the_running_limit(on, hermes):
+    on.set_max_running(1) if hasattr(on, "set_max_running") else pytest.skip("no limit setter")
+    assert card()["ok"]
+    assert start("Card 2", TEXT, card=True, new=True)["error"] == "busy"
+
+
+def test_a_card_workstream_never_gets_the_approval_bypass(on, hermes):
+    on.set_workstream_approvals("off")
+    assert card()["ok"]
+    assert hermes.named("config.set") == []

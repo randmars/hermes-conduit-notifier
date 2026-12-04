@@ -367,7 +367,7 @@ class Broker:
 
     def start(self, *, title: str, prompt: str, idempotency_key: str, cwd: str = "",
               created: Optional[Callable[[str], None]] = None, yolo: Optional[bool] = None,
-              model: Optional[dict] = None) -> Started:
+              model: Optional[dict] = None, bound_first: bool = False) -> Started:
         """A new hidden session on this bot's profile, with ``prompt`` as its
         first turn. ``created`` hears its stored id before the prompt goes in (or
         right after, when Hermes names it only then). ``yolo``: the session's
@@ -377,7 +377,10 @@ class Broker:
         a resume keeps it too); None or {} for the profile's.
         Anything that fails once the session exists ends it again (its turn
         interrupted, the session closed), so no session runs outside the
-        registry."""
+        registry. ``bound_first``: ``created`` must have heard the stored id
+        before the prompt goes in; when Hermes names the session only after its
+        first prompt, nothing is submitted and the session is ended (a card
+        workstream is never run unheld: work_cards)."""
         # On the authority, _dispatch names the profile and gateway_chats puts the
         # TUI gateway's shape (cols, source desktop, idempotency_key) in its own.
         params: dict[str, Any] = {"cols": 96, "source": "desktop", "title": title, "hidden": True,
@@ -401,6 +404,8 @@ class Broker:
             if stored and created is not None:
                 created(stored)
                 told = True
+            if bound_first and not told:
+                raise BrokerError("Hermes gave no stored id before the first prompt")
             if yolo is not None:
                 self._set_yolo(runtime_id, yolo, self._dispatch)
             self._dispatch("prompt.submit", {"session_id": runtime_id, "text": prompt})
