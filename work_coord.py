@@ -537,7 +537,7 @@ _open_lock = threading.Lock()
 
 def _live_headless(store, rows) -> bool:
     """Cached rows are not reused when a configured ingress must re-read a source."""
-    if not any(row.get("source") in ("headless", "headless_free") for row in rows):
+    if not any(row.get("source") in ("headless", "headless_free", "headless_notice") for row in rows):
         return False
     from . import headless_ingress
     return headless_ingress.for_home(store.home) is not None
@@ -623,7 +623,7 @@ def current_questions(store: work_store.Store, rows: list[dict], closed: dict[st
         # Work that was already closed when asked still has a decision to make.
         if refs and all(ref not in closed or closed[ref] > row["created_at"] for ref in refs):
             gone.add(row["id"])
-    if any(row.get("source") in ("headless", "headless_free") for row in rows):
+    if any(row.get("source") in ("headless", "headless_free", "headless_notice") for row in rows):
         # The source (Kanban claim/owner/typed wait, cron fire, Macro admission) is re-read on every
         # native feed read: a question whose source moved on is revoked here, not at reply only.
         from . import headless_ingress
@@ -1143,7 +1143,7 @@ def answer_tapped(store: work_store.Store, item: str, answer: str, coordinator: 
     if row is None or row["status"] != "open":
         return {"ok": False, "id": item, "error": "not_now",
                 "note": f"{item} isn't waiting on an answer any more."}
-    headless = row.get("source") in ("headless", "headless_free")
+    headless = row.get("source") in ("headless", "headless_free", "headless_notice")
     if headless:
         # Source-owned: no ingress wired, or a stale source, refuses before any write.
         from . import headless_ingress
@@ -1233,7 +1233,9 @@ def question_card(row: dict, titles: Optional[dict[str, str]] = None) -> dict:
     refs = work_store.proposal_refs(row)
     titles = titles or {}
     choices = work_store.proposal_choices(row)
-    actions = (([APP_PICK] if choices or free_answer(row) else list(APP_ANSWERS)) + [APP_TEXT, APP_DISMISS]
+    notice = row.get("source") == "headless_notice"
+    actions = (([APP_DISMISS] if notice else
+                ([APP_PICK] if choices or free_answer(row) else list(APP_ANSWERS)) + [APP_TEXT, APP_DISMISS])
                if row["status"] == "open" else [])
     # Older apps read ref and title: the first workstream, and every title.
     return {"id": row["id"], "kind": "proposal", "ref": row["ref"], "refs": refs,
@@ -1242,7 +1244,7 @@ def question_card(row: dict, titles: Optional[dict[str, str]] = None) -> dict:
             "answer": row["answer"], "answered_at": row["answered_at"], "why": [], "actions": actions,
             "choices": choices, "recommended": row.get("recommended") or "",
             "going_ahead": bool(row.get("going_ahead")), "chat": row.get("chat") or "",
-            "source": row.get("source") or ""}
+            "source": row.get("source") or "", **({"notice": True} if notice else {})}
 
 
 def app_items(store: work_store.Store, titles: Optional[dict[str, str]] = None,

@@ -6131,7 +6131,7 @@ def _app_answer(home: Path, item: str, action: str, body: Optional[dict] = None,
     asked = store.proposal(item)
     if asked is None:
         return {"ok": False, "error": "no_such_work", "note": "That isn't one of this bot's questions."}
-    headless = asked.get("source") in ("headless", "headless_free")
+    headless = asked.get("source") in ("headless", "headless_free", "headless_notice")
     if headless:
         from . import headless_ingress
         ingress = headless_ingress.for_home(home)

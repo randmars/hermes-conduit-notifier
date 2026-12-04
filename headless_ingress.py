@@ -25,11 +25,20 @@ ALLOWED_FIELDS = {"producer", "action_class", "source_type", "source", "question
 TEXT_MAX, CHOICE_MAX = 1000, 80
 SOURCE_OPEN, SOURCE_FREE = "headless", "headless_free"
 SOURCES = (SOURCE_OPEN, SOURCE_FREE)
+# Non-answerable reminders/reports: a proposals row with no choices whose only action is dismiss.
+SOURCE_NOTICE = "headless_notice"
+ALL_SOURCES = SOURCES + (SOURCE_NOTICE,)
+NOTICE_CLASSES = ("reminder", "report")
+NOTICE_FIELDS = {"producer", "action_class", "source_type", "source", "notice_id", "title", "body",
+                 "due_date", "link"}
+NOTICE_TITLE_MAX, NOTICE_BODY_MAX, NOTICE_LINK_MAX = 200, 2000, 500
 _DDL = (
     "CREATE TABLE IF NOT EXISTS headless_questions (key TEXT PRIMARY KEY, source_type TEXT NOT NULL, "
     "source_ref TEXT NOT NULL, question_id TEXT NOT NULL, digest TEXT NOT NULL, epoch TEXT NOT NULL, "
     "revision INTEGER NOT NULL DEFAULT 1, proposal TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', "
     "created_at REAL NOT NULL, source TEXT NOT NULL DEFAULT '{}')",
+    "CREATE TABLE IF NOT EXISTS headless_notices (key TEXT PRIMARY KEY, producer TEXT NOT NULL, "
+    "klass TEXT NOT NULL, payload TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS headless_receipts (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, "
     "kind TEXT NOT NULL, proposal TEXT NOT NULL, revision INTEGER NOT NULL, status TEXT NOT NULL DEFAULT '', "
     "answer TEXT NOT NULL DEFAULT '', at REAL NOT NULL, acked_at REAL NOT NULL DEFAULT 0, "
@@ -342,6 +351,56 @@ def validate_payload(payload: dict, producers: dict) -> dict:
     return {"text": text, "choices": list(choices), "recommended": rec, "mode": mode}
 
 
+
+# ---------------------------------------------------------------- notices (reminders / reports)
+
+def validate_notice(payload: dict, producers: dict) -> dict:
+    """Exact, never normalized. A notice carries title/body/optional due_date/optional link and
+    nothing that can be answered: no choices, recommendation, approval, callback or going-ahead."""
+    import datetime as _dt
+    if not isinstance(payload, dict):
+        raise Refusal("invalid_payload")
+    extra = set(payload) - NOTICE_FIELDS
+    if extra:
+        raise Refusal("invalid_payload", f"unknown fields: {sorted(extra)}")
+    allowed = (producers.get(payload.get("source_type")) or {}).get(payload.get("producer"))
+    if not allowed:
+        raise Refusal("unregistered_producer")
+    klass = payload.get("action_class")
+    if klass not in NOTICE_CLASSES or klass not in allowed:
+        raise Refusal("hard_gated", "only a registered reminder or report class is accepted")
+    nid, title, body = payload.get("notice_id"), payload.get("title"), payload.get("body")
+    if not isinstance(nid, str) or not nid.strip() or nid != nid.strip() or len(nid) > 200:
+        raise Refusal("invalid_payload", "notice_id")
+    if not isinstance(title, str) or not title or title != title.strip() or len(title) > NOTICE_TITLE_MAX \
+            or any(ord(c) < 32 for c in title):
+        raise Refusal("invalid_payload", "title")
+    if not isinstance(body, str) or not body or body != body.strip() or len(body) > NOTICE_BODY_MAX \
+            or any(ord(c) < 32 and c not in "\n" for c in body):
+        raise Refusal("invalid_payload", "body")
+    out = {"class": klass, "title": title, "body": body}
+    due = payload.get("due_date")
+    if due is not None:
+        if klass != "reminder" or not isinstance(due, str):
+            raise Refusal("invalid_payload", "due_date")
+        try:
+            _dt.datetime.fromisoformat(due.replace("Z", "+00:00"))
+        except ValueError:
+            raise Refusal("invalid_payload", "due_date") from None
+        out["due_date"] = due
+    link = payload.get("link")
+    if link is not None:
+        if not isinstance(link, str) or not link.startswith(("https://", "http://")) or len(link) > NOTICE_LINK_MAX \
+                or any(c.isspace() for c in link):
+            raise Refusal("invalid_payload", "link")
+        out["link"] = link
+    return out
+
+
+def notice_text(n: dict) -> str:
+    due = f"\nDue: {n['due_date']}" if n.get("due_date") else ""
+    return f"{n['title']}\n{n['body']}{due}"
+
 # ---------------------------------------------------------------- ingress
 
 class Ingress:
@@ -446,6 +505,100 @@ class Ingress:
             if r is not None:
                 gone.append(key)
         return gone
+
+    def create_notice(self, payload: dict) -> dict:
+        """Admit one reminder/report into this profile's own feed. Idempotent on (source object,
+        notice_id): a retry after a timeout returns the same card without re-reading the source, so a
+        source that finished meanwhile cannot lose or double the notice. The source is checked at
+        admission only (wrong owner, stale, unbound refuse); an admitted notice stays until the user
+        dismisses it, because a reminder outlives the run that made it."""
+        try:
+            n = validate_notice(payload, self.producers)
+            stype = payload["source_type"]
+            adapter = self.adapters.get(stype)
+            if adapter is None or not isinstance(payload.get("source"), dict):
+                raise Refusal("unbound", "no adapter for this source")
+            source, nid = payload["source"], payload["notice_id"]
+            try:
+                ref = adapter.ref(source)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise Refusal("stale_source", f"source unreadable: {type(exc).__name__}") from exc
+            key = self._key("notice:" + stype, ref, nid)
+            digest = _digest([n, payload["producer"]])
+            with self.store._db() as con:
+                for ddl in _DDL:
+                    con.execute(ddl)
+                row = con.execute("SELECT * FROM headless_questions WHERE key = ?", (key,)).fetchone()
+                if row is not None:
+                    if row["digest"] != digest:
+                        return {"ok": False, "error": "conflict", "note": "same key, different notice"}
+                    rec = con.execute("SELECT * FROM headless_receipts WHERE key = ? AND kind = 'accepted'",
+                                      (key,)).fetchone()
+                    return {"ok": True, "replayed": True, "key": key, "id": row["proposal"],
+                            "revision": row["revision"], "accepted_at": rec["at"], "state": row["state"]}
+                try:
+                    epoch = adapter.epoch(source)
+                    adapter.check(source, epoch, answering=False)
+                except Refusal:
+                    raise
+                except (KeyError, TypeError, OSError, ValueError, sqlite3.Error) as exc:
+                    raise Refusal("stale_source", f"source unreadable: {type(exc).__name__}") from exc
+                number_row = con.execute("SELECT value FROM meta WHERE key = 'next_P'").fetchone()
+                number = int(number_row["value"]) if number_row else 1
+                con.execute("INSERT INTO meta (key, value) VALUES ('next_P', ?) ON CONFLICT(key) DO UPDATE SET value = ?",
+                            (str(number + 1), str(number + 1)))
+                pid, now = f"P{number}", time.time()
+                con.execute("INSERT INTO proposals (id, ref, also, text, new, created_at, chat, choices, recommended, "
+                            "going_ahead, source, source_id) VALUES (?, '', '', ?, '', ?, '', '[]', '', 0, ?, ?)",
+                            (pid, notice_text(n), now, SOURCE_NOTICE, key))
+                con.execute("INSERT INTO headless_questions (key, source_type, source_ref, question_id, digest, epoch, "
+                            "revision, proposal, state, created_at, source) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'open', ?, ?)",
+                            (key, stype, ref, nid, digest, epoch, pid, now, json.dumps(source, sort_keys=True)))
+                con.execute("INSERT INTO headless_notices (key, producer, klass, payload) VALUES (?, ?, ?, ?)",
+                            (key, payload["producer"], n["class"], json.dumps(n, sort_keys=True, ensure_ascii=False)))
+                con.execute("INSERT INTO headless_receipts (key, kind, proposal, revision, at) VALUES (?, 'accepted', ?, 1, ?)",
+                            (key, pid, now))
+            return {"ok": True, "replayed": False, "key": key, "id": pid, "revision": 1, "accepted_at": now, "state": "open"}
+        except Refusal as r:
+            return r.as_dict()
+        except sqlite3.Error as exc:
+            return {"ok": False, "error": "unavailable", "note": f"store busy: {type(exc).__name__}", "retry": True}
+
+    def notice_readback(self, key: str) -> dict:
+        """Exact (profile, key, P-id, revision, payload) read back from the native Needs you feed.
+        Reading does not re-check the source; the card is exactly what was admitted."""
+        from . import work_coord
+        meta = self._meta(key)
+        if meta is None:
+            return {"ok": False, "error": "unknown"}
+        with self.store._db(write=False) as con:
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'headless_notices'").fetchone():
+                return {"ok": False, "error": "unknown"}
+            nrow = con.execute("SELECT * FROM headless_notices WHERE key = ?", (key,)).fetchone()
+        if nrow is None:
+            return {"ok": False, "error": "unknown"}
+        if meta["state"] != "open":
+            return {"ok": False, "error": meta["state"], "id": meta["proposal"]}
+        card = next((work_coord.question_card(r) for r in work_coord.open_questions(self.store)
+                     if r.get("source_id") == key and r["id"] == meta["proposal"]), None)
+        if card is None:
+            return {"ok": False, "error": "not_in_feed"}
+        with self.store._db() as con:
+            con.execute("INSERT OR IGNORE INTO headless_receipts (key, kind, proposal, revision, at) "
+                        "VALUES (?, 'feed_readback', ?, ?, ?)", (key, meta["proposal"], meta["revision"], time.time()))
+        return {"ok": True, "key": key, "id": card["id"], "revision": meta["revision"], "actions": card["actions"],
+                "choices": card["choices"], "text": card["text"], "producer": nrow["producer"],
+                "notice": json.loads(nrow["payload"]), "source": json.loads(meta["source"])}
+
+    def notice_receipt(self, key: str) -> dict:
+        """Noninteractive state: open, or dismissed (with when). Never an answer."""
+        meta = self._meta(key)
+        if meta is None:
+            return {"ok": False, "error": "unknown"}
+        with self.store._db(write=False) as con:
+            rec = con.execute("SELECT at FROM headless_receipts WHERE key = ? AND kind = 'dismissed'", (key,)).fetchone()
+        return {"ok": True, "key": key, "id": meta["proposal"], "state": meta["state"],
+                "dismissed_at": rec["at"] if rec else None}
 
     def feed_readback(self, key: str, source: dict) -> dict:
         """Fact 2: the exact (profile, key, P-id, revision) read back from the native Needs you feed."""
@@ -569,13 +722,17 @@ class Ingress:
 # ---------------------------------------------------------------- answer hook (called by work_coord.answer_tapped)
 
 def is_headless(row: dict) -> bool:
-    return row.get("source") in SOURCES
+    return row.get("source") in ALL_SOURCES
 
 
 def answer_gate(ingress: "Ingress", row: dict, answer: str) -> Optional[dict]:
     """Refusal dict for a headless row's answer, or None. Approve/decline never apply; a stale,
     withdrawn or reassigned source is revoked and refused before anything is committed. A
     Kanban task that is explicitly waiting (blocked on this run) may still be answered."""
+    if row.get("source") == SOURCE_NOTICE:  # a notice can only be dismissed, never answered
+        if answer != "dismissed":
+            return {"ok": False, "id": row["id"], "error": "not_answerable", "note": "a notice has no answer"}
+        return None
     if answer in ("approved", "declined"):
         return {"ok": False, "id": row["id"], "error": "unknown_action", "note": "not an approval question"}
     meta = ingress._meta(row.get("source_id", ""))
@@ -600,6 +757,10 @@ def record_answer(con: sqlite3.Connection, row: dict) -> None:
     if meta is None:
         raise sqlite3.IntegrityError("headless question is not open")
     con.execute("UPDATE headless_questions SET state = ? WHERE key = ?", ("answered" if status == "answered" else "dismissed", meta["key"]))
+    if row.get("source") == SOURCE_NOTICE:
+        con.execute("INSERT INTO headless_receipts (key, kind, proposal, revision, status, at) "
+                    "VALUES (?, 'dismissed', ?, ?, 'dismissed', ?)", (meta["key"], row["id"], meta["revision"], time.time()))
+        return
     if status == "answered":  # dismissal is not an answer: no receipt
         con.execute("INSERT INTO headless_receipts (key, kind, proposal, revision, status, answer, at) "
                     "VALUES (?, 'answered', ?, ?, ?, ?, ?)", (meta["key"], row["id"], meta["revision"], status, answer, time.time()))
@@ -624,3 +785,19 @@ def for_home(home: Path) -> Optional[Ingress]:
         adapters["macro_acp"] = MacroAcpAdapter(Path(cfg["macro_acp"]["bindings"]), Path(cfg["macro_acp"]["state_db"]),
                                                 cfg["macro_acp"].get("profile", profile))
     return Ingress(work_store.Store(home), adapters, cfg.get("producers", {}))
+
+
+def submit_notice(home: Path, payload: dict, *, attempts: int = 3, pause_s: float = 0.2) -> dict:
+    """Producer-facing call, run in the producer's own process under its own profile home.
+    Retries only ``unavailable`` (store busy / ingress not configured yet); every other refusal is
+    final. Reuse the same ``notice_id`` for every retry: a timeout then returns the same card."""
+    out: dict = {"ok": False, "error": "unavailable", "note": "headless ingress is not configured", "retry": True}
+    for i in range(max(1, attempts)):
+        ingress = for_home(home)
+        if ingress is not None and ingress.adapters:
+            out = ingress.create_notice(payload)
+            if out.get("error") != "unavailable":
+                return out
+        if i + 1 < attempts:
+            time.sleep(pause_s * (2 ** i))
+    return out
