@@ -1522,7 +1522,7 @@ def _start(home: Path, store: work_store.Store, broker: work_broker.Broker, args
         store.update(work.ref, session_id=session_id)
 
     try:
-        prompt = instructions if card else _brief(home, _bot_name(home), work, instructions, coordinator,
+        prompt = work_cards.marked(store, work.idempotency_key, instructions) if card else _brief(home, _bot_name(home), work, instructions, coordinator,
                                                   same_repo, tree, room=room, ask_words=ask_words)
         item = store.outbox_add(work.ref, "start", work.idempotency_key, prompt)
         store.update(work.ref, host=_host_stamp())

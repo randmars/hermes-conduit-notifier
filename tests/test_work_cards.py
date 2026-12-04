@@ -20,6 +20,10 @@ def fresh_cache(monkeypatch):
     monkeypatch.setattr(cards, "_known", {})
 
 
+def marked_text(hermes):
+    return hermes.named("prompt.submit")[0][1]["text"]
+
+
 def card(**extra):
     return start("Card 1a2b3c4d", TEXT, card=True, new=True, **extra)
 
@@ -31,7 +35,8 @@ def prompts(hermes):
 def test_a_card_workstream_gets_the_starters_words_and_nothing_else(on, hermes):
     call("work_note", {"text": "Rand never sends email himself"})
     assert card()["ok"]
-    assert prompts(hermes) == [TEXT]  # no coordinator notes, no rules, no quoted user words
+    (mark, rest), = [text.split("\n", 1) for text in prompts(hermes)]
+    assert mark.startswith("[card workstream ") and mark.endswith("]") and rest == TEXT  # no coordinator notes, no rules, no quoted user words
     assert start("Login bug", "Find out why the login page is slow.")["ok"]
     assert "Rand never sends email himself" in prompts(hermes)[-1]  # an ordinary one still gets its brief
 
@@ -107,7 +112,7 @@ def test_ask_does_not_hold_a_card_back_but_still_holds_ordinary_work(on, hermes,
     assert start()["error"] == "ask_first"
     out = card()
     assert out["ok"], out
-    assert prompts(hermes) == [TEXT]
+    assert prompts(hermes)[0].endswith(TEXT)
 
 
 def test_card_must_be_exactly_true(on, hermes, monkeypatch):
@@ -175,3 +180,33 @@ def test_a_card_start_takes_no_folder_worktree_model_or_ask(on, hermes, tmp_path
         out = card(**extra)
         assert out["error"] == "card_options", (extra, out)
     assert on.list() == [] and hermes.named("session.create") == []  # nothing was allocated
+
+
+def _messages(home, *rows):
+    import sqlite3
+
+    db = sqlite3.connect(home / "state.db")
+    db.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT)")
+    db.executemany("INSERT INTO messages (session_id, role, content) VALUES (?, ?, ?)", rows)
+    db.commit()
+    db.close()
+
+
+def test_a_branch_is_held_even_when_the_session_it_came_from_is_gone(on, hermes):
+    """A branch copies the history; removing the original detaches it (parent_session_id goes)."""
+    assert card()["ok"]
+    home, text = work._home(), marked_text(hermes)
+    _sessions(home, ("branch", None))
+    _messages(home, ("branch", "user", text))
+    assert cards.tool_block(home, "branch", "terminal") == {"action": "block", "message": cards.BLOCK}
+    assert on.get_meta(cards.META + "branch", "") == "1"
+
+
+def test_a_card_line_with_an_unrecorded_key_or_further_down_holds_nothing(on, hermes):
+    assert card()["ok"]
+    home = work._home()
+    _sessions(home, ("typed", None), ("quoted", None))
+    _messages(home, ("typed", "user", "[card workstream made-up]\nhello"),
+              ("quoted", "user", "look at this:\n" + marked_text(hermes)))
+    assert cards.tool_block(home, "typed", "terminal") is None
+    assert cards.tool_block(home, "quoted", "terminal") is None

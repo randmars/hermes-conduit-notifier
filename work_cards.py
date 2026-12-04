@@ -29,6 +29,8 @@ from typing import Any, Optional
 from . import work_store
 
 META = "card_session:"
+MARK_META = "card_mark:"
+_MARK = "[card workstream "  # the first line of a card workstream's first prompt, then its key and "]"
 BLOCK = ("This workstream only makes its one clarify call. Call no other tool; end your turn now with: Waiting.")
 NO_ID = "Hermes gave no stored id before the first prompt, so the card workstream could not be held to its card"
 
@@ -40,6 +42,35 @@ _MAX_CHAIN = 256
 # to act on before the worker exists and is held.
 ARGS = frozenset({"title", "instructions", "new", "card"})
 REFUSED = "A card workstream takes a title and instructions only: no folder, worktree, model or ask."
+
+
+def marked(store: work_store.Store, key: str, prompt: str) -> str:
+    """``prompt`` as a card workstream is given it: under a first line naming a key recorded here. A
+    branch or copy of the session carries that line in its history, so it is held however the copy was
+    made and whether or not the session it came from still exists."""
+    store.set_meta(MARK_META + key, "1")
+    return f"{_MARK}{key}]\n{prompt}"
+
+
+def _carries_mark(store: work_store.Store, home: Path, session_id: str) -> tuple[bool, bool]:
+    """(the session's history opens with a recorded card line, there was a first user message to read)."""
+    path = Path(home) / "state.db"
+    if not path.is_file():
+        return False, False
+    db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+    try:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'").fetchone():
+            return False, False
+        row = db.execute("SELECT content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY id LIMIT 1",
+                         (session_id,)).fetchone()
+    finally:
+        db.close()
+    if row is None:
+        return False, False
+    first = str(row[0] or "").split("\n", 1)[0]
+    if not (first.startswith(_MARK) and first.endswith("]")):
+        return False, True
+    return store.get_meta(MARK_META + first[len(_MARK):-1], "") == "1", True
 
 
 def bind(store: work_store.Store, home: Path, session_id: str) -> None:
@@ -70,8 +101,9 @@ def is_card(home: Optional[Path], session_id: Any) -> bool:
         return True
     if not store.meta_keys(META):
         return False  # no card workstream was ever started here: nothing to follow
-    found, settled = False, False
-    for ancestor, known_row in _ancestors(home, session_id):
+    found, read = _carries_mark(store, home, session_id)
+    settled = False
+    for ancestor, known_row in () if found else _ancestors(home, session_id):
         settled = settled or known_row
         if ancestor and store.get_meta(META + ancestor, "") == "1":
             found = True
@@ -79,8 +111,8 @@ def is_card(home: Optional[Path], session_id: Any) -> bool:
     if found:
         bind(store, home, session_id)  # kept under the new id: the chain need not be walked again
         return True
-    if settled:
-        _remember(key, False)  # its row exists and no earlier id is a card: it never becomes one
+    if settled and read:
+        _remember(key, False)  # its row and first message are there and neither says card: it never will
     return False
 
 
