@@ -930,6 +930,9 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
     choices, recommended, refused = work_coord._choices(args)
     if refused is not None:
         return refused
+    if not choices or len(choices) < 2:
+        return {"ok": False, "error": "missing",
+                "note": "Give 2-4 choices, recommended first: his tap on one is the approval for exactly that action."}
     who = (work_broker.profile_of(home) if home is not None else "") or os.environ.get("HERMES_PROFILE", "") or "bot"
     target = _needs_you_home()
     fallback = (f"Couldn't write to Rand's Needs you store. Block the card as needs_input with reason "
