@@ -898,8 +898,81 @@ def _arguments(args: Any) -> dict:
     return args
 
 
+_NO_APPROVE = re.compile(r"\(?\s*this tap does not approve[^)]*\)?:?\s*", re.I)
+
+
+def _needs_you_home() -> Path:
+    """Rand's own Needs-you store: the default profile under the real home,
+    not a headless worker's isolated HOME."""
+    override = os.environ.get("CONDUIT_NEEDS_YOU_HOME", "").strip()
+    if override:
+        return Path(override)
+    import pwd
+
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes"
+
+
+def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
+    """work_propose from a Kanban worker that has no session API (Rand,
+    2026-12-03: "fix the no session API thing so blocked asks reach needs
+    you"). The question goes straight into Rand's Needs you list, tied to the
+    worker's card (source kanban); the CoS bridge comments his answer on the
+    card and unblocks it. None when this isn't a Kanban worker."""
+    task = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if not task:
+        return None
+    if str(args.get("id") or "").strip():
+        return {"ok": False, "error": "headless",
+                "note": "Check an answer with `needs-you-receipt <P#>` or `needs-you-receipt --task " + task + "`."}
+    text = work_coord._short(_NO_APPROVE.sub("", str(args.get("text") or "")), work_coord.PROPOSAL_CHARS)
+    if not text:
+        return {"ok": False, "error": "missing", "note": "Say what you ask in text: the exact action his tap approves."}
+    choices, recommended, refused = work_coord._choices(args)
+    if refused is not None:
+        return refused
+    who = (work_broker.profile_of(home) if home is not None else "") or os.environ.get("HERMES_PROFILE", "") or "bot"
+    target = _needs_you_home()
+    fallback = (f"Couldn't write to Rand's Needs you store. Block the card as needs_input with reason "
+                f"'Ask Rand: {text} ' followed by the choices as (a) ... (b) ...; the CoS bridge posts it.")
+    try:
+        store = work_store.Store(target)
+        prefix = f"{who.capitalize()} · {task}: "
+
+        def asked(row: dict) -> str:
+            said = row.get("text") or ""
+            return said[len(prefix):] if said.startswith(prefix) else said
+
+        mine = [row for row in store.proposals_open() if row.get("source_id") == task]
+        same = next((row for row in mine if work_coord._same_words(asked(row), text)), None)
+        if same is not None:
+            pid = same["id"]
+        else:
+            since = time.time() - 30 * 86400
+            answered = next((row for row in store.proposals_answered(since=since, limit=200)
+                             if row.get("source_id") == task and row.get("status") in ("answered", "approved", "declined")
+                             and work_coord._same_words(asked(row), text)),
+                            None)
+            if answered is not None:
+                return {"ok": True, "id": answered["id"], "status": answered["status"],
+                        "note": f"Rand already answered this as {answered['id']}: «{answered.get('answer')}». "
+                                f"Don't re-ask; act on it (check with `needs-you-receipt {answered['id']}`)."}
+            pid = store.proposal_add([], prefix + text, choices=choices,
+                                     recommended=recommended or choices[0], source="kanban", source_id=task)
+    except Exception:  # noqa: BLE001 — the worker gets the fallback, never a crash
+        logger.warning("conduit_push: headless work_propose couldn't write Needs you", exc_info=True)
+        return {"ok": False, "error": "unavailable", "note": fallback}
+    return {"ok": True, "id": pid, "status": "open",
+            "note": f"On Rand's Needs you as {pid}, tied to {task}. Now block this card as needs_input naming {pid}. "
+                    f"When he taps, the CoS bridge comments his answer here and unblocks the card; that comment "
+                    f"is his answer at source (`needs-you-receipt {pid}`). Don't ask again."}
+
+
 def _handle(name: str, args: dict, session_id: Any) -> dict:
     home = _home()
+    if name == "work_propose" and (home is None or work_broker.unavailable_reason()):
+        posted = _headless_propose(args, home)
+        if posted is not None:
+            return posted
     if home is None:
         return {"ok": False, "error": "unavailable", "note": work_broker.UNAVAILABLE_NO_API}
     if name == "work_progress":
