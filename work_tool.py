@@ -912,6 +912,31 @@ def _needs_you_home() -> Path:
     return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes"
 
 
+def headless_propose_draft(*, conversation_id: str, customer_part_id: str, body: bytes,
+                           customer: str, ask: str, link: str, open_facts: str = "") -> dict:
+    """Trusted local producer entry point. Never pass bodies in model tool arguments."""
+    key = (os.environ.get("HERMES_KANBAN_BOARD", ""), os.environ.get("HERMES_KANBAN_TASK", ""),
+           conversation_id, customer_part_id)
+    if not all(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}", value)
+               for value in key):
+        return {"ok": False, "error": "missing or invalid draft source"}
+    fields = (customer, ask, link, open_facts)
+    if (not all(isinstance(value, str) and (not value or value.isprintable()) for value in fields)
+            or not customer.strip() or not ask.strip()
+            or not re.fullmatch(r"https://[^\s]+", link)):
+        return {"ok": False, "error": "invalid draft summary fields"}
+    text = " · ".join(value for value in fields if value)
+    if len(text) >= work_coord.PROPOSAL_CHARS or not isinstance(body, bytes) or not body:
+        return {"ok": False, "error": "invalid draft body or summary length"}
+    try:
+        receipt = work_store.Store(_needs_you_home()).proposal_private_draft(key, text, body)
+    except Exception as exc:  # no fallback to a Kanban comment or a payload-bearing traceback
+        logger.warning("conduit_push: private draft proposal unavailable (%s)", type(exc).__name__)
+        return {"ok": False, "error": "private draft proposal unavailable"}
+    return {"ok": True, "board": key[0], "card": key[1], "conversation_id": key[2],
+            "customer_part_id": key[3], **receipt}
+
+
 def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
     """work_propose from a Kanban worker that has no session API (Rand,
     2026-12-03: "fix the no session API thing so blocked asks reach needs
@@ -945,14 +970,15 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
             said = row.get("text") or ""
             return said[len(prefix):] if said.startswith(prefix) else said
 
-        mine = [row for row in store.proposals_open() if row.get("source_id") == task]
+        mine = [row for row in store.proposals_open() if row.get("source") == "kanban" and row.get("source_id") == task]
         same = next((row for row in mine if work_coord._same_words(asked(row), text)), None)
         if same is not None:
             pid = same["id"]
         else:
             since = time.time() - 30 * 86400
             answered = next((row for row in store.proposals_answered(since=since, limit=200)
-                             if row.get("source_id") == task and row.get("status") in ("answered", "approved", "declined")
+                             if row.get("source") == "kanban" and row.get("source_id") == task
+                             and row.get("status") in ("answered", "approved", "declined")
                              and work_coord._same_words(asked(row), text)),
                             None)
             if answered is not None:

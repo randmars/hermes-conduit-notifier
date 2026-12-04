@@ -28,10 +28,12 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -39,6 +41,8 @@ from .sqlite_reads import reader_slot
 
 DIRECTORY = "conduit"
 FILE_NAME = "workstreams.db"
+PRIVATE_DRAFT_SOURCE = "kanban_draft"
+PRIVATE_DRAFT_CHOICES = ("Reviewed", "Needs changes")
 SCHEMA_VERSION = 1
 
 # What a Bot Chat may do itself (designs/bot-mode-coordinator C.4; work_tool
@@ -180,6 +184,18 @@ CREATE TABLE IF NOT EXISTS proposals (
     created_at REAL NOT NULL,
     answered_at REAL NOT NULL DEFAULT 0
 );
+-- Never join this table into a feed, prompt, event or generic receipt.
+CREATE TABLE IF NOT EXISTS private_drafts (
+    board TEXT NOT NULL,
+    card TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    part TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    length INTEGER NOT NULL,
+    item TEXT NOT NULL UNIQUE REFERENCES proposals(id),
+    body BLOB NOT NULL,
+    PRIMARY KEY (board, card, conversation, part, sha256)
+);
 """
 
 _JSON_FIELDS = ("requested_by", "executor", "reply_to", "progress")
@@ -313,7 +329,16 @@ class Store:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA busy_timeout=10000")
             if write:
-                con.execute("PRAGMA journal_mode=WAL")
+                # Concurrent first writers can get SQLITE_BUSY switching to WAL
+                # without SQLite invoking its busy handler. This is before writes.
+                for attempt in range(5):
+                    try:
+                        con.execute("PRAGMA journal_mode=WAL")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or attempt == 4:
+                            raise
+                        time.sleep(0.01 * (2 ** attempt))
                 con.executescript(_SCHEMA)
             else:
                 con.execute("PRAGMA query_only=1")
@@ -927,15 +952,89 @@ class Store:
         and ``going_ahead`` that it does so until the user answers."""
         refs = [refs] if isinstance(refs, str) else list(refs or ())
         with self._db() as con:
-            row = con.execute("SELECT value FROM meta WHERE key = 'next_P'").fetchone()
-            number = int(row["value"]) if row else 1
-            con.execute("INSERT INTO meta (key, value) VALUES ('next_P', ?) ON CONFLICT(key) DO UPDATE SET value = ?",
-                        (str(number + 1), str(number + 1)))
-            con.execute("INSERT INTO proposals (id, ref, also, text, new, created_at, chat, choices, recommended, "
-                        "going_ahead, source, source_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (f"P{number}", refs[0] if refs else "", " ".join(refs[1:]), text, new, time.time(), chat,
-                         json.dumps(list(choices or [])), recommended, int(bool(going_ahead)), source, source_id))
-        return f"P{number}"
+            return self._insert_proposal(con, refs, text, new, chat, choices, recommended,
+                                         going_ahead, source, source_id)
+
+    @staticmethod
+    def _insert_proposal(con, refs, text, new, chat, choices, recommended, going_ahead, source, source_id):
+        row = con.execute("SELECT value FROM meta WHERE key = 'next_P'").fetchone()
+        number = int(row["value"]) if row else 1
+        con.execute("INSERT INTO meta (key, value) VALUES ('next_P', ?) ON CONFLICT(key) DO UPDATE SET value = ?",
+                    (str(number + 1), str(number + 1)))
+        item = f"P{number}"
+        con.execute("INSERT INTO proposals (id, ref, also, text, new, created_at, chat, choices, recommended, "
+                    "going_ahead, source, source_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (item, refs[0] if refs else "", " ".join(refs[1:]), text, new, time.time(), chat,
+                     json.dumps(list(choices or [])), recommended, int(bool(going_ahead)), source, source_id))
+        return item
+
+    def _require_private_store(self, *, create=False):
+        # SQLite files and sidecars must stay within an owner-only directory.
+        directory = self.path.parent
+        if create:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError("private draft store is not owner-only")
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            try:
+                info = self.path.with_name(self.path.name + suffix).lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise PermissionError("private draft store file is not local to its owner")
+
+    @staticmethod
+    def _verified_draft(row):
+        body = row["body"]
+        if not isinstance(body, bytes) or len(body) != row["length"] or sha256(body).hexdigest() != row["sha256"]:
+            raise ValueError("draft integrity check failed")
+        return row["sha256"], row["length"], body
+
+    def proposal_private_draft(self, key: tuple[str, str, str, str], text: str, body: bytes) -> dict:
+        """Create/get one exact revision. Only this method writes draft bytes."""
+        digest = sha256(body).hexdigest()
+        self._require_private_store(create=True)
+        with self._db() as con:
+            row = con.execute(
+                "SELECT d.*, p.status FROM private_drafts d JOIN proposals p ON p.id = d.item "
+                "WHERE d.board = ? AND d.card = ? AND d.conversation = ? AND d.part = ? AND d.sha256 = ? "
+                "AND p.source = 'kanban_draft' AND p.source_id = d.card", (*key, digest),
+            ).fetchone()
+            if row is not None:
+                if self._verified_draft(row)[2] != body:
+                    raise ValueError("draft integrity check failed")
+                item, status = row["item"], row["status"]
+            else:
+                # A revision gets its own immutable P#. Retire the old open revision,
+                # but retain its receipt and never reopen it on a delayed retry.
+                con.execute(
+                    "UPDATE proposals SET status = 'withdrawn', answered_at = ? WHERE status = 'open' "
+                    "AND id IN (SELECT item FROM private_drafts WHERE board = ? AND card = ? "
+                    "AND conversation = ? AND part = ?)", (time.time(), *key),
+                )
+                item = self._insert_proposal(con, [], text, "", "", PRIVATE_DRAFT_CHOICES,
+                                             "", False, PRIVATE_DRAFT_SOURCE, key[1])
+                con.execute("INSERT INTO private_drafts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            (*key, digest, len(body), item, body))
+                status = "open"
+        return {"id": item, "status": status, "sha256": digest, "length": len(body)}
+
+    def private_draft(self, board: str, card: str, conversation: str, part: str,
+                      item: str) -> Optional[tuple[str, int, bytes]]:
+        """Owner-local exact byte read, not a tool/feed response or an ACL grant."""
+        if not self.path.exists():
+            return None
+        self._require_private_store()
+        with self._db(write=False) as con:
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'private_drafts'").fetchone():
+                return None  # read-only access to a store that has not run the migration
+            row = con.execute(
+                "SELECT d.sha256, d.length, d.body FROM private_drafts d JOIN proposals p ON p.id = d.item "
+                "WHERE d.board = ? AND d.card = ? AND d.conversation = ? AND d.part = ? AND d.item = ? "
+                "AND p.source = 'kanban_draft' AND p.source_id = d.card", (board, card, conversation, part, item),
+            ).fetchone()
+        return self._verified_draft(row) if row is not None else None
 
     def proposal_reword(self, item: str, refs: list[str], text: str, new: Optional[str] = None, *,
                         choices: list[str], recommended: str = "",
@@ -951,7 +1050,7 @@ class Store:
                                   "also = CASE WHEN ? THEN ? ELSE also END, text = ?, "
                                   "new = CASE WHEN ? THEN ? ELSE new END, "
                                   "choices = ?, recommended = ?, going_ahead = ? "
-                                  "WHERE id = ? AND status = 'open'",
+                                  "WHERE id = ? AND status = 'open' AND source != 'kanban_draft'",
                                   (bool(refs), refs[0] if refs else "", bool(refs), " ".join(refs[1:]), text,
                                    new is not None, new or "",
                                    json.dumps(choices or [], ensure_ascii=False), recommended or "",
@@ -988,11 +1087,14 @@ class Store:
         if status not in ("approved", "declined", "answered", "dismissed"):
             raise ValueError(f"unknown answer {status}")
         with self._db() as con:
+            acknowledgment = ((status == "answered" and answer in PRIVATE_DRAFT_CHOICES)
+                              or (status == "dismissed" and not answer))
             changed = con.execute("UPDATE proposals SET status = ?, answer = ?, answered_at = ? WHERE id = ? AND "
-                                  "status = 'open'", (status, answer, time.time(), item)).rowcount
+                                  "status = 'open' AND (source != ? OR ?)",
+                                  (status, answer, time.time(), item, PRIVATE_DRAFT_SOURCE, acknowledgment)).rowcount
             row = con.execute("SELECT * FROM proposals WHERE id = ?", (item,)).fetchone() if changed else None
             done = dict(row) if row else None
-            if done is not None and target and line is not None:
+            if done is not None and done["source"] != PRIVATE_DRAFT_SOURCE and target and line is not None:
                 done["outbox"] = f"out-{uuid.uuid4().hex[:16]}"
                 done["line"] = line(done)
                 con.execute("INSERT INTO outbox (id, ref, kind, target, text, created_at, own, host) "
