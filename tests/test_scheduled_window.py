@@ -134,3 +134,46 @@ def test_existing_sources_unchanged_and_cron_key_still_per_fire(wenv):
     assert "cron" in wenv.ing.adapters and "scheduled_window" in wenv.ing.adapters
     assert wenv.ing.adapters["cron"].ref({"job_id": "J1", "execution_id": "E1"}) != \
         wenv.ing.adapters["cron"].ref({"job_id": "J1", "execution_id": "E2"})
+
+
+def _rebind(wenv, **over):
+    data = json.loads(wenv.wb.read_text())
+    data["bindings"][0].update(over)
+    wenv.wb.write_text(json.dumps(data))
+
+
+@pytest.mark.parametrize("over,err", [
+    ({"enabled": False}, "stale_source"),
+    ({"owner": "/somebody/else"}, "wrong_scope"),
+    ({"target": "needs_you:other"}, "wrong_scope"),
+    ({"producer": "other"}, "hard_gated"),
+    ({"classes": []}, "hard_gated"),
+])
+def test_replay_of_accepted_key_requires_current_binding(wenv, over, err):
+    first = wenv.ing.create_notice(wpay())
+    assert first["ok"]
+    _rebind(wenv, **over)
+    for res in (wenv.ing.create_notice(wpay()), hi.submit_notice(wenv.home, wpay())):
+        assert res["ok"] is False and res["error"] == err, res
+        assert "key" not in res and "accepted_at" not in res and "id" not in res
+    # a changed body on a revoked binding must refuse too, not report conflict
+    assert wenv.ing.create_notice(wpay(body="synthetic counts: requests=1"))["error"] == err
+    assert n_props(wenv) == 1
+
+
+def test_replay_after_binding_restored_is_same_card(wenv):
+    first = wenv.ing.create_notice(wpay())
+    _rebind(wenv, enabled=False)
+    assert wenv.ing.create_notice(wpay())["ok"] is False
+    _rebind(wenv, enabled=True)
+    again = wenv.ing.create_notice(wpay())
+    assert again["ok"] and again["replayed"] and again["key"] == first["key"] and n_props(wenv) == 1
+
+
+def test_replay_with_unreadable_bindings_refuses(wenv):
+    assert wenv.ing.create_notice(wpay())["ok"]
+    wenv.wb.write_text("{not json")
+    res = wenv.ing.create_notice(wpay())
+    assert res["ok"] is False and res["error"] == "stale_source" and "key" not in res
+    wenv.wb.unlink()
+    assert wenv.ing.create_notice(wpay())["error"] == "stale_source"

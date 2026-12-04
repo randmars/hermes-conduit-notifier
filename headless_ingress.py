@@ -74,6 +74,10 @@ class Adapter:
     def check_payload(self, payload: dict) -> None:
         """Optional extra grant check on the whole payload; default none."""
 
+    def check_replay(self, source: dict) -> None:
+        """Authority a producer must hold again before any notice response (including a replay of an
+        accepted key) exposes a receipt or card. Default none: cron notices outlive their run."""
+
     def needs_delivery(self, source: dict, epoch: str) -> bool:
         return False
 
@@ -316,6 +320,9 @@ class ScheduledWindowAdapter(Adapter):
             raise Refusal("wrong_scope", "binding owner or target differs")
         if epoch and json.loads(epoch) != [job, self.profile, self.target]:
             raise Refusal("wrong_scope", "binding changed")
+
+    def check_replay(self, source):
+        self.check(source, "", answering=False)
 
     def check_payload(self, payload):
         b = self._binding(payload["source"]["job_id"])
@@ -581,7 +588,8 @@ class Ingress:
             try:
                 adapter.check_payload(payload)
                 ref = adapter.ref(source)
-            except (KeyError, TypeError, ValueError) as exc:
+                adapter.check_replay(source)
+            except (KeyError, TypeError, OSError, ValueError) as exc:
                 raise Refusal("stale_source", f"source unreadable: {type(exc).__name__}") from exc
             key = self._key("notice:" + stype, ref, nid)
             digest = _digest([n, payload["producer"]])
