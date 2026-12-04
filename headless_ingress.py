@@ -62,6 +62,13 @@ class Adapter:
     def check(self, source: dict, epoch: str, *, answering: bool) -> None:
         raise NotImplementedError
 
+    def needs_delivery(self, source: dict, epoch: str) -> bool:
+        return False
+
+    def deliver(self, source: dict, epoch: str, receipt: str, body: str) -> Optional[str]:
+        """Durable destination write; None when this source has no destination (receipt only)."""
+        return None
+
 
 class KanbanAdapter(Adapter):
     """Exact board + task + claim event + run + assignment, read from the owner's own Kanban DB
@@ -132,6 +139,80 @@ class KanbanAdapter(Adapter):
                    and task["current_run_id"] is None and last == run_id and self._typed_wait(newest, run_id))
         if not (live or waiting):
             raise Refusal("stale_source", f"task is {task['status']}" + ("" if task["status"] != "blocked" else " without a typed needs_input wait"))
+
+
+    # -- supported continuation: one comment on the exact parked task, written through Kanban's own
+    # guarded write primitives (IMMEDIATE txn + add_comment). Never unblocks, claims or assigns.
+    MARK = "[conduit-needs-you-answer receipt="
+
+    def _kanban(self):
+        import sys
+        try:
+            from hermes_cli import kanban_db, kanban_db_connect
+        except ImportError:
+            src = str(Path.home() / ".hermes" / "hermes-agent")
+            if src not in sys.path:
+                sys.path.append(src)
+            from hermes_cli import kanban_db, kanban_db_connect
+        return kanban_db, kanban_db_connect
+
+    def needs_delivery(self, source, epoch):
+        """True only while the task is parked in its typed wait; a live claim reads the receipt itself."""
+        try:
+            self.check(source, epoch, answering=True)
+            task = self._read(source)[0]
+        except (Refusal, KeyError, TypeError, OSError, ValueError, sqlite3.Error):
+            return False
+        return task["status"] == "blocked"
+
+    def _exact_wait(self, con, epoch, source):
+        """Same comparison as check(), on the writer's own connection inside its write lock."""
+        board, assignee, run_id, claim_id, assigned_at = json.loads(epoch)
+        tid = str(source["task_id"])
+        task = con.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+        if task is None or board != self.board or str(source.get("board", board)) != board:
+            raise Refusal("wrong_scope", "board or task differs")
+        last = con.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (tid,)).fetchone()[0]
+        assigned = con.execute("SELECT COALESCE(MAX(id), 0) FROM task_events WHERE task_id = ? AND kind = 'assigned'",
+                               (tid,)).fetchone()[0]
+        marks = ",".join("?" * len(self.LIFECYCLE))
+        newest = con.execute(f"SELECT * FROM task_events WHERE task_id = ? AND kind IN ({marks}) "
+                             "ORDER BY id DESC LIMIT 1", (tid, *self.LIFECYCLE)).fetchone()
+        claim = con.execute("SELECT id FROM task_events WHERE task_id = ? AND kind = 'claimed' AND run_id = ? "
+                            "ORDER BY id DESC LIMIT 1", (tid, run_id)).fetchone()
+        if task["assignee"] != assignee or assignee != self.profile or assigned != assigned_at:
+            raise Refusal("reassigned", "task owner changed since the question was asked")
+        if source.get("run_id") != run_id or claim is None or claim["id"] != claim_id:
+            raise Refusal("wrong_scope", "run or claim event differs")
+        if task["status"] == "running" and task["current_run_id"] == run_id:
+            return tid, None  # live claim: no parked destination, the worker consumes the receipt
+        if not (task["status"] == "blocked" and task["block_kind"] == "needs_input"
+                and task["current_run_id"] is None and last == run_id and self._typed_wait(newest, run_id)):
+            raise Refusal("stale_source", "task is not in the exact needs_input wait")
+        return tid, newest["id"]
+
+    def deliver(self, source, epoch, receipt, body):
+        kb, kc = self._kanban()
+        mark = f"{self.MARK}{receipt}]"
+        con = kc.connect(self.db)
+        try:
+            con.row_factory = sqlite3.Row
+            with kc.write_txn(con):
+                tid, blocked_event = self._exact_wait(con, epoch, source)
+                if blocked_event is None:
+                    return None
+                if not any(r[0].startswith(mark) for r in
+                           con.execute("SELECT body FROM task_comments WHERE task_id = ?", (tid,))):
+                    kb.add_comment(con, tid, "conduit", f"{mark}\n{body}\n[blocked_event={blocked_event}]")
+        finally:
+            con.close()
+        # Durable readback on a fresh read-only connection, before anything is acknowledged.
+        with closing(sqlite3.connect(self.db.resolve().as_uri() + "?mode=ro", uri=True)) as ro:
+            rows = [r for r in ro.execute("SELECT id, body FROM task_comments WHERE task_id = ?", (tid,))
+                    if r[1].startswith(mark)]
+        if len(rows) != 1:
+            raise Refusal("readback_failed", f"expected one receipt comment, found {len(rows)}")
+        return str(rows[0][0])
 
 
 class CronAdapter(Adapter):
@@ -383,6 +464,52 @@ class Ingress:
         return {"ok": True, "key": key, "id": card["id"], "revision": meta["revision"], "actions": card["actions"],
                 "choices": card["choices"], "text": card["text"]}
 
+    def deliver(self, key: str) -> dict:
+        """Continue an accepted native answer to its source destination (Kanban: one comment on the
+        exact parked task). Idempotent per (key, revision): a retry after a lost acknowledgement or
+        crash finds the existing destination comment and records the same receipt. The 'delivered'
+        receipt is written only after the destination is read back. Revalidated at the
+        destination under its own write lock; stale sources refuse and write nothing."""
+        meta = self._meta(key)
+        if meta is None:
+            return {"ok": False, "error": "unknown"}
+        adapter = self.adapters.get(meta["source_type"])
+        if adapter is None:
+            return {"ok": False, "error": "unavailable"}
+        with self.store._db(write=False) as con:
+            rec = con.execute("SELECT * FROM headless_receipts WHERE key = ? AND kind = 'answered' AND revision = ?",
+                              (key, meta["revision"])).fetchone()
+            done = con.execute("SELECT * FROM headless_receipts WHERE key = ? AND kind = 'delivered' AND revision = ?",
+                               (key, meta["revision"])).fetchone()
+        if rec is None:
+            return {"ok": False, "error": "no_answer"}
+        if done is not None:
+            return {"ok": True, "delivered": True, "replayed": True, "destination": done["status"]}
+        receipt = _digest([key, meta["proposal"], meta["revision"]])[:16]
+        body = f"Needs you answer ({meta['proposal']} r{meta['revision']}): {rec['answer']}"
+        try:
+            dest = adapter.deliver(json.loads(meta["source"]), meta["epoch"], receipt, body)
+        except Refusal as r:
+            return r.as_dict()
+        except (KeyError, TypeError, OSError, ValueError, sqlite3.Error, ImportError) as exc:
+            return {"ok": False, "error": "delivery_uncertain", "note": type(exc).__name__}
+        if dest is None:
+            return {"ok": True, "delivered": False, "note": "source has no destination"}
+        with self.store._db() as con:
+            con.execute("INSERT OR IGNORE INTO headless_receipts (key, kind, proposal, revision, status, at) "
+                        "VALUES (?, 'delivered', ?, ?, ?, ?)", (key, meta["proposal"], meta["revision"], dest, time.time()))
+        return {"ok": True, "delivered": True, "replayed": False, "destination": dest}
+
+    def retry_pending(self) -> list[dict]:
+        """Restart/retry path: re-deliver every answered, not-yet-delivered receipt (same-profile only)."""
+        with self.store._db(write=False) as con:
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'headless_receipts'").fetchone():
+                return []
+            keys = [r[0] for r in con.execute(
+                "SELECT a.key FROM headless_receipts a WHERE a.kind = 'answered' AND NOT EXISTS (SELECT 1 FROM "
+                "headless_receipts d WHERE d.key = a.key AND d.kind = 'delivered' AND d.revision = a.revision)")]
+        return [self.deliver(k) for k in keys]
+
     def consume(self, key: str, source: dict, *, ack: bool = False) -> dict:
         """The answer receipt, to the same profile's same source object only. Reading it does not
         authorize anything; an unacked read can be repeated, an acked one is not replayed."""
@@ -406,6 +533,11 @@ class Ingress:
             if rec["acked_at"]:
                 return {"ok": False, "error": "already_consumed", "note": "answer already acknowledged"}
             if ack:
+                adapter = self.adapters.get(meta["source_type"])
+                if adapter is not None and not con.execute(
+                        "SELECT 1 FROM headless_receipts WHERE key = ? AND kind = 'delivered' AND revision = ?",
+                        (key, meta["revision"])).fetchone() and adapter.needs_delivery(source, meta["epoch"]):
+                    return {"ok": False, "error": "not_delivered", "note": "no ack before destination readback"}
                 con.execute("UPDATE headless_receipts SET acked_at = ? WHERE id = ?", (time.time(), rec["id"]))
             return {"ok": True, "key": key, "id": rec["proposal"], "revision": rec["revision"],
                     "status": rec["status"], "answer": rec["answer"], "at": rec["at"], "acked": ack}

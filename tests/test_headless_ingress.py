@@ -375,3 +375,131 @@ def test_feed_readback_fact_is_distinct_and_recorded_once(env):
     assert kinds() == ["accepted", "feed_readback"]
     work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})
     assert kinds() == ["accepted", "feed_readback", "answered"]
+
+
+# ---------------------------------------------------------------- destination delivery (exact parked card)
+
+def _comments(env):
+    c = sqlite3.connect(env.kb)
+    try:
+        return [r[0] for r in c.execute("SELECT body FROM task_comments WHERE task_id=? ORDER BY id", (env.tid,))]
+    finally:
+        c.close()
+
+
+def _state(env):
+    c = sqlite3.connect(env.kb)
+    try:
+        return c.execute("SELECT status, block_kind, current_run_id, claim_lock, assignee FROM tasks WHERE id=?",
+                         (env.tid,)).fetchone()
+    finally:
+        c.close()
+
+
+def _parked_answer(env, choice="Tonight"):
+    out = env.ing.create(pay("kanban"))
+    _block(env)
+    r = work.app_act(env.home, out["id"], "answer", {"choice": choice})
+    return out, r
+
+
+def test_post_exit_answer_lands_on_parked_task_once_and_stays_parked(env):
+    out, r = _parked_answer(env)
+    assert r["ok"] and r["answer"] == "Tonight"
+    got = [b for b in _comments(env) if "Tonight" in b]
+    assert len(got) == 1 and f"receipt=" in got[0] and "blocked_event=" in got[0]
+    assert _state(env) == ("blocked", "needs_input", None, None, "default")
+    kinds = [x["kind"] for x in env.store._read("SELECT kind FROM headless_receipts ORDER BY id")]
+    assert kinds[-2:] == ["answered", "delivered"]
+    assert env.ing.deliver(out["key"])["replayed"] is True            # replay: no duplicate
+    assert env.ing.retry_pending() == []
+    assert len([b for b in _comments(env) if "Tonight" in b]) == 1
+    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tomorrow"})["error"] == "not_now"
+    assert len(_comments(env)) == 1
+    assert env.ing.consume(out["key"], pay("kanban")["source"], ack=True)["acked"]
+
+
+def _patch_deliver(monkeypatch, fn):
+    real = hi.KanbanAdapter.deliver
+    monkeypatch.setattr(hi.KanbanAdapter, "deliver", lambda self, *a: fn(real, self, *a))
+    return real
+
+
+def test_lost_write_ack_retry_is_idempotent_and_ack_waits_for_readback(env, monkeypatch):
+    out = env.ing.create(pay("kanban"))
+    _block(env)
+
+    def lost(real, self, *a):  # destination write commits, then the acknowledgement is lost
+        real(self, *a)
+        raise OSError("connection reset")
+    real = _patch_deliver(monkeypatch, lost)
+    work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})
+    assert len(_comments(env)) == 1
+    assert not env.store._read("SELECT 1 FROM headless_receipts WHERE kind='delivered'")
+    assert env.ing.consume(out["key"], pay("kanban")["source"], ack=True)["error"] == "not_delivered"
+    monkeypatch.setattr(hi.KanbanAdapter, "deliver", real)
+    fresh = hi.for_home(env.home)                                     # restarted owner
+    res = fresh.retry_pending()
+    assert len(res) == 1 and res[0]["ok"] and len(_comments(env)) == 1
+    assert fresh.retry_pending() == []
+    assert fresh.consume(out["key"], pay("kanban")["source"], ack=True)["acked"]
+
+
+def test_crash_before_destination_write_retries_once(env, monkeypatch):
+    out = env.ing.create(pay("kanban"))
+    _block(env)
+
+    def boom(real, self, *a):
+        raise sqlite3.OperationalError("locked")
+    real = _patch_deliver(monkeypatch, boom)
+    work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})
+    assert _comments(env) == []
+    monkeypatch.setattr(hi.KanbanAdapter, "deliver", real)
+    assert hi.for_home(env.home).retry_pending()[0]["delivered"] is True
+    assert len(_comments(env)) == 1
+
+
+@pytest.mark.parametrize("how", ["round_trip", "unblock_reblock", "unblock_only", "wrong_board", "wrong_profile"])
+def test_stale_at_destination_delivers_nothing(env, monkeypatch, how):
+    out = env.ing.create(pay("kanban"))
+    _block(env)
+    real = _patch_deliver(monkeypatch, lambda real, self, *a: (_ for _ in ()).throw(OSError("lost")))
+    assert work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})["ok"]  # answered while valid
+    monkeypatch.setattr(hi.KanbanAdapter, "deliver", real)
+    ing = hi.for_home(env.home)
+    adapter = ing.adapters["kanban"]
+    if how == "round_trip":
+        kdb.assign_task(env.kb, env.tid, "thot"); kdb.assign_task(env.kb, env.tid, "default")
+    elif how == "unblock_reblock":
+        kdb.unblock_task(env.kb, env.tid); kdb.claim_task(env.kb, env.tid, "l2"); _block(env, run=2)
+    elif how == "unblock_only":
+        kdb.unblock_task(env.kb, env.tid)
+    elif how == "wrong_board":
+        adapter.board = "other"
+    else:
+        adapter.profile = "thot"
+    res = ing.deliver(out["key"])
+    assert res["ok"] is False and res["error"] in ("reassigned", "stale_source", "wrong_scope"), res
+    assert _comments(env) == []
+    assert not env.store._read("SELECT 1 FROM headless_receipts WHERE kind='delivered'")
+
+
+def test_dismissal_withdrawal_and_hard_gate_deliver_nothing(env):
+    out = env.ing.create(pay("kanban"))
+    out2 = env.ing.create(pay("kanban", question_id="q2"))
+    _block(env)
+    assert work.app_act(env.home, out["id"], "dismiss", {})["status"] == "dismissed"
+    assert env.ing.deliver(out["key"])["error"] == "no_answer"
+    env.ing.withdraw(out2["key"])
+    assert work.app_act(env.home, out2["id"], "answer", {"choice": "Tonight"})["error"] == "not_now"
+    assert env.ing.deliver(out2["key"])["error"] == "no_answer"
+    assert work.app_act(env.home, out2["id"], "approve", {})["ok"] is False
+    assert env.ing.create(pay("kanban", question_id="q3", action_class="approval"))["error"] == "hard_gated"
+    assert _comments(env) == [] and _state(env)[0] == "blocked"
+
+
+def test_cron_and_macro_have_no_destination_write(env):
+    out = env.ing.create(pay("cron"))
+    work.app_act(env.home, out["id"], "answer", {"choice": "Tonight"})
+    assert env.ing.deliver(out["key"]) == {"ok": True, "delivered": False, "note": "source has no destination"}
+    assert env.ing.consume(out["key"], pay("cron")["source"], ack=True)["acked"]

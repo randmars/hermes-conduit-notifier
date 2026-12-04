@@ -6161,6 +6161,11 @@ def _app_answer(home: Path, item: str, action: str, body: Optional[dict] = None,
                 return {"ok": False, "id": item, "error": "not_now", "note": "The chat that asked is unavailable."}
         done = work_coord.answer_tapped(store, item, answer, coordinator, choice, note, as_text=as_text,
                                         ingress=ingress)
+    if headless and done.get("ok") and ingress is not None and asked.get("source_id"):
+        try:  # supported continuation to the source destination; failure is retried, never fatal
+            ingress.deliver(asked["source_id"])
+        except Exception:  # noqa: BLE001
+            pass
     line, kept = done.pop("line", ""), done.pop("outbox", "")
     if line:
         _queue_wake(home, coordinator, line, kind="answer", item=kept)
