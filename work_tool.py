@@ -5886,6 +5886,24 @@ def _app_actions(work: work_store.Work, uncertain: bool) -> list[str]:
     return ["send"]
 
 
+def _act_on_interrupted(home: Path, item: str, done: dict) -> None:
+    """A Needs you card raised for an interrupted workstream (source "interrupted",
+    source_id "<profile>:<ref>"): its answer continues or stops that work here, in the
+    dashboard process that owns the session API (Rand, 2026-12-03)."""
+    if not done.get("ok") or done.get("status") != "answered":
+        return
+    try:
+        row = work_store.Store(home).proposal(item)
+        if not row or row.get("source") != "interrupted" or ":" not in (row.get("source_id") or ""):
+            return
+        profile, ref = row["source_id"].split(":", 1)
+        root = home if profile == "default" else home / "profiles" / profile
+        act = "stop" if (row.get("answer") or "").strip().lower().startswith("stop") else "continue"
+        logger.info("needs-you interrupted %s:%s -> %s: %s", profile, ref, act, app_act(root, ref, act))
+    except Exception:  # noqa: BLE001 - the answer stands; the bridge job retries
+        logger.warning("needs-you interrupted action failed for %s", item, exc_info=True)
+
+
 def app_act(home: Path, ref: Any, action: str, body: Optional[dict] = None) -> dict:
     """The user's own action on a workstream from Conduit: ``send`` their
     words straight into it (Reply in W3), ``stop`` it, ``continue`` it or
@@ -5898,6 +5916,7 @@ def app_act(home: Path, ref: Any, action: str, body: Optional[dict] = None) -> d
     if work_coord.is_question(ref):
         done = _app_answer(home, str(ref).strip().upper(), action, body)
         done.pop("told", None)
+        _act_on_interrupted(home, str(ref).strip().upper(), done)
         return done
     if action not in APP_ACTIONS:
         return {"ok": False, "error": "unknown_action", "note": f"There's no {action} for work."}
