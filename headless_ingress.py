@@ -71,6 +71,9 @@ class Adapter:
     def check(self, source: dict, epoch: str, *, answering: bool) -> None:
         raise NotImplementedError
 
+    def check_payload(self, payload: dict) -> None:
+        """Optional extra grant check on the whole payload; default none."""
+
     def needs_delivery(self, source: dict, epoch: str) -> bool:
         return False
 
@@ -265,6 +268,62 @@ class CronAdapter(Adapter):
             raise Refusal("stale_source", "fire is not live")
         if run["status"] in ("cancelled", "missed"):
             raise Refusal("stale_source", "fire was cancelled")
+
+
+class ScheduledWindowAdapter(Adapter):
+    """Owner-registered scheduled producer (e.g. an unattended LaunchAgent) whose notice is keyed by
+    the *window it reports on*, not by the fire that carried it, so a later fire replaying the same
+    window gets the same key (replayed) instead of a second card. Authority is a binding in the
+    profile's own bindings file: job, owner profile, one exact target, the only action classes it may
+    write, and an enabled flag. Wrong owner, wrong target, a producer registry wider than the binding,
+    unknown source fields and a disabled binding all refuse. There is no fallback target."""
+    source_type = "scheduled_window"
+    SOURCE_FIELDS = {"job_id", "window_id", "target"}
+    WINDOW_ID_MAX = 100
+
+    def __init__(self, bindings: Path, profile: str, target: str) -> None:
+        self.bindings, self.profile, self.target = Path(bindings), profile, target
+
+    def _binding(self, job_id):
+        data = json.loads(self.bindings.read_text())
+        return next((b for b in data.get("bindings", []) if b.get("job_id") == job_id), None)
+
+    def _scope(self, source):
+        if not isinstance(source, dict) or set(source) != self.SOURCE_FIELDS:
+            raise Refusal("invalid_payload", "source must be exactly job_id, window_id, target")
+        job, win = source["job_id"], source["window_id"]
+        if not all(isinstance(v, str) and v for v in (job, win, source["target"])) or win != win.strip() \
+                or len(win) > self.WINDOW_ID_MAX or any(ord(c) < 33 for c in win):
+            raise Refusal("invalid_payload", "source fields")
+        return job, win
+
+    def ref(self, source):
+        job, win = self._scope(source)
+        return json.dumps([job, win])
+
+    def epoch(self, source):
+        self.check(source, "", answering=False)
+        return json.dumps([source["job_id"], self.profile, self.target])
+
+    def check(self, source, epoch, *, answering):
+        job, _ = self._scope(source)
+        if source["target"] != self.target:
+            raise Refusal("wrong_scope", "target is not this profile's own Needs you feed")
+        b = self._binding(job)
+        if b is None or not b.get("enabled", False):
+            raise Refusal("stale_source", "no enabled binding for this job")
+        if b.get("owner") != self.profile or b.get("target") != self.target:
+            raise Refusal("wrong_scope", "binding owner or target differs")
+        if epoch and json.loads(epoch) != [job, self.profile, self.target]:
+            raise Refusal("wrong_scope", "binding changed")
+
+    def check_payload(self, payload):
+        b = self._binding(payload["source"]["job_id"])
+        if b is None:
+            raise Refusal("stale_source", "no enabled binding for this job")
+        allowed = set(b.get("classes", []))
+        if payload.get("producer") != b.get("producer") or payload.get("action_class") not in allowed:
+            raise Refusal("hard_gated", "producer or class is outside the binding")
 
 
 class MacroAcpAdapter(Adapter):
@@ -520,6 +579,7 @@ class Ingress:
                 raise Refusal("unbound", "no adapter for this source")
             source, nid = payload["source"], payload["notice_id"]
             try:
+                adapter.check_payload(payload)
                 ref = adapter.ref(source)
             except (KeyError, TypeError, ValueError) as exc:
                 raise Refusal("stale_source", f"source unreadable: {type(exc).__name__}") from exc
@@ -784,7 +844,14 @@ def for_home(home: Path) -> Optional[Ingress]:
     if cfg.get("macro_acp"):
         adapters["macro_acp"] = MacroAcpAdapter(Path(cfg["macro_acp"]["bindings"]), Path(cfg["macro_acp"]["state_db"]),
                                                 cfg["macro_acp"].get("profile", profile))
-    return Ingress(work_store.Store(home), adapters, cfg.get("producers", {}))
+    producers = cfg.get("producers", {})
+    if cfg.get("scheduled_window"):
+        w = cfg["scheduled_window"]
+        adapters["scheduled_window"] = ScheduledWindowAdapter(Path(w["bindings"]), w.get("profile", profile),
+                                                              w["target"])  # explicit, no fallback
+        # A registry grant wider than the binding is refused at the source: the registry may only
+        # list classes the binding itself allows (checked per call in check_payload).
+    return Ingress(work_store.Store(home), adapters, producers)
 
 
 def submit_notice(home: Path, payload: dict, *, attempts: int = 3, pause_s: float = 0.2) -> dict:
