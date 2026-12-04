@@ -68,8 +68,8 @@ from typing import Any, Callable, Optional
 import uuid
 from urllib.parse import quote, unquote
 
-from . import (degraded, hermes_store, room_rules, room_work, screen_lock, stamps, work_broker, work_coord,
-               work_models, work_panel_cache, work_store, work_trees, work_watch)
+from . import (degraded, hermes_store, room_rules, room_work, screen_lock, stamps, work_broker, work_cards,
+               work_coord, work_models, work_panel_cache, work_store, work_trees, work_watch)
 from .sqlite_reads import bounded_read
 
 logger = logging.getLogger("hermes.plugins.conduit_push")
@@ -991,9 +991,11 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
     if name == "work_start":
         if room is not None:
             return _start(home, store, broker, args, _bot_chat_of(home), room=room)
-        if store.coordination() == "ask" and work_coord.self_started(home, session_id, store):
+        # A card workstream (work_cards) is itself the asking: Ask doesn't hold it back.
+        card = args.get("card") is True
+        if not card and store.coordination() == "ask" and work_coord.self_started(home, session_id, store):
             return {"ok": False, "error": "ask_first", "note": work_coord.ASK_FIRST_START}
-        return _start(home, store, broker, args, str(session_id).strip())
+        return _start(home, store, broker, args, str(session_id).strip(), card=card)
     work = store.get(args.get("ref"))
     if work is None:
         return _no_such(args.get("ref"))
@@ -1416,7 +1418,12 @@ def _list(store: work_store.Store, args: dict) -> dict:
 
 
 def _start(home: Path, store: work_store.Store, broker: work_broker.Broker, args: dict, coordinator: str,
-           room: Optional[room_work.Room] = None) -> dict:
+           room: Optional[room_work.Room] = None, card: bool = False) -> dict:
+    # card: a workstream held to one clarify call from before its first
+    # prompt, whose prompt is the instructions alone (work_cards). Never in a room.
+    card = card and room is None
+    if card and any(value not in (None, "", False) for name, value in args.items() if name not in work_cards.ARGS):
+        return {"ok": False, "error": "card_options", "note": work_cards.REFUSED}
     # A model that guessed the schema (behind Tool Search) names the task
     # goal or task; a missing title comes from the instructions.
     instructions = next((str(args[key]).strip() for key in ("instructions", "goal", "task", "prompt")
@@ -1508,17 +1515,20 @@ def _start(home: Path, store: work_store.Store, broker: work_broker.Broker, args
         home, work_broker.profile_of(home), coordinator)
 
     def created(session_id: str) -> None:
+        if card:
+            # First, and before the prompt goes in: a failure here ends the launch.
+            work_cards.bind(store, home, session_id)
         # Kept before the prompt goes in, so the turn's end finds its row.
         store.update(work.ref, session_id=session_id)
 
     try:
-        prompt = _brief(home, _bot_name(home), work, instructions, coordinator, same_repo, tree, room=room,
-                        ask_words=ask_words)
+        prompt = work_cards.marked(store, work.idempotency_key, instructions) if card else _brief(home, _bot_name(home), work, instructions, coordinator,
+                                                  same_repo, tree, room=room, ask_words=ask_words)
         item = store.outbox_add(work.ref, "start", work.idempotency_key, prompt)
         store.update(work.ref, host=_host_stamp())
         started = broker.start(title=work.title, prompt=prompt, idempotency_key=work.idempotency_key, cwd=cwd,
-                               created=created, yolo=_yolo(home, store, work.ref),
-                               model=picked or store.workstream_model() or chat_model)
+                               created=created, yolo=None if card else _yolo(home, store, work.ref),
+                               model=picked or store.workstream_model() or chat_model, bound_first=card)
     except Exception as error:  # noqa: BLE001 — the row never holds a slot it isn't using
         if item is not None:
             store.outbox_done(item, "refused")
