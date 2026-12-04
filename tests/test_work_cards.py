@@ -210,3 +210,29 @@ def test_a_card_line_with_an_unrecorded_key_or_further_down_holds_nothing(on, he
               ("quoted", "user", "look at this:\n" + marked_text(hermes)))
     assert cards.tool_block(home, "typed", "terminal") is None
     assert cards.tool_block(home, "quoted", "terminal") is None
+
+
+def test_a_branch_compacted_before_it_ever_called_a_tool_is_held_through_its_parent(on, hermes):
+    assert card()["ok"]
+    home, text = work._home(), marked_text(hermes)
+    _sessions(home, ("branch", None), ("compacted", "branch"))
+    _messages(home, ("branch", "user", text), ("compacted", "user", "Summary of the earlier conversation."))
+    assert cards.tool_block(home, "compacted", "terminal") == {"action": "block", "message": cards.BLOCK}
+
+
+def test_a_copy_is_recorded_at_the_start_of_its_turn(on, hermes):
+    """So it stays held after the history is compacted and the earlier sessions are removed."""
+    assert card()["ok"]
+    home, text = work._home(), marked_text(hermes)
+    _sessions(home, ("branch", None))
+    _messages(home, ("branch", "user", text))
+    plugin._pre_llm_call(session_id="branch", user_message="hi", platform="desktop")
+    assert on.get_meta(cards.META + "branch", "") == "1"
+    import sqlite3
+
+    db = sqlite3.connect(home / "state.db")
+    db.execute("DELETE FROM messages")
+    db.commit()
+    db.close()
+    cards._known.clear()
+    assert cards.tool_block(home, "branch", "terminal") is not None

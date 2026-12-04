@@ -105,7 +105,9 @@ def is_card(home: Optional[Path], session_id: Any) -> bool:
     settled = False
     for ancestor, known_row in () if found else _ancestors(home, session_id):
         settled = settled or known_row
-        if ancestor and store.get_meta(META + ancestor, "") == "1":
+        # An earlier id is a card by record, or by the line its history opens with (a branch that
+        # compacted before it was ever recorded).
+        if ancestor and (store.get_meta(META + ancestor, "") == "1" or _carries_mark(store, home, ancestor)[0]):
             found = True
             break
     if found:

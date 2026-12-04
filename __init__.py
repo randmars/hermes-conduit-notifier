@@ -1633,6 +1633,10 @@ def _pre_llm_call(**kwargs: Any) -> dict[str, str] | None:
     Conduit shares here, to use before other routes."""
     session_id = _text(kwargs.get("session_id"))
     child = _is_child(session_id)
+    # A copy or successor of a card workstream is recorded at the start of its first turn, before
+    # anything can compact or remove what shows it is one (work_cards). A failure here changes
+    # nothing: the tool-call hook asks again and fails closed.
+    _quietly(work_cards.is_card, work_tool._home(), session_id)
     if not forks.inside():
         # A fork takes its chat's id but isn't a turn of it: the running
         # turn's entry stays for its tools.
