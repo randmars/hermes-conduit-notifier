@@ -1113,6 +1113,8 @@ def answer_tapped(store: work_store.Store, item: str, answer: str, coordinator: 
         return {"ok": False, "id": item, "error": "not_now",
                 "note": f"{item} isn't waiting on an answer any more."}
     choices = work_store.proposal_choices(row)
+    if row.get("source") == work_store.PRIVATE_DRAFT_SOURCE and (as_text or note):
+        return {"ok": False, "id": item, "error": "unknown_action", "note": "Pick a review status or dismiss."}
     if as_text:
         if answer != "answered" or not choice.strip() or len(choice) > REPLY_TEXT_CHARS:
             return {"ok": False, "id": item, "error": "missing", "note": "Give a non-empty reply of up to 3000 characters."}
@@ -1188,6 +1190,8 @@ def question_card(row: dict, titles: Optional[dict[str, str]] = None) -> dict:
     choices = work_store.proposal_choices(row)
     actions = (([APP_PICK] if choices or free_answer(row) else list(APP_ANSWERS)) + [APP_TEXT, APP_DISMISS]
                if row["status"] == "open" else [])
+    if row.get("source") == work_store.PRIVATE_DRAFT_SOURCE and APP_TEXT in actions:
+        actions.remove(APP_TEXT)
     # Older apps read ref and title: the first workstream, and every title.
     return {"id": row["id"], "kind": "proposal", "ref": row["ref"], "refs": refs,
             "title": " · ".join(title for title in (titles.get(ref, "") for ref in refs) if title),
