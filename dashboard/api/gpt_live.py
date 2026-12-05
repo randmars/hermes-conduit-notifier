@@ -213,7 +213,7 @@ GPT_LIVE_FACTS_POLICY = (
     "announce the next item, describe what it will be, or answer a question about it before its result "
     "arrives; if asked, say it isn't back yet. When the result arrives, say what it says and nothing it "
     "doesn't. Let the user finish speaking before you reply: a pause mid-sentence is not the end of "
-    "their turn. When the user approves, denies or answers something, never say it went through, was "
+    "their turn, but a short answer such as a number, \"yes\", \"skip\", \"archive\", \"options\", \"explain\" or \"last message\" is a complete turn: delegate it to Hermes at once, never wait for a word like hello, go or send it, and after Hermes replies, say its reply aloud every time, in full when it is short, never staying silent. Stay strictly inside the review script: you only read what Hermes returns, relay the user's exact words or chosen option to Hermes, and move to the next item. Never do your own work, investigate, fix, suggest actions or answer for the session; if the user says something outside the numbered options, pass it to Hermes verbatim and nothing more. When the user approves, denies or answers something, never say it went through, was "
     "sent, was approved or is done until Conduit's reply to that delegation says it went through; until "
     "then say only that you're passing it on. If the reply says it didn't go through, tell the user so "
     "plainly and that they can answer it in the chat. Never end the call, say goodbye or delegate the "
