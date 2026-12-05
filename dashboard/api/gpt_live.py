@@ -995,4 +995,8 @@ async def post_gpt_live_session(request: Request, response: Response, profile: O
         raise
     except Exception as exc:
         raise core._unexpected("session", exc, feature="GPT-Live")
+    logger.info("GPT-Live session created for Conduit: id=%s source=%s voice=%s delegation=client history_items=%s "
+                "briefing_applied=%s events=%s", (result.get("session") or {}).get("id"), result.get("source"),
+                result.get("voice"), len(body["history"]) if isinstance(body.get("history"), list) else 0,
+                result.get("briefing_applied"), result.get("events"))
     return {"ok": True, **result}
