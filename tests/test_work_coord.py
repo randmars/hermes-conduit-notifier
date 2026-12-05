@@ -1238,3 +1238,9 @@ def test_the_asked_note_reads_the_registry_only_when_it_changes(on, hermes, home
     assert reads["n"] == after + 3
     work.stop()
     assert not coord._open_kept
+
+
+def test_over_long_question_is_refused_not_cut():
+    assert coord.too_long_refusal("x" * coord.PROPOSAL_CHARS) is None
+    refused = coord.too_long_refusal("word " * 400)
+    assert refused["error"] == "too_long" and "Nothing was asked" in refused["note"]

@@ -42,7 +42,7 @@ EVENT_CHARS = 220
 BOARD_CHARS = 3200
 BOARD_EVENTS_PER_WORK = 6  # room for the newest of each kind
 BOARD_AGE_S = 24 * 3600.0
-PROPOSAL_CHARS = 300
+PROPOSAL_CHARS = 1000  # a question is refused past this, never cut (P421-P524 lost their ends at 300)
 REPLY_TEXT_CHARS = 3000
 PROPOSALS_SHOWN = 12  # prompt and recent history budget, not the Needs you feed
 MAX_OPEN_QUESTIONS_PER_CHAT = 100
@@ -284,6 +284,17 @@ def self_started(home: Path, session_id: Any, store: Optional[work_store.Store] 
     if not prompts or any(_users_own(prompt) for prompt in prompts):
         return False
     return not any(_carries_ask(store, content) for content, _ in prompts)
+
+
+def too_long_refusal(value: Any, limit: int = PROPOSAL_CHARS) -> Optional[dict]:
+    """A refusal when a question's words run past ``limit``, so the asker shortens it
+    and the user never taps a card whose end was cut off."""
+    size = len(" ".join(value.split())) if isinstance(value, str) else 0
+    if size <= limit:
+        return None
+    return {"ok": False, "error": "too_long",
+            "note": f"The question is {size} characters; the limit is {limit}. Nothing was asked. Shorten it "
+                    f"to the one action his tap approves and put the detail in a comment or file."}
 
 
 def _short(value: Any, limit: int) -> str:
@@ -1000,6 +1011,9 @@ def propose(home: Path, store: work_store.Store, args: dict, session_id: Any, ch
             said += " Their free-text reply is not an approval for a gated action."
         return {"ok": True, "id": wanted, "status": status,
                 "note": f"Kept: the user {('answered «' if typed else 'picked «') + choice + '» for' if choice else status} {wanted}. {said}"}
+    refused = too_long_refusal(args.get("text"))
+    if refused is not None:
+        return refused
     text = _short(args.get("text"), PROPOSAL_CHARS)
     if not text:
         return {"ok": False, "error": "missing", "note": "Say what you ask in text, or give id and answer."}
