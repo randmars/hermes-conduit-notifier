@@ -797,12 +797,10 @@ def _choices(args: dict) -> tuple[Optional[list[str]], str, Optional[dict]]:
     """The question's options and the recommended one, or why they're refused."""
     raw = args.get("choices")
     if raw in (None, "", []):
-        recommended = _short(args.get("recommended"), CHOICE_CHARS)
-        if recommended:
-            return None, "", {"ok": False, "error": "missing",
-                              "note": "recommended names one of choices; give the choices too, or leave it out "
-                                      "for a yes or no."}
-        return [], "", None
+        return None, "", {"ok": False, "error": "missing",
+                          "note": "choices is required: give two to four specific options (a yes or no written "
+                                  "out as two options), your recommended one first. The user can also type their "
+                                  "own answer."}
     if not isinstance(raw, list):
         return None, "", {"ok": False, "error": "missing", "note": "choices is a list of two to four options."}
     choices: list[str] = []
@@ -812,7 +810,7 @@ def _choices(args: dict) -> tuple[Optional[list[str]], str, Optional[dict]]:
             choices.append(choice)
     if not CHOICES_MIN <= len(choices) <= CHOICES_MAX:
         return None, "", {"ok": False, "error": "missing",
-                          "note": "Give two to four different choices, or none for a yes or no."}
+                          "note": "Give two to four different choices, each written out (a yes or no is two options)."}
     recommended = _short(args.get("recommended"), CHOICE_CHARS)
     if recommended:
         match = next((choice for choice in choices if choice.casefold() == recommended.casefold()), None)

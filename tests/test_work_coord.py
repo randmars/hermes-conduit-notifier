@@ -1238,3 +1238,13 @@ def test_the_asked_note_reads_the_registry_only_when_it_changes(on, hermes, home
     assert reads["n"] == after + 3
     work.stop()
     assert not coord._open_kept
+
+
+def test_a_question_with_no_options_is_refused_and_asks_for_two_to_four(on, hermes, home):
+    asked(home)
+    raw = lambda args: json.loads(work.handle("work_propose", {"text": "Ship it?", **args}, session_id=BOT_CHAT))
+    for args in ({}, {"choices": []}, {"recommended": "Yes"}, {"choices": ["Only one"]},
+                 {"choices": ["a", "b", "c", "d", "e"]}):
+        out = raw(args)
+        assert out["ok"] is False and out["error"] == "missing"
+    assert raw({"choices": ["Yes", "No"], "recommended": "No"})["ok"] is True

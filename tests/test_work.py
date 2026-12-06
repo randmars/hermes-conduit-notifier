@@ -249,7 +249,10 @@ def on(home, hermes):
 
 
 def call(name, args=None, session_id=BOT_CHAT):
-    return json.loads(work.handle(name, args or {}, session_id=session_id))
+    args = dict(args or {})
+    if name == "work_propose" and "choices" not in args:
+        args["choices"] = ["Yes", "No"]  # a card always carries two to four options
+    return json.loads(work.handle(name, args, session_id=session_id))
 
 
 def start(title="Login bug", instructions="Find out why the login page is slow.", **extra):
