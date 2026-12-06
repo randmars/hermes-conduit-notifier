@@ -68,7 +68,7 @@ from typing import Any, Callable, Optional
 import uuid
 from urllib.parse import quote, unquote
 
-from . import (degraded, hermes_store, room_rules, room_work, screen_lock, stamps, work_broker, work_cards,
+from . import (ask_repeat, degraded, hermes_store, room_rules, room_work, screen_lock, stamps, work_broker, work_cards,
                work_coord, work_models, work_panel_cache, work_store, work_trees, work_watch)
 from .sqlite_reads import bounded_read
 
@@ -947,6 +947,16 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
 
         mine = [row for row in store.proposals_open() if row.get("source_id") == task]
         same = next((row for row in mine if work_coord._same_words(asked(row), text)), None)
+        # Rand, 2026-12-06: "I don't care about how many questions I just don't want to be repeating
+        # myself". No count limit: a card may ask anything new. What is refused is an ask that offers him
+        # an answer he already gave on this card, or re-asks in other words what he already answered.
+        if same is None:
+            since = time.time() - 30 * 86400
+            history = [row for row in store.proposals_answered(since=since, limit=1000) if row.get("source_id") == task]
+            again = ask_repeat.repeat_of(text, choices, history)
+            if again is not None:
+                return {"ok": False, "error": "already_answered", "id": again[0]["id"],
+                        "note": ask_repeat.refusal(*again)}
         if same is not None:
             pid = same["id"]
         else:

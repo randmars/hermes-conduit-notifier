@@ -53,8 +53,27 @@ def test_answered_ask_is_not_reasked(monkeypatch, tmp_path):
                 (ASK["choices"][0], first["id"]))
     con.commit()
     again = _run(monkeypatch, tmp_path, dict(ASK))
-    assert again["id"] == first["id"] and again["status"] == "answered" and "Don't re-ask" in again["note"]
+    # Rand 2026-12-06 ask_repeat: refuse a re-ask that repeats an answered card question
+    assert again.get("ok") is False and again.get("error") == "already_answered"
+    assert again.get("id") == first["id"]
+    assert "will not be asked to say it again" in (again.get("note") or "").lower() or "already answered" in (again.get("note") or "").lower() or "already gave" in (again.get("note") or "").lower()
     assert len(_rows(tmp_path)) == 1
+
+
+def test_offering_his_prior_answer_is_refused(monkeypatch, tmp_path):
+    first = _run(monkeypatch, tmp_path, dict(ASK))
+    con = sqlite3.connect(work_store.path_for(tmp_path / "rand"))
+    con.execute("update proposals set status='answered', answer=?, answered_at=strftime('%s','now') where id=?",
+                (ASK["choices"][0], first["id"]))
+    con.commit()
+    # Different wording, but one choice is the answer he already gave
+    out = _run(monkeypatch, tmp_path, {
+        "text": "Should Op keep waiting on Fora Circle sign-in?",
+        "choices": [ASK["choices"][0], "Skip Fora for now"],
+        "recommended": ASK["choices"][0],
+    })
+    assert out.get("ok") is False and out.get("error") == "already_answered"
+    assert out.get("id") == first["id"]
 
 
 def test_choices_still_required(monkeypatch, tmp_path):
