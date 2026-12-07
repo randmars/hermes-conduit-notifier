@@ -250,6 +250,31 @@ class PcControlStore:
             computers[computer] = {"session": session, "chat": chat[:MAX_TITLE_CHARS], "state": state,
                                    "at": self.clock(), "used": self.clock()}
 
+    def hand_over(self, computer: str, session: str, chat: str, same_holder: Callable[[str], bool]) -> bool:
+        """On a computer with one screen owner, the user's allow follows the owner from its Bot Chat to a
+        workstream it started (and back), so they are asked once, not once per chat. Only an allow still in force
+        moves; one the user stopped or denied doesn't, and neither does one a chat is using right now (that stays
+        busy). True when ``session`` now holds the allow."""
+        with self._control(computer) as state:
+            entry = self.grant(computer)
+            if not entry or entry.get("state") != "allowed":
+                return False
+            holder = str(entry.get("session") or "")
+            if holder == session:
+                return True
+            now = self.clock()
+            pending = state.get("pending") or {}
+            if pending and now - pending["at"] < STALE_S:
+                return False
+            if now - float(entry.get("used") or 0) <= CONTROLLING_S or not same_holder(holder):
+                return False
+            with self._json("grants.json") as grants:
+                grants.setdefault("computers", {})[computer] = {
+                    "session": session, "chat": chat[:MAX_TITLE_CHARS], "state": "allowed",
+                    "at": entry.get("at", now), "used": entry.get("used", now)}
+            state["owner"] = [self.scope, session]
+            return True
+
     def touch_grant(self, computer: str, session: str) -> None:
         with self._json("grants.json") as grants:
             entry = (grants.get("computers") or {}).get(computer)
