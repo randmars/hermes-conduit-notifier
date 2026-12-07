@@ -4081,6 +4081,21 @@ The user is in charge on that computer:
   every waiting action as stopped and forgets the chat's permission, so its
   next action asks again; Stop on the phone takes the computer's bar away.
 
+- One screen holder (Stud, 2026-12-07): a computer can have a screen owner,
+  the one profile whose Bot Chat may control it. Any other bot, and the
+  owner's other chats, get `not_screen_owner` (or `not_bot_chat`) before any
+  ask or reservation, with a note to hand the screen job to the owner as one
+  ready Kanban card (`hermes kanban create --assignee <owner> ...`) and not to
+  retry. The owner is asked once and then holds control, job after job, until
+  Stop. The owner's Kanban workers are still refused (`worker`). The default
+  is the computer named `stud` held by `op`. To change it, write
+  `conduit-pc/screen-owners.json` in the installation's Hermes home (beside
+  `conduit-pc/control/`), read on every call with no restart:
+  `{"owners": {"stud": "op"}}` maps a computer's name (any case) to its
+  owner's profile and replaces the default whole, and `{"owners": {}}` turns
+  the rule off. A computer with no owner works as described above. A file
+  that can't be read keeps the default.
+
 The tool is listed once a computer offered control in the last 30 days, and
 says when none is online, when more than one is (the bot names one with
 `computer`), when the user didn't answer the ask in two minutes, or when they

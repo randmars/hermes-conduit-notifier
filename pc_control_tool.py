@@ -15,6 +15,11 @@ The user is in charge on the computer (Eric 2026-11-27):
   computer and, as a confirm prompt with a notification, on their phone;
   the first answer counts. While a chat is using the computer, other chats
   on this installation get a busy response rather than an approval prompt.
+- A computer can have one screen owner (pc_control_store.screen_owners; Rand
+  2026-12-07, "Ask once, then hold control"): only that profile's Bot Chat
+  may control it. Every other bot, and the owner's other chats, are refused
+  before any ask or reservation and told to card the job to the owner. The
+  owner is asked once and keeps control until Stop.
 - While a bot drives it, a bar on the computer's screen says so, with Stop
   (and a hotkey); Stop answers what's waiting as stopped and the next action
   asks again.
@@ -105,12 +110,13 @@ _ARG_KEYS = ("mode", "app", "element", "coordinate", "button", "modifiers", "fro
              "capture_after")
 
 
-def register(ctx: Any, *, is_child: Callable[[Any], bool], profile: Callable[[], str] = lambda: "default") -> None:
+def register(ctx: Any, *, is_child: Callable[[Any], bool], profile: Callable[[], str] = lambda: "default",
+             is_bot_chat: Callable[[Any], bool] = lambda _: False) -> None:
     if not hasattr(ctx, "register_tool"):
         return
 
     def handler(args: Any, session_id: Any = None, **_: Any) -> Any:
-        return handle(args, session_id=session_id, is_child=is_child, profile=profile())
+        return handle(args, session_id=session_id, is_child=is_child, profile=profile(), is_bot_chat=is_bot_chat)
 
     tool = {"name": TOOL_NAME, "toolset": TOOLSET, "schema": SCHEMA, "handler": handler, "check_fn": available}
     try:
@@ -137,15 +143,21 @@ def available() -> bool:
 MAX_NOTE_NAMES = 3
 
 
-def note(store: PcControlStore | None = None) -> str | None:
+def note(store: PcControlStore | None = None, profile: str | None = None) -> str | None:
     """The turn's line naming the user's computers this profile may drive, so
     a bot asked to do something on the user's PC reaches for this tool, not
     Hermes' computer_use or a desktop plugin for another app (a bot that
     searched for "computer use" found only those, Eric 2026-11-27). Only
     while one is on now: the tool itself still says when one is offline.
-    Never raises: a hook calls this."""
+    With ``profile``, a computer whose screen owner is another profile isn't
+    named: the tool would refuse it. Never raises: a hook calls this."""
     try:
-        online = (store or _store()).online()
+        store = store or _store()
+        online = store.online()
+        if online and profile is not None:
+            owners = store.screen_owners()
+            online = {key: value for key, value in online.items()
+                      if owners.get(str(value.get("name") or "Computer").casefold(), profile) == profile}
         if not online:
             return None
         names = sorted({str(value.get("name") or "Computer") for value in online.values()})
@@ -161,10 +173,11 @@ def note(store: PcControlStore | None = None) -> str | None:
 def handle(args: Any, *, session_id: Any = None, is_child: Callable[[Any], bool] = lambda _: False,
            store: PcControlStore | None = None, sleep: Callable[[float], None] = time.sleep,
            profile: str = "default", present: PresentStore | None = None,
-           push: Callable[[dict[str, Any]], Any] | None = None) -> Any:
+           push: Callable[[dict[str, Any]], Any] | None = None,
+           is_bot_chat: Callable[[Any], bool] = lambda _: False) -> Any:
     try:
         return _handle(args if isinstance(args, dict) else {}, session_id, is_child, store or _store(), sleep,
-                       profile, present, push)
+                       profile, present, push, is_bot_chat)
     except Exception:  # noqa: BLE001 — a tool must never raise
         logger.warning("%s failed", TOOL_NAME, exc_info=True)
         return _answer(ok=False, error="unavailable", note="The computer couldn't be reached just now.")
@@ -172,7 +185,8 @@ def handle(args: Any, *, session_id: Any = None, is_child: Callable[[Any], bool]
 
 def _handle(args: dict[str, Any], session_id: Any, is_child: Callable[[Any], bool], store: PcControlStore,
             sleep: Callable[[float], None], profile: str = "default", present: PresentStore | None = None,
-            push: Callable[[dict[str, Any]], Any] | None = None) -> Any:
+            push: Callable[[dict[str, Any]], Any] | None = None,
+            is_bot_chat: Callable[[Any], bool] = lambda _: False) -> Any:
     # Before reserve_action: a worker must not hold the per-computer lock or raise an ask.
     if os.environ.get("HERMES_KANBAN_TASK"):
         return _answer(ok=False, error="worker", note="A Kanban worker never takes control of the user's computer. "
@@ -193,6 +207,9 @@ def _handle(args: dict[str, Any], session_id: Any, is_child: Callable[[Any], boo
     if isinstance(picked, str):
         return picked
     computer, info = picked
+    refused = _not_the_holder(store, computer, info, session, action, profile, is_bot_chat)
+    if refused:
+        return refused
     chat = session_titles.title(session)
     request_id = store.new_id()
     try:
@@ -208,6 +225,30 @@ def _handle(args: dict[str, Any], session_id: Any, is_child: Callable[[Any], boo
     except PcControlStopped:
         store.log(computer, session, action, "stopped")
         return _stopped(info["name"])
+
+
+def _not_the_holder(store: PcControlStore, computer: str, info: dict[str, Any], session: str, action: str,
+                    profile: str, is_bot_chat: Callable[[Any], bool]) -> str:
+    """The refusal for a chat that isn't the computer's one screen holder, or "" when it may go on (the computer
+    has no owner, or this is the owner's Bot Chat). Before reserve_action: no lock, no ask, nothing queued."""
+    owner = store.screen_owner(info.get("name"))
+    if not owner:
+        return ""
+    name = info["name"]
+    if profile != owner:
+        store.log(computer, session, action, "not_screen_owner")
+        return _answer(ok=False, error="not_screen_owner", computer=name, owner=owner,
+                       note=f"Only {owner} controls the screen on {name}. No action or permission prompt was sent. "
+                            "Don't retry, and don't switch to another tool to take control. Hand the screen job to "
+                            f"{owner} as one ready Kanban card: hermes kanban create --assignee {owner} "
+                            "\"<what to do on the screen>\". In the card say which app or site, the exact steps and "
+                            "what to report back, then carry on with other work.")
+    if not is_bot_chat(session):
+        store.log(computer, session, action, "not_bot_chat")
+        return _answer(ok=False, error="not_bot_chat", computer=name, owner=owner,
+                       note=f"Only {owner}'s Bot Chat controls the screen on {name}, so one chat holds it. No action "
+                            "or permission prompt was sent. Don't retry here: do the screen job from the Bot Chat.")
+    return ""
 
 
 def _run_reserved(args: dict[str, Any], session: str, chat: str, action: str, store: PcControlStore,

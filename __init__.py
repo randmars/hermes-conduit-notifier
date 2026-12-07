@@ -217,7 +217,8 @@ def register(ctx: Any) -> None:
     # The user's own computer, driven through Conduit for desktop (Control
     # from Hermes): computer_use's actions, run there after the user allows
     # the chat on that computer.
-    pc_control_tool.register(ctx, is_child=_is_child, profile=_current_profile)
+    pc_control_tool.register(ctx, is_child=_is_child, profile=_current_profile,
+                             is_bot_chat=work_tool.is_bot_chat)
     # Apple Maps lookups the user's iPhone answers (search, directions,
     # travel times), on top of location sharing.
     maps_tool.register(ctx, is_child=_is_child, profile=_current_profile)
@@ -1723,7 +1724,7 @@ def _computer_note() -> str | None:
     try:
         from . import pc_control_tool
 
-        return pc_control_tool.note()
+        return pc_control_tool.note(profile=_current_profile())
     except Exception:  # noqa: BLE001 — a hook must never break the turn
         logger.debug("conduit_push: computer note failed", exc_info=True)
         return None
