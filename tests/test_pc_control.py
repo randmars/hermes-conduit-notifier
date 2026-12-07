@@ -758,3 +758,59 @@ def test_a_computers_ask_that_cant_be_read_raises_rather_than_reading_as_gone(tm
         present.pc_ask(prompt["id"])
     monkeypatch.undo()
     assert present.pc_ask(prompt["id"])["status"] == "waiting"
+
+
+def test_worker_never_controls_the_computer(store, monkeypatch):
+    """HERMES_KANBAN_TASK short-circuits before reserve_action — no lock, no ask, no queue."""
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_x")
+    store.note_computer(PC, "Asuka", "windows")
+    result, desktop = run_tool(store, {"action": "capture"}, answer=lambda r: {"ok": True, "grant": "allowed"})
+    assert json.loads(result)["error"] == "worker"
+    assert desktop is not None and desktop.seen == []
+    assert not (store.root / "requests").exists() or not list((store.root / "requests").iterdir())
+    # A second chat is free to take the computer (worker held no reservation).
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    ok, desktop = run_tool(store, {"action": "capture"}, session="other-session",
+                           answer=lambda r: {"ok": True, "grant": "allowed"})
+    assert json.loads(ok)["ok"] is True and desktop.seen and desktop.seen[0]["needs_ok"] is True
+
+
+class _AskPresent:
+    def __init__(self, status):
+        self.status = status
+
+    def ask_pc(self, *a, **k):
+        return {"id": "ask12345"}
+
+    def pc_ask(self, _id):
+        return {"status": self.status}
+
+    def withdraw_pc(self, _id):
+        return "cancelled"
+
+
+def test_an_expired_ask_reported_denied_reads_as_no_answer(store):
+    store.note_computer(PC, "Asuka", "windows")
+    denied = lambda r: {"ok": False, "grant": "denied"}
+    result, _ = run_tool(store, {"action": "capture"}, answer=denied, present=_AskPresent("expired"),
+                         push=lambda e: None)
+    assert json.loads(result)["error"] == "no_answer"
+    assert store.grant(PC) is None or store.grant(PC)["state"] != "denied"
+    result, _ = run_tool(store, {"action": "capture"}, answer=denied, present=_AskPresent("cancelled"),
+                         push=lambda e: None)
+    assert json.loads(result)["error"] == "no_answer"
+    assert store.grant(PC) is None or store.grant(PC)["state"] != "denied"
+    result, _ = run_tool(store, {"action": "capture"}, answer=denied, present=_AskPresent("declined"),
+                         push=lambda e: None)
+    assert json.loads(result)["error"] == "denied"
+
+
+def test_denied_while_present_still_waiting_stays_denied(store):
+    """Real Don't-Allow can race while present is waiting — must not become no_answer."""
+    store.note_computer(PC, "Asuka", "windows")
+    denied = lambda r: {"ok": False, "grant": "denied"}
+    result, _ = run_tool(store, {"action": "capture"}, answer=denied, present=_AskPresent("waiting"),
+                         push=lambda e: None)
+    assert json.loads(result)["error"] == "denied"
+    grant = store.grant(PC)
+    assert grant is not None and grant["state"] == "denied"

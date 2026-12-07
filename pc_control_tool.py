@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from typing import Any, Callable
 
@@ -45,7 +46,7 @@ POLL_S = 0.1
 # How long an action waits for the computer, and for the user's answer when
 # it asks first.
 ACTION_WAIT_S = 45.0
-ASK_WAIT_S = 120.0
+ASK_WAIT_S = 60.0
 MAX_TEXT_CHARS = 4000
 MAX_ELEMENTS_SHOWN = 120
 ACTIONS = ("capture", "click", "double_click", "right_click", "middle_click", "drag", "scroll", "type", "key",
@@ -172,6 +173,10 @@ def handle(args: Any, *, session_id: Any = None, is_child: Callable[[Any], bool]
 def _handle(args: dict[str, Any], session_id: Any, is_child: Callable[[Any], bool], store: PcControlStore,
             sleep: Callable[[float], None], profile: str = "default", present: PresentStore | None = None,
             push: Callable[[dict[str, Any]], Any] | None = None) -> Any:
+    # Before reserve_action: a worker must not hold the per-computer lock or raise an ask.
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        return _answer(ok=False, error="worker", note="A Kanban worker never takes control of the user's computer. "
+                       "Card the request to the owner's Bot Chat queue instead of retrying here.")
     session = session_id.strip() if isinstance(session_id, str) else ""
     if not session:
         return _answer(ok=False, error="no_session", note="This conversation can't drive the user's computer.")
@@ -217,14 +222,16 @@ def _run_reserved(args: dict[str, Any], session: str, chat: str, action: str, st
         request = store.add_request(computer, session, chat, action,
                                     {key: args[key] for key in _ARG_KEYS if key in args}, request_id=request_id,
                                     ask=ask, reserved=True, force_ask=force_ask)
-        return _wait_for(store, request, computer, info, session, action, args, sleep)
+        return _wait_for(store, request, computer, info, session, action, args, sleep,
+                         lapsed=lambda: _ask_lapsed(present, ask))
     finally:
         if ask:
             _withdraw(present, ask)
 
 
 def _wait_for(store: PcControlStore, request: dict[str, Any], computer: str, info: dict[str, Any], session: str,
-              action: str, args: dict[str, Any], sleep: Callable[[float], None]) -> Any:
+              action: str, args: dict[str, Any], sleep: Callable[[float], None],
+              lapsed: Callable[[], bool] = lambda: False) -> Any:
     asks = request["needs_ok"]
     wait = (ASK_WAIT_S if asks else ACTION_WAIT_S) + min(30.0, float(args.get("seconds") or 0))
     waited = 0.0
@@ -246,6 +253,13 @@ def _wait_for(store: PcControlStore, request: dict[str, Any], computer: str, inf
                        note=f"{info['name']} didn't answer in time; it may be busy or asleep. Capture again before "
                             "retrying an action that changes something.")
     grant = result.get("grant")
+    if grant == "denied" and lapsed():
+        # The computer's dialog closed because the ask ran out, which it reports as a denial. Nobody refused.
+        # Skip finish_action so a denial is not recorded (bots must be free to try again when the user says so).
+        store.log(computer, session, action, "no_answer")
+        return _answer(ok=False, error="no_answer", computer=info["name"],
+                       note=f"Nobody answered the ask to control {info['name']}; it ran out. This isn't a refusal. "
+                            "Don't retry in a loop: tell the user it is waiting and try again when they say so.")
     store.finish_action(request, result)
     code = result.get("code")
     store.log(computer, session, action, "ok" if result.get("ok") else str(code or "failed"))
@@ -260,6 +274,20 @@ def _wait_for(store: PcControlStore, request: dict[str, Any], computer: str, inf
                        note=f"Control from Hermes is off on {info['name']}, or this bot isn't one the user picked "
                             "there. Tell them they can turn it on in Conduit's Settings on that computer.")
     return _shaped(result, action, info["name"])
+
+
+def _ask_lapsed(present: PresentStore | None, ask: str) -> bool:
+    """True when the phone's copy of the ask ran out or was withdrawn (only a tap on Don't Allow is a refusal).
+
+    ``waiting`` is not lapsed: a real Don't-Allow can land while present is still waiting, and that must stay denied.
+    """
+    if not ask:
+        return False
+    try:
+        found = (present or PresentStore(get_hermes_home())).pc_ask(ask)
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(found) and found.get("status") in ("expired", "cancelled")
 
 
 def _stopped(name: str) -> str:
