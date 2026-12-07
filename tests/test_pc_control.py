@@ -52,6 +52,12 @@ def no_titles(monkeypatch):
     monkeypatch.setattr(tool.session_titles, "title", lambda key: "Tidy my downloads")
 
 
+@pytest.fixture(autouse=True)
+def no_screen_owners(monkeypatch):
+    # The shipped default (stud -> op) is tested by name below; everything else runs with no owner.
+    monkeypatch.setattr(store_mod, "DEFAULT_SCREEN_OWNERS", {})
+
+
 @pytest.fixture()
 def store(tmp_path):
     return store_mod.PcControlStore(tmp_path)
@@ -814,3 +820,144 @@ def test_denied_while_present_still_waiting_stays_denied(store):
     assert json.loads(result)["error"] == "denied"
     grant = store.grant(PC)
     assert grant is not None and grant["state"] == "denied"
+
+
+# --- One screen holder (Rand, 2026-12-07) -------------------------------------------
+
+ALLOW = lambda r: {"ok": True, "grant": "allowed"}
+BOT_CHAT = lambda session: session == SESSION
+
+
+@pytest.fixture()
+def stud_owned_by_op(monkeypatch):
+    monkeypatch.setattr(store_mod, "DEFAULT_SCREEN_OWNERS", {"stud": "op"})
+
+
+def _installation(tmp_path, clock=time.time):
+    """Op's and Junkie's stores on one installation, with Stud online in both, and Junkie's phone."""
+    op = store_mod.PcControlStore(tmp_path / "profiles" / "op", clock=clock)
+    junkie = store_mod.PcControlStore(tmp_path / "profiles" / "junkie", clock=clock)
+    for one in (op, junkie):
+        one.note_computer(PC, "stud", "mac")
+    present = present_mod.PresentStore(tmp_path / "profiles" / "junkie")
+    _phone(present)
+    return op, junkie, present
+
+
+def test_the_shipped_default_is_stud_held_by_op(monkeypatch, tmp_path):
+    monkeypatch.undo()
+    assert store_mod.DEFAULT_SCREEN_OWNERS == {"stud": "op"}
+    store = store_mod.PcControlStore(tmp_path)
+    assert store.screen_owner("Stud") == "op" and store.screen_owner("mars-maxi") == ""
+
+
+def test_the_screen_owners_bot_chat_is_asked_once_then_holds_until_stop(tmp_path, stud_owned_by_op):
+    now = [1000.0]
+    op, _, _ = _installation(tmp_path, clock=lambda: now[0])
+    present = present_mod.PresentStore(tmp_path / "profiles" / "op")
+    _phone(present)
+    pushed = []
+    run = lambda answer: run_tool(op, {"action": "capture"}, profile="op", is_bot_chat=BOT_CHAT, present=present,
+                                  push=pushed.append, answer=answer)
+    result, desktop = run(ALLOW)
+    assert json.loads(result)["ok"] is True and desktop.seen[0]["needs_ok"] is True and len(pushed) == 1
+    # Job after job, hours apart: never asked again, never released.
+    for _ in range(3):
+        now[0] += 3 * 3600
+        op.note_computer(PC, "stud", "mac")
+        result, desktop = run(lambda r: {"ok": True})
+        assert json.loads(result)["ok"] is True and desktop.seen[0]["needs_ok"] is False
+        assert "ask" not in desktop.seen[0] and len(pushed) == 1
+        assert op.grant(PC)["session"] == SESSION and op.grant(PC)["state"] == "allowed"
+    # Only Stop ends it: the next action asks again.
+    op.stop(PC)
+    result, desktop = run(ALLOW)
+    assert json.loads(result)["ok"] is True and desktop.seen[0]["needs_ok"] is True and len(pushed) == 2
+
+
+def test_another_bot_is_refused_before_any_ask_or_reservation(tmp_path, stud_owned_by_op):
+    op, junkie, present = _installation(tmp_path)
+    pushed = []
+    for _ in range(3):
+        result, desktop = run_tool(junkie, {"action": "capture"}, session="junkie-chat", profile="junkie",
+                                   is_bot_chat=lambda s: True, present=present, push=pushed.append, answer=ALLOW)
+        answer = json.loads(result)
+        assert answer["ok"] is False and answer["error"] == "not_screen_owner" and answer["owner"] == "op"
+        assert "hermes kanban create --assignee op" in answer["note"] and "Don't retry" in answer["note"]
+        # Nothing reached the computer, the phone or the per-computer lock.
+        assert desktop.seen == [] and pushed == [] and _phone(present)["prompts"] == []
+        assert not (junkie.root / "requests").exists() and not junkie.control_root.exists()
+        assert junkie.grant(PC) is None
+    log = [json.loads(line)["outcome"] for line in (junkie.root / "log.jsonl").read_text().splitlines()]
+    assert log == ["not_screen_owner"] * 3
+    # So the owner is never locked out by them: no busy.
+    result, desktop = run_tool(op, {"action": "capture"}, profile="op", is_bot_chat=BOT_CHAT, answer=ALLOW)
+    assert json.loads(result)["ok"] is True and desktop.seen[0]["needs_ok"] is True
+    # And they can't take over from the owner once it has gone quiet either.
+    result, desktop = run_tool(junkie, {"action": "capture"}, session="junkie-chat", profile="junkie",
+                               is_bot_chat=lambda s: True, answer=ALLOW)
+    assert json.loads(result)["error"] == "not_screen_owner" and desktop.seen == []
+    assert op.grant(PC)["session"] == SESSION
+
+
+def test_the_owners_other_chats_are_refused_too(tmp_path, stud_owned_by_op):
+    op, _, _ = _installation(tmp_path)
+    result, desktop = run_tool(op, {"action": "capture"}, session="another-op-chat", profile="op",
+                               is_bot_chat=BOT_CHAT, answer=ALLOW)
+    assert json.loads(result)["error"] == "not_bot_chat" and desktop.seen == []
+    assert not op.control_root.exists() and op.grant(PC) is None
+
+
+def test_the_owners_kanban_worker_is_still_refused(tmp_path, stud_owned_by_op, monkeypatch):
+    op, _, _ = _installation(tmp_path)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_x")
+    result, desktop = run_tool(op, {"action": "capture"}, profile="op", is_bot_chat=lambda s: True, answer=ALLOW)
+    assert json.loads(result)["error"] == "worker" and desktop.seen == []
+    assert not op.control_root.exists() and op.grant(PC) is None
+
+
+def test_a_computer_with_no_owner_is_open_as_before(tmp_path, stud_owned_by_op):
+    # Another computer on the same installation: any bot, any chat, asks and gets it.
+    _, junkie, _ = _installation(tmp_path)
+    junkie.note_computer("mac-computer-1", "mars-maxi", "mac")
+    desktop = Desktop(junkie, ALLOW, computer="mac-computer-1")
+    desktop.start()
+    try:
+        result = tool.handle({"action": "capture", "computer": "mars-maxi"}, session_id="junkie-chat", store=junkie,
+                             sleep=lambda s: time.sleep(0.005), profile="junkie")
+    finally:
+        desktop.done.set()
+        desktop.join(1)
+    assert json.loads(result)["ok"] is True and desktop.seen[0]["needs_ok"] is True
+
+
+def test_the_owners_file_replaces_the_default_and_can_turn_it_off(tmp_path, stud_owned_by_op):
+    _, junkie, _ = _installation(tmp_path)
+    assert junkie.owners_path == tmp_path / "conduit-pc" / "screen-owners.json"
+    junkie.owners_path.parent.mkdir(parents=True, exist_ok=True)
+    # Off: Stud is open to every bot again, today's behaviour.
+    junkie.owners_path.write_text(json.dumps({"owners": {}}))
+    assert junkie.screen_owner("stud") == ""
+    result, desktop = run_tool(junkie, {"action": "capture"}, session="junkie-chat", profile="junkie", answer=ALLOW)
+    assert json.loads(result)["ok"] is True and desktop.seen[0]["needs_ok"] is True
+    junkie.stop(PC)
+    # Another owner, another computer; names match without case.
+    junkie.owners_path.write_text(json.dumps({"owners": {"Stud": "junkie", "Mars-Maxi": "op"}}))
+    assert junkie.screen_owner("STUD") == "junkie" and junkie.screen_owner("mars-maxi") == "op"
+    result, _ = run_tool(junkie, {"action": "capture"}, session="junkie-chat", profile="junkie",
+                         is_bot_chat=lambda s: True, answer=ALLOW)
+    assert json.loads(result)["ok"] is True
+    # A file that can't be read as owners never opens the computer: the default stands.
+    for broken in ("{broken", json.dumps(["stud"]), json.dumps({"owners": "op"})):
+        junkie.owners_path.write_text(broken)
+        assert junkie.screen_owner("stud") == "op"
+
+
+def test_turn_note_leaves_out_a_computer_another_bot_holds(tmp_path, stud_owned_by_op):
+    op, junkie, _ = _installation(tmp_path)
+    assert "stud" in tool.note(op, profile="op")
+    assert tool.note(junkie, profile="junkie") is None
+    junkie.note_computer("mac-computer-1", "mars-maxi", "mac")
+    text = tool.note(junkie, profile="junkie")
+    assert "mars-maxi" in text and "stud" not in text
+    assert "stud" in tool.note(junkie)  # no profile given: as before
