@@ -17,6 +17,8 @@ processes that share only this profile's home, so the queue is files under
 - ``control/<computer>.json`` in the installation home: which profile/chat
   last acted with consent, and the one pending request, if any. This is a
   scheduling lock; consent and request contents stay in their own profile.
+- ``screen-owners.json`` in the installation home, optional: the one profile
+  that may control each computer, by the computer's name (``screen_owner``).
 
 Nothing here holds what was typed or seen beyond the one round trip: the
 request and result files are removed when the tool reads the answer (an
@@ -68,6 +70,13 @@ MAX_TITLE_CHARS = 120
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 PLATFORMS = ("windows", "mac", "linux")
 GRANT_STATES = ("allowed", "denied")
+# One screen holder (Rand, 2026-12-07): the only profile whose Bot Chat may
+# control a computer, by the computer's name (matched without case). A computer
+# with no owner is open to every bot the user picked, as before.
+# ``screen-owners.json`` in the installation's ``conduit-pc/`` replaces this
+# whole map: ``{"owners": {"stud": "op"}}``; ``{"owners": {}}`` turns it off.
+SCREEN_OWNERS_FILE = "screen-owners.json"
+DEFAULT_SCREEN_OWNERS: dict[str, str] = {"stud": "op"}
 
 
 class PcControlError(Exception):
@@ -102,6 +111,7 @@ class PcControlStore:
         self.root = home / DIR
         installation_home = home.parent.parent if home.parent.name == "profiles" else home
         self.control_root = Path(installation_home) / DIR / "control"
+        self.owners_path = Path(installation_home) / DIR / SCREEN_OWNERS_FILE
         self.scope = str(home.resolve())
         self.clock = clock
 
@@ -158,6 +168,26 @@ class PcControlStore:
             if grant != "denied" and not self.needs_ok(computer, session):
                 state["owner"] = [self.scope, session]
                 state["used"] = self.clock()
+
+    # --- the screen's one holder ------------------------------------------------
+
+    def screen_owners(self) -> dict[str, str]:
+        """Computer name (casefolded) to the one profile that may control it.
+        The file replaces the default map whole; one that can't be read as
+        ``{"owners": {name: profile}}`` leaves the default in place, so a
+        broken file never opens a computer to every bot."""
+        data = _load(self.owners_path)
+        owners = data.get("owners") if isinstance(data, dict) else None
+        if not isinstance(owners, dict):
+            if self.owners_path.exists():
+                logger.warning("conduit_push: %s isn't {\"owners\": {...}}; using the default", self.owners_path)
+            owners = DEFAULT_SCREEN_OWNERS
+        return {" ".join(name.split()).casefold(): profile.strip() for name, profile in owners.items()
+                if isinstance(name, str) and name.strip() and isinstance(profile, str) and profile.strip()}
+
+    def screen_owner(self, name: Any) -> str:
+        """The only profile that may control the computer of that name; "" when any may."""
+        return self.screen_owners().get(clean_name(name).casefold(), "")
 
     # --- computers ------------------------------------------------------------
 
