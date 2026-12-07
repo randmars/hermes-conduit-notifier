@@ -4406,6 +4406,15 @@ def is_workstream(session_id: Any) -> bool:
     return _workstream(session_id)[1] is not None
 
 
+def holds_screen(session_id: Any) -> bool:
+    """Whether the session may be its bot's one screen holder: the Bot Chat, or a workstream the Bot Chat
+    started (it hands its screen jobs to those). Never a subagent or a fork; a Kanban worker is refused
+    earlier, by pc_control itself."""
+    if _is_child(session_id.strip() if isinstance(session_id, str) else ""):
+        return False
+    return is_bot_chat(session_id) or is_workstream(session_id)
+
+
 def _checklist_only(tool_name: Any, args: Any = None) -> bool:
     """A workstream's checklist call (direct or through tool_call): no side
     effect to journal, and its words would fill work_read's steps."""

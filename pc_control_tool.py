@@ -16,8 +16,8 @@ The user is in charge on the computer (Eric 2026-11-27):
   the first answer counts. While a chat is using the computer, other chats
   on this installation get a busy response rather than an approval prompt.
 - A computer can have one screen owner (pc_control_store.screen_owners; Rand
-  2026-12-07, "Ask once, then hold control"): only that profile's Bot Chat
-  may control it. Every other bot, and the owner's other chats, are refused
+  2026-12-07, "Ask once, then hold control"): only that profile's Bot Chat,
+  or a workstream it started, may control it. Every other bot, and the owner's other chats, are refused
   before any ask or reservation and told to card the job to the owner. The
   owner is asked once and keeps control until Stop.
 - While a bot drives it, a bar on the computer's screen says so, with Stop
@@ -230,7 +230,7 @@ def _handle(args: dict[str, Any], session_id: Any, is_child: Callable[[Any], boo
 def _not_the_holder(store: PcControlStore, computer: str, info: dict[str, Any], session: str, action: str,
                     profile: str, is_bot_chat: Callable[[Any], bool]) -> str:
     """The refusal for a chat that isn't the computer's one screen holder, or "" when it may go on (the computer
-    has no owner, or this is the owner's Bot Chat). Before reserve_action: no lock, no ask, nothing queued."""
+    has no owner, or this is the owner's Bot Chat or one of its workstreams). Before reserve_action: no lock, no ask, nothing queued."""
     owner = store.screen_owner(info.get("name"))
     if not owner:
         return ""
@@ -246,8 +246,9 @@ def _not_the_holder(store: PcControlStore, computer: str, info: dict[str, Any], 
     if not is_bot_chat(session):
         store.log(computer, session, action, "not_bot_chat")
         return _answer(ok=False, error="not_bot_chat", computer=name, owner=owner,
-                       note=f"Only {owner}'s Bot Chat controls the screen on {name}, so one chat holds it. No action "
-                            "or permission prompt was sent. Don't retry here: do the screen job from the Bot Chat.")
+                       note=f"Only {owner}'s Bot Chat and the workstreams it starts control the screen on {name}. No "
+                            "action or permission prompt was sent. Don't retry here: do the screen job from the "
+                            "Bot Chat or one of its workstreams.")
     return ""
 
 

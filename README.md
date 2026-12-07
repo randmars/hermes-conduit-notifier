@@ -4082,8 +4082,8 @@ The user is in charge on that computer:
   next action asks again; Stop on the phone takes the computer's bar away.
 
 - One screen holder (Stud, 2026-12-07): a computer can have a screen owner,
-  the one profile whose Bot Chat may control it. Any other bot, and the
-  owner's other chats, get `not_screen_owner` (or `not_bot_chat`) before any
+  the one profile whose Bot Chat (or a workstream that Bot Chat started) may
+  control it. Any other bot, and the owner's other chats, get `not_screen_owner` (or `not_bot_chat`) before any
   ask or reservation, with a note to hand the screen job to the owner as one
   ready Kanban card (`hermes kanban create --assignee <owner> ...`) and not to
   retry. The owner is asked once and then holds control, job after job, until
