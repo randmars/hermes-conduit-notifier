@@ -218,7 +218,7 @@ def register(ctx: Any) -> None:
     # from Hermes): computer_use's actions, run there after the user allows
     # the chat on that computer.
     pc_control_tool.register(ctx, is_child=_is_child, profile=_current_profile,
-                             is_bot_chat=work_tool.is_bot_chat)
+                             is_bot_chat=work_tool.holds_screen)
     # Apple Maps lookups the user's iPhone answers (search, directions,
     # travel times), on top of location sharing.
     maps_tool.register(ctx, is_child=_is_child, profile=_current_profile)
