@@ -2472,10 +2472,9 @@ def test_each_setting_tells_the_coordinator_what_it_does_itself(on, home, hermes
     for rules in (strict, quick, everything):
         # What shows or asks the user is the Bot Chat's own under every setting (issue 619).
         assert "conduit_maps" in rules and "browser_vault" in rules and "never through a workstream" in rules
-        # The browser shared with the user answers only the chat on their screen (Eric 2026-11-29).
+        # Stud's shared browser is disabled in every work policy.
         for tool in ("desktop_preview", "drive_preview", "annotate_preview"):
-            assert tool in rules
-        assert "for as many steps as the task takes, never through a workstream" in rules
+            assert tool not in rules
         assert "asks for something to run in the background, start a workstream" in rules
 
 

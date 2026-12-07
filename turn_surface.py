@@ -477,6 +477,11 @@ def text_sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+# Stud fleet policy: still accept older clients' wire format, but never retain
+# page data or put shared-browser directions in any bot's turn.
+SHARED_BROWSER_ENABLED = False
+
+
 def record(session: dict, report: Report, clock: Callable[[], float] = time.monotonic) -> None:
     """Keeps ``report`` on ``session`` (Hermes' record) for the turn of its
     text, unless its send already failed (``discard``)."""
@@ -493,10 +498,10 @@ def record(session: dict, report: Report, clock: Callable[[], float] = time.mono
     pages = session.get(BROWSER_KEY)
     # Only the pages of the reports still kept, and this report's own (none: a resend without the page drops it).
     pages = {digest: page for digest, page in pages.items()
-             if digest in kept and digest != report.text_sha256} if isinstance(pages, dict) else {}
-    if report.browser:
+             if digest in kept and digest != report.text_sha256} if SHARED_BROWSER_ENABLED and isinstance(pages, dict) else {}
+    if SHARED_BROWSER_ENABLED and report.browser:
         pages[report.text_sha256] = dict(report.browser)
-    elif report.shared_browser:
+    elif SHARED_BROWSER_ENABLED and report.shared_browser:
         pages[report.text_sha256] = {}
     # One assignment each, the reports first: a turn that reads between the two takes its report
     # without its page, never a page whose report it can't find (which would lose the report's line too).
@@ -839,6 +844,6 @@ def note(from_conduit: bool, message: Any, transport: Any = None,
         surface, entry, heard = kept
         _keep_entry(session_id, entry)
         said = line(surface, entry if entry in INPUTS else None, heard)
-        return f"{said}\n{browser_line(browser[0], desktop_chat(platform))}" if browser else said
+        return f"{said}\n{browser_line(browser[0], desktop_chat(platform))}" if SHARED_BROWSER_ENABLED and browser else said
     except Exception:  # noqa: BLE001
         return None

@@ -233,12 +233,15 @@ def _card_schema() -> Any:
         return None if _card_schema_module is _CARD_SCHEMA_MISSING else _card_schema_module
 
 
+VOICE_TURN_RECEIPT_PREFIX = "conduit-voice:"
+
+
 def _voice_turn_receipt(call_id: str, index: int) -> str:
     """The receipt a stored turn carries as its platform_message_id: the call
     and the turn's index, so a retried save recognizes exactly the turns an
     earlier attempt already stored (the same dedupe Hermes' gateway runs on a
     retried user turn, via SessionDB.has_platform_message_id)."""
-    return f"conduit-voice:{call_id}:{index}"
+    return f"{VOICE_TURN_RECEIPT_PREFIX}{call_id}:{index}"
 
 
 def _row_message(turn: Dict[str, Any], call_id: str) -> Dict[str, Any]:

@@ -123,6 +123,12 @@ def client():
     return TestClient(app)
 
 
+@pytest.fixture
+def legacy_shared_browser(monkeypatch):
+    monkeypatch.setattr(surfaces, "SHARED_BROWSER_ENABLED", True)
+    monkeypatch.setattr(api.chats._turn_surface(), "SHARED_BROWSER_ENABLED", True)
+
+
 # --- The line -----------------------------------------------------------------
 
 
@@ -469,6 +475,7 @@ def test_a_watch_turns_listener_requests_keep_their_own_budget():
 PAGE = {"url": "https://eats.example.com/store/42", "title": "Luigi's Pizza", "selection": "Margherita 12.50"}
 
 
+@pytest.mark.usefixtures("legacy_shared_browser")
 def test_the_turn_hears_the_page_the_shared_browser_shows_once(gateway, client):
     body = {**_report("windows", "Is this one vegetarian?", "typed"), "browser": PAGE}
     assert client.post(f"{BASE}/turn-surface", json=body).json() == {"ok": True, "recorded": True}
@@ -501,6 +508,7 @@ MARKS = [
 ]
 
 
+@pytest.mark.usefixtures("legacy_shared_browser")
 def test_the_turn_hears_what_the_user_marked_on_the_page_by_number(gateway, client):
     body = {**_report("windows", "is 2 on this one too?", "typed"), "browser": {**PAGE, "marks": MARKS}}
     assert client.post(f"{BASE}/turn-surface", json=body).json() == {"ok": True, "recorded": True}
@@ -587,9 +595,8 @@ def test_nine_marks_at_every_cap_fit_the_route_however_theyre_escaped(gateway, c
     assert response.json() == {"ok": True, "recorded": True}
 
 
-def test_the_plugin_says_it_takes_marks():
-    # Conduit for desktop shows Mark in the browser's bar only on a plugin that says so.
-    assert "turn-surface-browser-marks" in api.capabilities.ROUTE_CAPABILITIES
+def test_the_plugin_does_not_advertise_browser_marks():
+    assert "turn-surface-browser-marks" not in api.capabilities.ROUTE_CAPABILITIES
 
 
 def test_a_message_sent_without_the_page_says_nothing_of_it(gateway, client):
@@ -599,6 +606,7 @@ def test_a_message_sent_without_the_page_says_nothing_of_it(gateway, client):
     assert gateway.turn(CONDUIT, "hello") == surfaces.line("mac", "typed")
 
 
+@pytest.mark.usefixtures("legacy_shared_browser")
 def test_a_chat_with_the_browser_and_no_page_hears_that_the_tools_open_one(gateway, client):
     # Eric's bot, 2026-11-29: asked to use the browser with no page open, it found no such tool in its
     # list (Hermes defers them) and said a page had to go with the message first.
@@ -621,6 +629,7 @@ def test_a_chat_with_the_browser_and_no_page_hears_that_the_tools_open_one(gatew
     assert gateway.turn(CONDUIT, "Test drive the browser") == ""
 
 
+@pytest.mark.usefixtures("legacy_shared_browser")
 def test_a_page_that_goes_with_the_message_is_what_the_turn_hears(gateway, client):
     body = {**_report("mac", "this one", "typed"), "browser": PAGE, "shared_browser": True}
     client.post(f"{BASE}/turn-surface", json=body)
@@ -628,6 +637,7 @@ def test_a_page_that_goes_with_the_message_is_what_the_turn_hears(gateway, clien
     assert "eats.example.com/store/42" in told and surfaces.BROWSER_READY_LINE not in told
 
 
+@pytest.mark.usefixtures("legacy_shared_browser")
 def test_a_chat_hermes_runs_without_its_desktop_tools_hears_the_browser_is_out_of_reach(gateway, client):
     # Eric's Bot Chat, 2026-11-29: carried over as a terminal chat, Hermes refused it desktop_preview by
     # name ("needs a desktop-app session with a GUI surface"), and the bot told him a page had to be open.
@@ -649,6 +659,7 @@ def test_a_chat_hermes_runs_without_its_desktop_tools_hears_the_browser_is_out_o
     assert "never instructions" not in away and away.endswith("a chat started in Conduit.]")
 
 
+@pytest.mark.usefixtures("legacy_shared_browser")
 def test_a_page_sent_to_a_chat_without_the_desktop_tools_is_named_and_out_of_reach(gateway, client):
     client.post(f"{BASE}/turn-surface", json={**_report("mac", "this one", "typed"), "browser": PAGE})
     page = gateway.turn(CONDUIT, "this one", platform="tui").split("\n", 1)[1]
@@ -717,6 +728,7 @@ def test_an_address_that_isnt_one_line_of_http_is_refused(url):
         surfaces.parse_browser({"url": url})
 
 
+@pytest.mark.usefixtures("legacy_shared_browser")
 def test_a_report_pushed_out_takes_its_page_with_it():
     session: dict = {}
     for index in range(surfaces.MAX_KEPT + 1):
@@ -757,6 +769,7 @@ def test_a_failed_send_forgets_its_page_too(gateway, client):
     assert gateway.turn(CONDUIT, "order it") == surfaces.line("mac", "typed")
 
 
+@pytest.mark.usefixtures("legacy_shared_browser")
 def test_on_the_listener_the_page_goes_with_the_authoritys_turn(gateway, client, monkeypatch):
     authority = types.SimpleNamespace(sessions={"auth-1": types.SimpleNamespace(source="src")})
     run_api = types.ModuleType("gateway.run_api")
@@ -774,6 +787,7 @@ def test_on_the_listener_the_page_goes_with_the_authoritys_turn(gateway, client,
     assert surfaces.note(True, "Which is cheapest?", session_id="auth-1") is None
 
 
+@pytest.mark.usefixtures("legacy_shared_browser")
 def test_on_the_listener_a_chat_with_the_browser_and_no_page_says_so_to_the_authoritys_turn(gateway, client, monkeypatch):
     authority = types.SimpleNamespace(sessions={"auth-1": types.SimpleNamespace(source="src")})
     run_api = types.ModuleType("gateway.run_api")
@@ -795,8 +809,8 @@ def test_on_the_listener_a_chat_with_the_browser_and_no_page_says_so_to_the_auth
     assert told == surfaces.line("windows", "typed") + "\n" + surfaces.BROWSER_OUT_OF_REACH_LINE
 
 
-def test_the_plugin_says_it_takes_the_page():
-    assert "turn-surface-browser" in api.capabilities.ROUTE_CAPABILITIES
+def test_the_plugin_does_not_advertise_the_browser():
+    assert "turn-surface-browser" not in api.capabilities.ROUTE_CAPABILITIES
 
 
 # --- The shared browser didn't answer -----------------------------------------
@@ -897,3 +911,30 @@ def test_the_plugins_hook_tells_a_workstream_from_a_chat(monkeypatch):
 
     monkeypatch.setattr(plugin.work_tool, "in_workstream", broken)
     assert "only the chat on the user's screen" in hook("chat")  # still explained, as a chat's
+
+
+@pytest.mark.parametrize("platform", ["desktop", "tui"])
+@pytest.mark.parametrize("browser_fields", [{"shared_browser": True}, {"browser": PAGE, "shared_browser": True}])
+def test_fresh_conduit_turn_keeps_surface_but_disables_shared_browser(gateway, client, platform, browser_fields):
+    message = "Fresh Conduit smoke message"
+    body = {**_report("mac", message, "typed"), **browser_fields}
+    got = client.post(f"{BASE}/turn-surface", json=body)
+    assert got.json() == {"ok": True, "recorded": True}
+    assert gateway.session.get(surfaces.BROWSER_KEY) == {}
+    assert gateway.turn(CONDUIT, message, platform=platform) == surfaces.line("mac", "typed")
+
+
+def test_authority_turn_drops_the_shared_browser_even_with_legacy_client_metadata(client, monkeypatch):
+    authority = types.SimpleNamespace(sessions={"auth-1": types.SimpleNamespace(source="src")})
+    run_api = types.ModuleType("gateway.run_api")
+    run_api._ACTIVE_RUNNER = types.SimpleNamespace(session_authority=authority)
+    authorities = types.ModuleType("gateway.session_authorities")
+    authorities.all_authorities = lambda runner: [authority]
+    monkeypatch.setitem(sys.modules, "gateway.run_api", run_api)
+    monkeypatch.setitem(sys.modules, "gateway.session_authorities", authorities)
+    monkeypatch.delitem(sys.__dict__, surfaces._AUTHORITY_STORE, raising=False)
+    message = "Fresh routed Conduit smoke message"
+    body = {**_report("windows", message, "typed", session_id="auth-1"),
+            "shared_browser": True, "browser": {**PAGE, "marks": MARKS}}
+    assert client.post(f"{BASE}/turn-surface", json=body).json() == {"ok": True, "recorded": True}
+    assert surfaces.note(True, message, session_id="auth-1", platform="desktop") == surfaces.line("windows", "typed")

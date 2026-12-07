@@ -281,6 +281,11 @@ class _Store:
     def get_messages(self, session_id: str) -> list:
         return [row.as_wire_row() for row in self._handle.messages.read_transcript(session_id)]
 
+    def get_exact_message_page(self, session_id: str, *, limit: int, offset: int) -> list:
+        transcript = _hermes("persistence.conversation.messages")
+        request = transcript.TranscriptRead(limit=limit, offset=offset, latest=True)
+        return [row.as_wire_row() for row in self._handle.messages.read_transcript(session_id, request)]
+
     def append_messages_batch(self, session_id: str, messages: list) -> int:
         if not messages:
             return 0

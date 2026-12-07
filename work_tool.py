@@ -951,6 +951,9 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
         # myself". No count limit: a card may ask anything new. What is refused is an ask that offers him
         # an answer he already gave on this card, or re-asks in other words what he already answered.
         if same is None:
+            theirs = ask_repeat.not_his_job(text, choices)
+            if theirs is not None:
+                return {"ok": False, "error": "not_rands_step", "kind": theirs[0], "note": theirs[1]}
             since = time.time() - 30 * 86400
             history = [row for row in store.proposals_answered(since=since, limit=1000) if row.get("source_id") == task]
             again = ask_repeat.repeat_of(text, choices, history)
@@ -6509,10 +6512,6 @@ def digest(session_id: Any) -> Optional[str]:
                    "know otherwise. ")
     routing += ("Apple Maps (conduit_maps), the password vault's prompts (browser_vault) and questions (clarify) "
                 "show only in the chat that calls them, so call them here yourself, never through a workstream. "
-                "The browser you share with the user in Conduit for desktop (desktop_preview, drive_preview, "
-                "annotate_preview; a message's Conduit line says when this chat has it) answers only the chat on "
-                "their screen: use it here yourself, for as many steps as the task takes, never through a "
-                "workstream. "
                 "When the user asks for something to run in the "
                 "background, start a workstream for it. ")
     routing += SHOW_RULE + " "

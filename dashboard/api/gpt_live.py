@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, Optional
 from fastapi import HTTPException, Request, Response
 
 from . import core, gemini_qwen_live
+from .gpt_live_history import authorize as _authorize_history, issue as _issue_history, read as _read_history
 
 logger = core.logger
 router = core.router
@@ -844,6 +845,7 @@ def create_gpt_live_session(
     greeting: Any = None,
     call_opening: Any = None,
     billing: Any = None,
+    history_loader: Optional[Callable[[], list]] = None,
 ) -> Dict[str, Any]:
     if not isinstance(sdp, str) or not sdp.startswith("v=0"):
         raise core.TokenError(400, "sdp must be a WebRTC SDP offer")
@@ -855,6 +857,8 @@ def create_gpt_live_session(
     call_opening = _clean_call_opening(call_opening)
     if limiter_key is not None:
         _gpt_live_limiter.acquire(limiter_key)
+    if history_loader is not None and history is None:
+        history = _clean_history(history_loader())
     live = {**_gpt_live_settings(), "auth": billing}
     if voice:
         live["voice" if billing == "api" else "subscription_voice"] = voice
@@ -966,6 +970,28 @@ async def get_gpt_live_status(response: Response, profile: Optional[str] = None)
         raise core._unexpected("status", exc, feature="GPT-Live")
 
 
+@router.post("/gpt-live/history-binding")
+async def post_gpt_live_history_binding(request: Request, response: Response, profile: Optional[str] = None) -> Dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        ticket_home = _authorize_history(request)
+        body = await core._read_json_body(request, 1024)
+        session_id = body.get("session_id") if isinstance(body, dict) else None
+        binding = await asyncio.wait_for(core._run_scoped(
+            profile, lambda: _issue_history(session_id, ticket_home), _gpt_live_executor,
+        ), timeout=5)
+    except asyncio.TimeoutError:
+        raise HTTPException(504, "GPT-Live history binding timed out", headers={"Cache-Control": "no-store"}) from None
+    except core.TokenError as exc:
+        raise HTTPException(exc.status, str(exc), headers={"Cache-Control": "no-store"}) from None
+    except HTTPException as exc:
+        exc.headers = {**(exc.headers or {}), "Cache-Control": "no-store"}
+        raise
+    except Exception as exc:
+        raise core._unexpected("history binding", exc, feature="GPT-Live")
+    return {"ok": True, "binding": binding}
+
+
 @router.post("/gpt-live/session")
 async def post_gpt_live_session(request: Request, response: Response, profile: Optional[str] = None) -> Dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
@@ -974,12 +1000,19 @@ async def post_gpt_live_session(request: Request, response: Response, profile: O
         raise HTTPException(status_code=400, detail="Request body must be a JSON object",
                             headers={"Cache-Control": "no-store"})
     try:
+        fields = {}
+        history = body.get("history")
+        if ("history" not in body or history == []) and "history_binding" in body:
+            ticket_home = _authorize_history(request)
+            binding = body["history_binding"]
+            fields["history_loader"] = lambda: _read_history(
+                binding, ticket_home, max_items=GPT_LIVE_MAX_HISTORY_ITEMS)
         result = await asyncio.wait_for(
             core._run_scoped(
                 profile,
                 lambda: create_gpt_live_session(body.get("sdp"), body.get("history"), limiter_key=core._limiter_key(profile), voice=body.get("voice"),
                                                 briefing=body.get("briefing"), greeting=body.get("greeting"),
-                                                call_opening=body.get("call_opening"), billing=body.get("billing")),
+                                                call_opening=body.get("call_opening"), billing=body.get("billing"), **fields),
                 _gpt_live_executor,
             ),
             timeout=GPT_LIVE_REQUEST_TIMEOUT_S,
