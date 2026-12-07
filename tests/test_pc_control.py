@@ -973,3 +973,51 @@ def test_the_owners_workstream_may_hold_the_screen_but_a_child_may_not(monkeypat
     assert not work_tool.holds_screen("another-op-chat") and not work_tool.holds_screen("")
     monkeypatch.setattr(work_tool, "is_workstream", lambda s: True)
     assert not work_tool.holds_screen("child")
+
+
+def test_one_allow_covers_the_owners_bot_chat_and_its_workstreams(tmp_path, stud_owned_by_op):
+    now = [1000.0]
+    op, _, _ = _installation(tmp_path, clock=lambda: now[0])
+    holders = lambda s: s in (SESSION, "w80")
+    result, desktop = run_tool(op, {"action": "capture"}, profile="op", is_bot_chat=holders, answer=ALLOW)
+    assert json.loads(result)["ok"] is True and desktop.seen[0]["needs_ok"] is True
+    # While the Bot Chat is still using the screen, its workstream waits: one chat at a time.
+    now[0] += 5
+    result, desktop = run_tool(op, {"action": "capture"}, session="w80", profile="op", is_bot_chat=holders,
+                               answer=ALLOW)
+    assert json.loads(result)["error"] == "busy" and desktop.seen == []
+    # Once it has gone quiet the workstream takes the same allow over, with no new ask.
+    now[0] += 120
+    op.note_computer(PC, "stud", "mac")
+    result, desktop = run_tool(op, {"action": "capture"}, session="w80", profile="op", is_bot_chat=holders,
+                               answer=lambda r: {"ok": True})
+    assert json.loads(result)["ok"] is True and desktop.seen[0]["needs_ok"] is False
+    assert op.grant(PC)["session"] == "w80" and op.grant(PC)["state"] == "allowed"
+    # And back again.
+    now[0] += 120
+    op.note_computer(PC, "stud", "mac")
+    result, desktop = run_tool(op, {"action": "capture"}, profile="op", is_bot_chat=holders,
+                               answer=lambda r: {"ok": True})
+    assert json.loads(result)["ok"] is True and desktop.seen[0]["needs_ok"] is False
+
+
+def test_an_allow_held_by_a_chat_that_is_not_a_holder_is_not_handed_over(tmp_path, stud_owned_by_op):
+    now = [1000.0]
+    op, _, _ = _installation(tmp_path, clock=lambda: now[0])
+    op.note_computer(PC, "stud", "mac")
+    op.record_grant(PC, "an-old-op-chat", "allowed", "Old chat")
+    now[0] += 3600
+    op.note_computer(PC, "stud", "mac")
+    result, desktop = run_tool(op, {"action": "capture"}, session="w80", profile="op",
+                               is_bot_chat=lambda s: s == "w80", answer=ALLOW)
+    assert json.loads(result)["ok"] is True and desktop.seen[0]["needs_ok"] is True
+
+
+def test_a_denied_or_stopped_allow_is_not_handed_over(tmp_path, stud_owned_by_op):
+    now = [1000.0]
+    op, _, _ = _installation(tmp_path, clock=lambda: now[0])
+    op.note_computer(PC, "stud", "mac")
+    op.record_grant(PC, SESSION, "denied", "Op")
+    now[0] += 3600
+    assert op.hand_over(PC, "w80", "W80", lambda s: True) is False
+    assert op.grant(PC)["session"] == SESSION and op.grant(PC)["state"] == "denied"

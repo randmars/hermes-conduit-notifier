@@ -19,7 +19,8 @@ The user is in charge on the computer (Eric 2026-11-27):
   2026-12-07, "Ask once, then hold control"): only that profile's Bot Chat,
   or a workstream it started, may control it. Every other bot, and the owner's other chats, are refused
   before any ask or reservation and told to card the job to the owner. The
-  owner is asked once and keeps control until Stop.
+  owner is asked once and keeps control until Stop; that one allow moves
+  between its Bot Chat and its workstreams.
 - While a bot drives it, a bar on the computer's screen says so, with Stop
   (and a hotkey); Stop answers what's waiting as stopped and the next action
   asks again.
@@ -211,6 +212,9 @@ def _handle(args: dict[str, Any], session_id: Any, is_child: Callable[[Any], boo
     if refused:
         return refused
     chat = session_titles.title(session)
+    if store.screen_owner(info.get("name")):
+        # One allow covers the owner's Bot Chat and the workstreams it starts.
+        store.hand_over(computer, session, chat, is_bot_chat)
     request_id = store.new_id()
     try:
         with store.reserve_action(computer, session, request_id) as force_ask:
