@@ -961,3 +961,15 @@ def test_turn_note_leaves_out_a_computer_another_bot_holds(tmp_path, stud_owned_
     text = tool.note(junkie, profile="junkie")
     assert "mars-maxi" in text and "stud" not in text
     assert "stud" in tool.note(junkie)  # no profile given: as before
+
+
+def test_the_owners_workstream_may_hold_the_screen_but_a_child_may_not(monkeypatch):
+    # Op's Bot Chat hands its screen jobs to workstreams, so one of those counts as the holder too.
+    work_tool = sys.modules.get("conduit_push.work_tool") or importlib.import_module("conduit_push.work_tool")
+    monkeypatch.setattr(work_tool, "is_bot_chat", lambda s, home=None: s == "bot-chat")
+    monkeypatch.setattr(work_tool, "is_workstream", lambda s: s == "w80")
+    monkeypatch.setattr(work_tool, "_is_child", lambda s: s == "child")
+    assert work_tool.holds_screen("bot-chat") and work_tool.holds_screen("w80")
+    assert not work_tool.holds_screen("another-op-chat") and not work_tool.holds_screen("")
+    monkeypatch.setattr(work_tool, "is_workstream", lambda s: True)
+    assert not work_tool.holds_screen("child")
