@@ -1019,6 +1019,368 @@ def test_an_ask_to_a_bot_that_cant_take_it_is_refused(bots, hermes):
     assert store_mod.Store(bots["hermes"]).list() == [] and hermes.calls == []
 
 
+class _BotDelivery:
+    """Hermes' Bot delivery door (tools.bot_live_delivery) as the plugin
+    sees it: ``owner`` is what discovery gives (an exception raises),
+    ``receipt`` what admission gives (an exception raises)."""
+
+    def __init__(self, owner=None, receipt=None):
+        self.owner = {"profile_home": "", "session_id": "", "canonical": True} if owner is None else owner
+        self.receipt = {"status": "queued"} if receipt is None else receipt
+        self.sent = []
+        self.ids = []
+        self.later = {}  # receipts Hermes keeps by delivery id, read after a send gave up
+
+    def find_canonical_live_owner(self, home):
+        if isinstance(self.owner, BaseException):
+            raise self.owner
+        return self.owner
+
+    def deliver_to_live_owner(self, home, owner, message, **kw):
+        self.sent.append((pathlib.Path(home).name, owner, message))
+        self.ids.append(kw.get("delivery_id"))
+        if isinstance(self.receipt, BaseException):
+            raise self.receipt
+        return self.receipt
+
+    def read_delivery_result(self, home, delivery_id):
+        return self.later.get(delivery_id)
+
+
+@pytest.fixture
+def no_bot_chat(bots, monkeypatch):
+    """Raiden with no Bot Chat (new, or its chat archived to be replaced),
+    and Hermes' Bot delivery door standing in."""
+    monkeypatch.setitem(CHATS, "raiden", "")
+    door = _BotDelivery()
+    module = types.ModuleType("tools.bot_live_delivery")
+    module.find_canonical_live_owner = door.find_canonical_live_owner
+    module.deliver_to_live_owner = door.deliver_to_live_owner
+    module.read_delivery_result = door.read_delivery_result
+    monkeypatch.setitem(sys.modules, "tools", sys.modules.get("tools") or types.ModuleType("tools"))
+    monkeypatch.setitem(sys.modules, "tools.bot_live_delivery", module)
+    return door
+
+
+def test_a_note_to_a_bot_with_no_bot_chat_opens_one_through_hermes(bots, hermes, no_bot_chat):
+    told = call("work_tell", {"bot": "Raiden", "text": "Run 3 starts now."})
+    assert told["ok"] and "opens one" in told["note"], told
+    (profile, owner, message), = no_bot_chat.sent
+    # No session named: Hermes' admission makes the hidden Bot Chat with this as its first turn.
+    assert profile == "raiden" and owner["session_id"] == ""
+    assert "Furina tells you" in message and "Run 3 starts now." in message and "needs no answer" in message
+    work.flush_wakes()
+    assert hermes.named("prompt.submit") == []
+    # It counts toward the hourly cap like any note.
+    assert work._pair_count(store_mod.Store(bots["hermes"]), "raiden") == 1
+
+
+def test_an_ask_to_a_bot_with_no_bot_chat_opens_one_and_stays_open(bots, hermes, no_bot_chat):
+    asked = call("work_ask", {"bot": "raiden", "text": "Is the build green?"})
+    assert asked["ok"] and asked["ref"] == "A1" and "opens one" in asked["note"], asked
+    (_, _, message), = no_bot_chat.sent
+    assert "Furina asks you" in message and 'work_reply {"ref": "A1"' in message
+    assert store_mod.Store(bots["hermes"]).get("A1").status == "waiting"
+    assert store_mod.Store(bots["raiden"]).get("A1").status == "running"
+    work.flush_wakes()
+    assert hermes.named("prompt.submit") == []
+
+
+def test_a_bot_with_no_bot_chat_whose_hermes_is_down_is_refused_with_why(bots, hermes, no_bot_chat):
+    no_bot_chat.owner = ValueError("profile authority is not ready")
+    told = call("work_tell", {"bot": "raiden", "text": "Hi."})
+    assert told["error"] == "no_bot_chat" and "not ready" in told["note"] and "Nothing was sent" in told["note"]
+    asked = call("work_ask", {"bot": "raiden", "text": "Hi?"})
+    assert asked["error"] == "no_bot_chat" and "not ready" in asked["note"]
+    # Nothing left waiting on either side, and nothing counted.
+    assert store_mod.Store(bots["hermes"]).get(asked["ref"]).status == "failed"
+    assert store_mod.Store(bots["raiden"]).get("A1").status == "failed"
+    # Both tries count toward the hourly cap, as a refused wake into a Bot Chat does.
+    assert no_bot_chat.sent == [] and work._pair_count(store_mod.Store(bots["hermes"]), "raiden") == 2
+
+
+@pytest.mark.parametrize("receipt, outcome", [
+    ({"status": "canonical", "admission_id": "a1"}, "sent"),  # an older owner's admitted spelling
+    ({"status": "settled"}, "sent"),
+    ({"status": "refused", "reason": "held_not_sent"}, "unsent"),
+    ({"error": "profile_mismatch"}, "unsent"),  # a settled refusal with no status
+    ({"status": "ambiguous", "error": "lost"}, "unknown"),
+    ({}, "unknown"),
+])
+def test_a_first_delivery_reads_hermes_receipt(bots, no_bot_chat, receipt, outcome):
+    no_bot_chat.receipt = receipt
+    assert work._first_delivery(bots["raiden"], "hi")[0] == outcome
+
+
+def test_a_first_delivery_that_failed_before_it_went_out_is_unsent(bots, no_bot_chat, monkeypatch):
+    class PreDialError(ValueError):
+        pass
+
+    monkeypatch.setattr(sys.modules["tools.bot_live_delivery"], "PreDialError", PreDialError, raising=False)
+    no_bot_chat.receipt = PreDialError("connect refused")
+    assert work._first_delivery(bots["raiden"], "hi") == ("unsent", "connect refused")
+    no_bot_chat.receipt = OSError("reset after send")
+    assert work._first_delivery(bots["raiden"], "hi")[0] == "unknown"
+
+
+def test_a_slow_gateway_lookup_sends_nothing_and_a_failed_send_reads_its_receipt(bots, no_bot_chat, monkeypatch):
+    monkeypatch.setattr(work, "FIRST_LOOKUP_S", 0.05)
+    module = sys.modules["tools.bot_live_delivery"]
+    owner = no_bot_chat.owner
+
+    def slow_owner(home):
+        time.sleep(0.5)
+        return owner
+
+    monkeypatch.setattr(module, "find_canonical_live_owner", slow_owner)
+    assert work._first_delivery(bots["raiden"], "hi")[0] == "unsent"
+    assert no_bot_chat.sent == []
+    monkeypatch.setattr(module, "find_canonical_live_owner", no_bot_chat.find_canonical_live_owner)
+    # A send that failed after it went out: Hermes' receipt under its own id says what happened.
+    no_bot_chat.receipt = OSError("reset")
+    monkeypatch.setattr(module, "read_delivery_result",
+                        lambda home, key: {"status": "refused", "reason": "held_not_sent"}
+                        if key == no_bot_chat.ids[-1] else None)
+    assert work._first_delivery(bots["raiden"], "hi") == ("unsent", "held_not_sent")
+    monkeypatch.setattr(module, "read_delivery_result",
+                        lambda home, key: {"status": "queued"} if key == no_bot_chat.ids[-1] else None)
+    assert work._first_delivery(bots["raiden"], "hi") == ("sent", "")
+    monkeypatch.setattr(module, "read_delivery_result", lambda home, key: None)
+    assert work._first_delivery(bots["raiden"], "hi")[0] == "unknown"
+    assert len(set(no_bot_chat.ids)) == 3 and all(no_bot_chat.ids)
+
+
+def _slow_send(monkeypatch, answer):
+    """A send that outlives the time limit, then Hermes answers ``answer``."""
+    monkeypatch.setattr(work, "FIRST_DELIVERY_S", 0.05)
+    release = threading.Event()
+
+    def send(home, owner, message, delivery_id=None, **kw):
+        release.wait(5)
+        return answer
+
+    monkeypatch.setattr(sys.modules["tools.bot_live_delivery"], "deliver_to_live_owner", send)
+    return release
+
+
+def _until(check):
+    for _ in range(500):
+        if check():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_an_ask_hermes_refuses_after_the_time_limit_fails_and_the_asker_hears(bots, hermes, no_bot_chat,
+                                                                              monkeypatch):
+    release = _slow_send(monkeypatch, {"status": "refused", "reason": "held_not_sent"})
+    asked = call("work_ask", {"bot": "raiden", "text": "Is the build green?"})
+    assert asked["ok"] and "didn't confirm" in asked["note"]
+    assert store_mod.Store(bots["hermes"]).get("A1").status == "waiting"
+    release.set()
+    assert _until(lambda: store_mod.Store(bots["hermes"]).get("A1").status == "failed")
+    assert _until(lambda: store_mod.Store(bots["raiden"]).get("A1").status == "failed")
+    assert _until(lambda: work._wakes)
+    work.flush_wakes()
+    (_, params, _), = hermes.named("prompt.submit")
+    assert params["session_id"] == f"rt-{BOT_CHAT}" and "never reached Raiden" in params["text"]
+    assert "held_not_sent" in params["text"]
+
+
+def test_a_note_hermes_takes_after_the_time_limit_tells_nobody_anything(bots, hermes, no_bot_chat, monkeypatch):
+    release = _slow_send(monkeypatch, {"status": "queued"})
+    told = call("work_tell", {"bot": "raiden", "text": "Run 3 starts now."})
+    assert told["ok"] and "Don't send it again" in told["note"]
+    release.set()
+    time.sleep(0.2)
+    work.flush_wakes()
+    assert hermes.named("prompt.submit") == []
+
+
+def test_a_note_hermes_refuses_after_the_time_limit_is_told_back(bots, hermes, no_bot_chat, monkeypatch):
+    release = _slow_send(monkeypatch, {"status": "refused", "reason": "held_not_sent"})
+    assert call("work_tell", {"bot": "raiden", "text": "Run 3 starts now."})["ok"]
+    release.set()
+    assert _until(lambda: work._wakes)
+    work.flush_wakes()
+    (_, params, _), = hermes.named("prompt.submit")
+    assert "Your note to Raiden" in params["text"] and "never reached it" in params["text"]
+
+
+def test_a_late_refusal_still_tells_the_asker_when_its_own_side_is_locked(bots, hermes, no_bot_chat, monkeypatch):
+    release = _slow_send(monkeypatch, {"status": "refused", "reason": "held_not_sent"})
+    assert call("work_ask", {"bot": "raiden", "text": "Is the build green?"})["ok"]
+    real = store_mod.Store.update
+
+    def update(self, ref, **fields):
+        if pathlib.Path(self.home).name != "raiden" and fields.get("status") == "failed":
+            raise sqlite3.OperationalError("database is locked")
+        return real(self, ref, **fields)
+
+    monkeypatch.setattr(store_mod.Store, "update", update)
+    release.set()
+    assert _until(lambda: work._wakes)
+    work.flush_wakes()
+    (_, params, _), = hermes.named("prompt.submit")
+    assert "never reached Raiden" in params["text"] and "work_close" in params["text"]
+
+
+def test_a_late_note_refusal_reaches_the_chat_that_sent_it_without_a_bot_chat(bots, hermes, no_bot_chat,
+                                                                                monkeypatch):
+    release = _slow_send(monkeypatch, {"status": "refused", "reason": "held_not_sent"})
+    assert call("work_tell", {"bot": "raiden", "text": "Run 3 starts now."})["ok"]
+    monkeypatch.setitem(CHATS, "hermes", "")  # its Bot Chat archived meanwhile
+    release.set()
+    assert _until(lambda: work._wakes)
+    work.flush_wakes()
+    (_, params, _), = hermes.named("prompt.submit")
+    assert params["session_id"] == f"rt-{BOT_CHAT}" and "Your note to Raiden" in params["text"]
+
+
+def test_only_the_late_answer_settles_a_note_that_outlived_its_time_limit(bots, hermes, no_bot_chat, monkeypatch):
+    release = _slow_send(monkeypatch, {"status": "refused", "reason": "held_not_sent"})
+    told = call("work_tell", {"bot": "raiden", "text": "Run 3 starts now."})
+    assert "you're told here if it didn't" in told["note"]
+    mine = store_mod.Store(bots["hermes"])
+    rows = lambda: [dict(r) for r in mine._read("SELECT * FROM outbox WHERE kind = ?", (work.TELL_KIND,))]
+    assert len(rows()) == 1 and not rows()[0].get("accepted_at") and rows()[0]["outcome"] == ""
+    release.set()
+    assert _until(lambda: rows()[0]["outcome"] == "refused")
+
+
+def test_a_late_refusal_of_an_ask_answered_meanwhile_tells_nobody_its_lost(bots, hermes, no_bot_chat, monkeypatch):
+    release = _slow_send(monkeypatch, {"status": "refused", "reason": "held_not_sent"})
+    assert call("work_ask", {"bot": "raiden", "text": "Is the build green?"})["ok"]
+    as_bot(monkeypatch, bots, "raiden")
+    monkeypatch.setitem(CHATS, "raiden", "20261031_raiden_botchat")
+    assert call("work_reply", {"ref": "A1", "text": "Green."}, session_id="20261031_raiden_botchat")["ok"]
+    work.flush_wakes()
+    hermes.calls.clear()
+    release.set()
+    time.sleep(0.3)
+    assert store_mod.Store(bots["hermes"]).get("A1").status == "done"
+    assert store_mod.Store(bots["raiden"]).get("A1").status == "done"
+    work.flush_wakes()
+    assert not any("never reached" in params.get("text", "") for _, params, _ in hermes.named("prompt.submit"))
+
+
+def test_a_late_note_refusal_still_tells_the_sender_when_its_row_cant_be_settled(bots, hermes, no_bot_chat,
+                                                                                  monkeypatch):
+    release = _slow_send(monkeypatch, {"status": "refused", "reason": "held_not_sent"})
+    assert call("work_tell", {"bot": "raiden", "text": "Run 3 starts now."})["ok"]
+
+    def locked(self, item, outcome):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store_mod.Store, "outbox_done", locked)
+    release.set()
+    assert _until(lambda: work._wakes)
+    work.flush_wakes()
+    (_, params, _), = hermes.named("prompt.submit")
+    assert "Your note to Raiden" in params["text"]
+
+
+def test_a_late_refusal_after_the_other_side_answered_leaves_ours_for_the_answer(bots, hermes, no_bot_chat,
+                                                                                   monkeypatch):
+    release = _slow_send(monkeypatch, {"status": "refused", "reason": "held_not_sent"})
+    assert call("work_ask", {"bot": "raiden", "text": "Is the build green?"})["ok"]
+    # Answered on Raiden's side, its write to ours not made yet.
+    store_mod.Store(bots["raiden"]).update("A1", status="done", last_result="Green.")
+    release.set()
+    time.sleep(0.3)
+    assert store_mod.Store(bots["hermes"]).get("A1").status == "waiting"
+    work.flush_wakes()
+    assert not any("never reached" in params.get("text", "") for _, params, _ in hermes.named("prompt.submit"))
+
+
+def test_only_a_send_that_outlived_its_time_limit_promises_word_back(bots, hermes, no_bot_chat):
+    no_bot_chat.receipt = OSError("reset")
+    asked = call("work_ask", {"bot": "raiden", "text": "Is the build green?"})
+    assert asked["ok"] and "told here" not in asked["note"] and 'work_close' in asked["note"]
+
+
+def test_a_send_past_its_time_limit_that_ends_unknown_still_says_so(bots, hermes, no_bot_chat, monkeypatch):
+    monkeypatch.setattr(work, "FIRST_DELIVERY_S", 0.05)
+    release = threading.Event()
+
+    def send(home, owner, message, delivery_id=None, **kw):
+        release.wait(5)
+        raise OSError("reset")
+
+    monkeypatch.setattr(sys.modules["tools.bot_live_delivery"], "deliver_to_live_owner", send)
+    monkeypatch.setattr(sys.modules["tools.bot_live_delivery"], "read_delivery_result", lambda home, key: None)
+    assert "told here" in call("work_ask", {"bot": "raiden", "text": "Is the build green?"})["note"]
+    assert "told here" in call("work_tell", {"bot": "raiden", "text": "Run 3 starts now."})["note"]
+    release.set()
+    assert _until(lambda: len(work._wake_items) or len(work._wakes))
+    time.sleep(0.2)
+    work.flush_wakes()
+    text = " ".join(params["text"] for _, params, _ in hermes.named("prompt.submit"))
+    assert "never confirmed your ask" in text and "work_close" in text and "may not have reached it" in text
+    # Nothing failed: Hermes may still have it.
+    assert store_mod.Store(bots["hermes"]).get("A1").status == "waiting"
+
+
+def test_an_unsent_ask_whose_other_side_stays_locked_says_so(bots, hermes, no_bot_chat, monkeypatch):
+    no_bot_chat.owner = ValueError("profile authority is not ready")
+    real = store_mod.Store.update
+    tries = []
+
+    def update(self, ref, **fields):
+        if pathlib.Path(self.home).name == "raiden" and fields.get("status") == "failed":
+            tries.append(ref)
+            raise sqlite3.OperationalError("database is locked")
+        return real(self, ref, **fields)
+
+    monkeypatch.setattr(store_mod.Store, "update", update)
+    monkeypatch.setattr(work.time, "sleep", lambda s: None)
+    asked = call("work_ask", {"bot": "raiden", "text": "Hi?"})
+    assert asked["error"] == "no_bot_chat" and "never delivered" in asked["note"] and len(tries) == 3
+    # Ours fails, so nothing waits on it and a new ask is the only one that counts.
+    assert store_mod.Store(bots["hermes"]).get("A1").status == "failed"
+
+
+def test_a_busy_other_side_is_tried_again(bots, hermes, no_bot_chat, monkeypatch):
+    no_bot_chat.owner = ValueError("profile authority is not ready")
+    real = store_mod.Store.update
+    tries = []
+
+    def update(self, ref, **fields):
+        if pathlib.Path(self.home).name == "raiden" and fields.get("status") == "failed" and not tries:
+            tries.append(ref)
+            raise sqlite3.OperationalError("database is locked")
+        return real(self, ref, **fields)
+
+    monkeypatch.setattr(store_mod.Store, "update", update)
+    monkeypatch.setattr(work.time, "sleep", lambda s: None)
+    asked = call("work_ask", {"bot": "raiden", "text": "Hi?"})
+    assert asked["error"] == "no_bot_chat" and "may still show" not in asked["note"]
+    assert store_mod.Store(bots["raiden"]).get("A1").status == "failed"
+
+
+def test_an_ask_that_opened_a_bot_chat_is_answered_back(bots, hermes, no_bot_chat, monkeypatch):
+    # Its record names no Bot Chat (there was none): the answer still finds its way.
+    asked = call("work_ask", {"bot": "raiden", "text": "Is the build green?"})
+    assert asked["ok"] and store_mod.Store(bots["raiden"]).get("A1").coordinator == ""
+    monkeypatch.setitem(CHATS, "raiden", "20261031_raiden_botchat")
+    as_bot(monkeypatch, bots, "raiden")
+    answered = call("work_reply", {"ref": "A1", "text": "Green."}, session_id="20261031_raiden_botchat")
+    assert answered["ok"], answered
+    mine = store_mod.Store(bots["hermes"]).get("A1")
+    assert mine.status == "done" and mine.last_result == "Green."
+
+
+def test_a_first_delivery_hermes_may_have_taken_is_never_sent_twice(bots, hermes, no_bot_chat):
+    no_bot_chat.receipt = OSError("connection reset")
+    asked = call("work_ask", {"bot": "raiden", "text": "Is the build green?"})
+    assert asked["ok"] and "didn't confirm" in asked["note"] and "connection reset" in asked["note"]
+    assert store_mod.Store(bots["raiden"]).get("A1").status == "running"
+    told = call("work_tell", {"bot": "raiden", "text": "Hi."})
+    assert told["ok"] and "Don't send it again" in told["note"]
+    # One delivery each, never a second try inside the tool.
+    assert len(no_bot_chat.sent) == 2
+
+
 def test_a_bot_with_workstreams_off_is_messaged_with_message_agent(bots, hermes):
     # Issue 799: work_ask and work_tell refuse a bot whose workstreams are
     # off, so the message_agent their refusal named must reach it.
