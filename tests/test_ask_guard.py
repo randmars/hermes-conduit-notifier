@@ -34,7 +34,7 @@ REFUSED = [
     ("code", "The second step is a text message.",
      ["I'll clear SMS MFA on the open tab", "Skip this read"]),
     # --- A command for him to type ---
-    ("command", "Run `sudo example-tool --apply` in Terminal on Stud, then tell me.",
+    ("command", "Run `sudo example-tool --check` in Terminal on Stud, then tell me.",
      ["Done", "Not now"]),
     # --- Passwords ---
     ("password", "The saved Login was refused at the sign-in page.",
@@ -101,7 +101,7 @@ REFUSED = [
      ["Prepare and test the trace patch offline", "Hold for final review"]),
     ("nothing live", "Nobody has checked the senders page yet.",
      ["Yes: Op does the read-only senders check", "No: leave it alone"]),
-    ("nothing live", "The child card needs release before the read-only scope check.",
+    ("nothing live", "The scope check waits on the child card.",
      ["Yes — release it for the read-only scope check", "Hold until the board owner decides"]),
     ("not gated", "The daily check flagged noise; most of it is the checker itself.",
      ["Yes, open the PR", "No, ignore it"]),
@@ -210,9 +210,11 @@ def test_a_gated_step_is_never_read_as_changing_nothing():
         assert ask_repeat.not_his_job("Next step?", [first, "Not now"]) is None, first
 
 
-def test_question_numbers_and_card_ids_do_not_trip_it():
+def test_question_numbers_and_card_ids_are_not_read_as_words():
+    # A card id is hex: t_deadbeef has no meaning; a question number names an earlier ask, not this one.
     assert ask_repeat.not_his_job("After P684 and P691 on t_abc12345: which Login should the read use?",
                                   ["The personal one", "The work one"]) is None
+    assert ask_repeat._REFS.sub("", "P684 on t_abc12345 asks") == " on  asks"
 
 
 def test_empty_and_odd_input_is_no_hit():
@@ -222,7 +224,65 @@ def test_empty_and_odd_input_is_no_hit():
 
 
 def test_the_does_not_approve_note_is_not_part_of_the_question():
-    which = "Which saved Login should the read-only check use?"
+    # Without the note taken out, "approve" in it would read as a gated approval and let these through.
     for note in ("(this tap does not approve) ", "Wants your approval (this tap does not approve): "):
-        assert ask_repeat.not_his_job(note + which, ["The personal one", "The work one"]) is None
         assert ask_repeat.not_his_job(note + "The report is on the card.", ["Got it", "Review later"])[0] == "not a question"
+        assert ask_repeat.not_his_job(note + "The read needs a session.", ["I'll sign in on Stud Chrome", "Park"])[0] == "sign-in"
+
+
+# ---- Real approvals that must always reach him (Grok's adversarial review, 2026-12-07) ----
+# Each one tripped a pattern in the first build. Anything that names a gated action now goes through,
+# and the patterns themselves were narrowed.
+NEVER_REFUSED = [
+    ("Delete the 7 GB rebuildable set, or keep it in quarantine?", ["OK - delete the 7 GB set", "Not now"]),
+    ("Delete the 7 GB rebuildable set, or keep it in quarantine? Reply when done.", ["Delete the 7 GB set", "Keep in quarantine"]),
+    ("Only you can do the merge. Squash-merge PR 12 at head abc1234?", ["Yes, squash-merge at abc1234", "No, hold the merge"]),
+    ("Please restart Stud with an authenticated restart?", ["Yes, authrestart", "No, leave it up"]),
+    ("Should I send the code to the client today?", ["Yes, send it", "No"]),
+    ("Read the code and approve the deploy?", ["Yes, deploy", "No, hold the deploy"]),
+    ("PR 12 is reviewed and CI is green. Squash-merge?", ["The code is ready, merge it", "No, hold the merge"]),
+    ("Squash-merge PR 12 at head abc1234? The hook runs sudo systemctl restart app.",
+     ["Yes, squash-merge at abc1234", "No, hold the merge"]),
+    ("Do not use Hermes Desktop for this. Squash-merge PR 12 at head abc1234?",
+     ["Yes, squash-merge at abc1234", "No, hold the merge"]),
+    ("Change control is off tonight. Approve the production deploy?", ["Yes, deploy", "No, hold"]),
+    ("Book the hotel for the trip?", ["Book it through cobrowse", "Not now"]),
+    ("Sign in the party, then charge the incidentals?", ["Yes, charge them", "Hold"]),
+    ("The guest paid the deposit in cash.", ["I will log in the payment and send it", "Hold"]),
+    ("Rotate the production security key?", ["Approve the security key rotation", "Hold"]),
+    ("The client is waiting on the invoice.", ["I'll attach the PDF and send it", "Hold"]),
+    ("The vendor invoice is due.", ["I'll clear the invoice and pay", "Hold"]),
+    ("How did it go with the supplier? Approve the $2400 purchase?", ["Yes, approve the purchase", "No, hold"]),
+    ("You said you'll approve it if CI is green and reply in the thread. Squash-merge PR 12?",
+     ["Yes, squash-merge at abc1234", "No, hold the merge"]),
+    ("Squash-merge PR 12 at head abc1234?", ["I finished the review, merge", "I haven't finished, hold"]),
+    ("The old Login is obsolete. Which saved Login should the read use?", ["The personal one", "The work one"]),
+    ("CI is green and the review is clean.", ["Yes, open the PR and merge it", "No, hold the merge"]),
+    ("The vendor invoice for $2400 is due.", ["Check the invoice and wire the money", "Not now"]),
+    # and look-alikes of the step patterns with nothing gated in them
+    ("How did it go with the supplier? Which one should Hank use next?", ["The first supplier", "The second supplier"]),
+    ("Change control is off tonight. Which window suits the maintenance?", ["Wednesday", "Thursday"]),
+    ("The agency code on the Login is missing.", ["I'll type the Agency Code in Other now", "Stop"]),
+    ("Which test should run first?", ["I'll paste the test plan myself", "Use the default order"]),
+    ("The release is staged.", ["Release it now", "Hold"]),
+    ("The child card needs release before the read-only scope check.", ["Yes — release it for the check", "Hold"]),
+    ("Please restart the gateway now?", ["Yes, restart it", "Not now"]),
+    ("The new build is ready for Maxi.", ["Install it on Maxi", "Hold"]),
+]
+
+
+@pytest.mark.parametrize("text,choices", NEVER_REFUSED, ids=[t[:40] for t, _ in NEVER_REFUSED])
+def test_a_gated_approval_or_a_real_question_is_never_refused(text, choices):
+    assert ask_repeat.not_his_job(text, choices) is None
+    assert ask_repeat.not_his_job(text, choices, "chat", "op") is None
+
+
+def test_op_screen_consent_in_its_own_chat_reaches_him_however_it_is_worded():
+    for text in ("On Stud, open your Chrome for one tab.", "Op needs the screen once to open one tab in your Chrome on Stud."):
+        assert ask_repeat.not_his_job(text, ["Now", "When Stud is quiet", "No"], "chat", "op") is None
+        assert ask_repeat.not_his_job(text, ["Now", "When Stud is quiet", "No"], "worker", "op") is not None
+
+
+def test_a_site_sending_a_code_is_not_a_gated_send():
+    assert ask_repeat.not_his_job("Password accepted. The site sent a text code to the phone.",
+                                  ["I'll enter the SMS code on the open tab", "Park"])[0] == "code"
