@@ -18,6 +18,7 @@ is a separate change, decided by Rand on the report's numbers.
 No I/O here: all are pure functions of the text, so the board job and the tool share them."""
 from __future__ import annotations
 
+import json
 import re
 from typing import Optional
 
@@ -45,27 +46,50 @@ def words(text: str) -> set[str]:
     return out
 
 
-# What a question is about when one card covers several things: the first item number (#349), SKU (ROI-349)
-# or long listing, offer or order id it names. ``words`` drops these (a word with two digits reads as a
-# one-time code), so on their own a question about #349 and the answered one about #342 can read the same
-# (junkie, t_5311d38b, 2026-12-08). Two questions are about different things only when each names one and
-# they differ: a token in only one of them (an error code, a date, a timestamp) never makes a repeat new.
-# One-time codes are short and are not subjects. An amount is not a subject, but a choice at one amount is
-# not the answer he gave at another.
-_SUBJECT = re.compile(r"#\s?\d{2,}\b|\b[A-Z]{2,5}-\d{3,}\b|(?<![$€£\d.,])\b\d{9,}\b")
+# What a question is about when one card covers several things: the item it decides, named the way cards name
+# items: "#349", "SKU ROI-349", "item 349", "asset #349", or a listing, offer or order id. ``words`` drops
+# these (a word with two digits reads as a one-time code), so on their own a question about #349 and the
+# answered one about #342 can read the same (junkie, t_5311d38b, 2026-12-08). Only these markers count, so a
+# code, a date, a year or an error number is never a subject. The choices say which item is decided, so
+# they are read first. Two questions are about different items only when each names one and they differ.
+# An amount is not a subject, but a choice at one amount is not the answer he gave at another.
+_ITEM = re.compile(r"#\s?(\d{2,})\b|\b(?:sku|item|asset|lot)\s*(?:#|no\.?|:)?\s*(?:[a-z]{1,6}-)?(\d{2,})\b", re.I)
+_ID = re.compile(r"\b(?:offer|listing|order|itm)\s*(?:id)?\s*(?:#|no\.?|:)?\s*(\d{6,})\b", re.I)
 _AMOUNT = re.compile(r"[$€£]\s?(\d[\d,]*(?:\.\d+)?)")
 
 
-def subject(text: str) -> Optional[str]:
-    """The first item number, SKU or long id a question or choice names, normalised; None if none."""
-    hit = _SUBJECT.search(_REFS.sub("", str(text or "")))
-    return re.sub(r"[\s#]", "", hit.group(0)).lower() if hit else None
+def _first_mark(text: str) -> Optional[str]:
+    text = _REFS.sub("", str(text or ""))
+    hits = [(hit.start(), "item " + (hit.group(1) or hit.group(2))) for hit in _ITEM.finditer(text)]
+    hits += [(hit.start(), "id " + hit.group(1)) for hit in _ID.finditer(text)]
+    return min(hits)[1] if hits else None
+
+
+def _as_list(choices) -> list:
+    if isinstance(choices, str):
+        try:
+            choices = json.loads(choices)
+        except ValueError:
+            return [choices]
+    return [str(choice) for choice in choices] if isinstance(choices, (list, tuple)) else []
+
+
+def subject(text: str, choices=None) -> Optional[str]:
+    """The item a question decides: the first item or id its choices name, else the first one its text
+    names; None when it names none."""
+    for choice in _as_list(choices):
+        mark = _first_mark(choice)
+        if mark:
+            return mark
+    return _first_mark(text)
 
 
 def amounts(text: str) -> set[str]:
     """The amounts of money a choice or an answer names, as numbers ($80 and $80.00 are the same)."""
     out = set()
     for raw in _AMOUNT.findall(str(text or "")):
+        if "." not in raw and re.fullmatch(r"\d+,\d{2}", raw):
+            raw = raw.replace(",", ".")  # 12,50 written the European way
         try:
             out.add(f"{float(raw.replace(',', '')):.2f}")
         except ValueError:
@@ -74,7 +98,9 @@ def amounts(text: str) -> set[str]:
 
 
 def _differ(one: Optional[str], other: Optional[str]) -> bool:
-    return bool(one and other and one != other)
+    """True only when both name an item, or both an id, and they differ: an item number and an offer id
+    cannot be told apart, so they never make a question new."""
+    return bool(one and other and one.split()[0] == other.split()[0] and one != other)
 
 
 def repeat_of(text: str, choices: list, history: list[dict]):
@@ -85,11 +111,11 @@ def repeat_of(text: str, choices: list, history: list[dict]):
     not the earlier question's is about something else, so it is not a repeat of that one, however alike
     the rest reads. A choice about another item, or at an amount his answer did not name, is not his answer."""
     asked = words(text)
-    about = subject(text)
+    about = subject(text, choices)
     rows = sorted((row for row in history if row.get("status") in ANSWERED and row.get("answer")),
                   key=lambda row: row.get("created_at") or 0, reverse=True)
     for row in rows:
-        if _differ(about, subject(row.get("text"))):
+        if _differ(about, subject(row.get("text"), row.get("choices"))):
             continue
         said = words(str(row["answer"]))
         if len(said) >= 2:

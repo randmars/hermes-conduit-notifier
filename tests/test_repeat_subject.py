@@ -74,18 +74,47 @@ def test_a_token_in_only_one_question_never_makes_a_repeat_new():
     earlier = {"id": "P40", "status": "answered", "created_at": 1,
                "text": "The filing for the vendor is late. E-file now or hold?",
                "choices": '["OK - e-file now", "Hold - do not file yet"]', "answer": "Hold - do not file yet"}
-    for token in ("HTTP-404", "FY-2026", "Dec-08", "sha-256", "1733680000", "5551234567", "$100000000"):
+    for token in ("HTTP-404", "FY-2026", "Dec-08", "sha-256", "SKU-less 1733680000", "5551234567", "$100000000"):
         hit = ask_repeat.repeat_of(f"The filing for the vendor is late ({token}). E-file now or hold?",
                                    ["OK - e-file now", "Hold - do not file yet"], [earlier])
         assert hit is not None, token
 
 
-def test_one_time_codes_are_not_subjects():
+def test_only_item_markers_are_subjects():
     assert ask_repeat.subject("Fresh code M5P2 or 482913 after the tap") is None
-    assert ask_repeat.subject("Junkie · t_aaaa1111: #349 (SKU ROI-349, offer 222222222011) at $64.99") == "349"
-    assert ask_repeat.subject("asset (SKU ROI-339, offer 111111111011)") == "roi-339"
-    assert ask_repeat.subject("offer 222222222011 only") == "222222222011"
-    assert ask_repeat.amounts("at $1,064.99 or €12 or $80") == {"1064.99", "12.00", "80.00"}
+    for text in ("FY-2026", "HTTP-404", "at 1733680000", "call 5551234567", "$ 100000000", "Still the ROI-342 kit"):
+        assert ask_repeat.subject(text) is None, text
+    assert ask_repeat.subject("Junkie · t_aaaa1111: #349 (SKU ROI-349, offer 222222222011) at $64.99") == "item 349"
+    assert ask_repeat.subject("final draft (SKU ROI-342)") == ask_repeat.subject("the #342 kit") == "item 342"
+    assert ask_repeat.subject("asset (offer 111111111011)") == "id 111111111011"
+    assert ask_repeat.subject("text names #342", ["Hold #349", "Publish"]) == "item 349"  # the choices decide
+    assert ask_repeat.subject("text", '["Hold #349", "Publish"]') == "item 349"  # stored as JSON
+    assert ask_repeat.amounts("at $1,064.99 or €12 or $80 or €12,50") == {"1064.99", "12.00", "80.00", "12.50"}
+
+
+def test_tokens_that_differ_on_both_sides_never_make_a_repeat_new():
+    for one, two in (("FY-2026", "FY-2027"), ("HTTP-404", "HTTP-500"), ("1733680000", "1733766400")):
+        earlier = {"id": "P41", "status": "answered", "created_at": 1,
+                   "text": f"The filing for the vendor is late ({one}). E-file now or hold?",
+                   "answer": "Hold - do not file yet"}
+        assert ask_repeat.repeat_of(f"The filing for the vendor is late ({two}). E-file now or hold?",
+                                    ["OK - e-file now", "Hold - do not file yet"], [earlier]) is not None, one
+
+
+def test_the_same_item_under_its_sku_is_still_a_repeat():
+    hit = ask_repeat.repeat_of("Still the SKU ROI-342 kit: publish now?", ["Publish eBay draft at $79.99 as written", "Hold"],
+                               [FIRST])
+    assert hit == (FIRST, "answer")
+    assert ask_repeat.repeat_of("Still the ROI-342 kit: publish now?", ["Publish eBay draft at $79.99 as written", "Hold"],
+                                [FIRST]) == (FIRST, "answer")
+
+
+def test_a_new_item_named_after_the_previous_one_is_new():
+    earlier = dict(FIRST, text="#342 collector kit. eBay draft $79.99 UNPUBLISHED (fits $237 room). No sold comps. "
+                               "Est. net ~$55. Recommend hold or lower ask ~$55-65, not $79.99.")
+    assert ask_repeat.repeat_of("After #342: #349 collector kit. eBay draft $64.99 UNPUBLISHED (fits $237 room). No sold "
+                                "comps. Est. net ~$38. Recommend hold or lower ask ~$55-65, not $64.99.",
+                                ["Hold #349 (recommended)", "Publish eBay draft at $64.99 as written"], [earlier]) is None
 
 
 def test_the_same_amount_written_two_ways_is_his_answer():
