@@ -76,6 +76,20 @@ def _item_number(digits: str) -> Optional[str]:
     return number
 
 
+def _singular(word):
+    """The word and its possible singular forms: "rows" -> row, "boxes" -> box, "policies" -> policy.
+
+    Only a real plural ending is cut, so "vs" and "press" are not read as "v" and "pres"."""
+    forms = {word}
+    if word.endswith("ies") and len(word) > 4:
+        forms.add(word[:-3] + "y")
+    elif word.endswith("es") and len(word) > 3:
+        forms.update({word[:-2], word[:-1]})
+    elif word.endswith("s") and not word.endswith("ss") and len(word) > 3:
+        forms.add(word[:-1])
+    return forms
+
+
 def _found(text: str) -> list:
     """(position, item number) for every item a question, choice or answer names, in order."""
     text = _REFS.sub("", str(text or ""))
@@ -89,7 +103,7 @@ def _found(text: str) -> list:
         tail = before[-40:].lower()
         label = re.search(r"([a-z]+)[\s:(\[\-'\"]*$", tail)
         word = label.group(1) if label else ""
-        if word and (word in _NOT_ITEM_WORD or word.rstrip("s") in _NOT_ITEM_WORD or word.rstrip("es") in _NOT_ITEM_WORD
+        if word and (_singular(word) & _NOT_ITEM_WORD
                      or re.search(r"\bline[\s\-]*items?[\s:(\[\-'\"]*$", tail)):
             continue
         found.append((hit.start(), hit.group(1)))

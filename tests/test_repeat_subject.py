@@ -275,3 +275,12 @@ def test_a_label_behind_punctuation_still_marks_a_non_item():
 def test_a_label_in_the_sentence_before_does_not_hide_an_item():
     assert ask_repeat.items("Hold the room. #349 collector kit") == {"349"}
     assert ask_repeat.items("Check the order; #349 next") == {"349"}
+
+
+def test_a_word_ending_in_s_is_not_cut_to_a_label():
+    # "vs" is not "v", and "press" is not "pres": the number after them stays an item.
+    from ask_repeat import _singular, _NOT_ITEM_WORD
+    assert not (_singular("vs") & _NOT_ITEM_WORD)
+    assert not (_singular("press") & _NOT_ITEM_WORD)
+    assert _singular("policies") & _NOT_ITEM_WORD
+    assert _singular("boxes") & _NOT_ITEM_WORD
