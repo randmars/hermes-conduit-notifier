@@ -164,7 +164,7 @@ def test_a_new_offer_id_in_the_choice_does_not_hide_the_item():
 
 
 def test_item_number_written_out_is_an_item():
-    for text in ("item number 349", "asset number 339", "lot number 12", "items 349", "item no. 349", "item #349"):
+    for text in ("item number 349", "asset number 339", "lot number 120", "items 349", "item no. 349", "item #349"):
         assert ask_repeat.items(text), text
     assert ask_repeat.repeat_of(
         "item number 349 collector kit. eBay draft $64.99 UNPUBLISHED (fits $237 room). "
@@ -177,7 +177,7 @@ def test_a_huge_amount_never_raises():
 
 
 def test_item_number_with_a_hash_is_an_item():
-    for text in ("item number #349", "asset number #339", "lot number #12", "SKU number #349", "item no #349"):
+    for text in ("item number #349", "asset number #339", "lot number #120", "SKU number #349", "item no #349"):
         assert ask_repeat.items(text), text
     assert ask_repeat.repeat_of(
         "item number #349 collector kit. eBay draft $64.99 UNPUBLISHED (fits $237 room). "
@@ -192,18 +192,31 @@ def test_a_new_item_named_only_in_the_text_is_new():
         ["Hold (recommended)", "Publish eBay draft at $64.99 as written"], [FIRST]) is None
 
 
-def test_another_pull_request_or_invoice_is_another_question():
-    # Rand's rule is "never the same one twice": a question about another numbered thing is a new one.
-    earlier = {"id": "P43", "status": "answered", "created_at": 1,
-               "text": "The filing for the vendor is late (pull request #353). E-file now or hold?",
-               "choices": '["OK - e-file now", "Hold - do not file yet"]', "answer": "Hold - do not file yet"}
-    assert ask_repeat.repeat_of("The filing for the vendor is late (pull request #360). E-file now or hold?",
-                                ["OK - e-file now", "Hold - do not file yet"], [earlier]) is None
-    assert ask_repeat.repeat_of(earlier["text"], ["OK - e-file now", "Hold - do not file yet"], [earlier]) is not None
+def test_line_items_codes_and_pull_requests_are_not_items():
+    for text in ("See line item 12.", "item 16", "items 12", "a lot 12", "pull request #353", "#482913",
+                 "OTP-482913", "item #12-34567-89012", "SKU #12-34567-89012", "asset #13-99999-11111"):
+        assert ask_repeat.items(text) == set(), text
+    earlier = {"id": "P21", "status": "answered", "created_at": 1,
+               "text": "File the late form from the company to the vendor for Box 1 (paid in January; form on file). "
+                       "E-file through the service and deliver the recipient copy. Due last month; a small late "
+                       "penalty may apply.",
+               "choices": ["OK - e-file and deliver now", "Hold - do not file yet"], "answer": "Hold - do not file yet"}
+    assert ask_repeat.repeat_of(earlier["text"] + " See line item 12.", ["OK - try e-file now", "Hold - do not file yet"],
+                                [earlier]) is not None
+    hit = ask_repeat.repeat_of("asset #339 only (SKU ROI-339, item #13-99999-11111): final UNPUBLISHED draft is $89.99.",
+                               ["Yes - publish ROI-339 offer #13-99999-11111 at $89.99 now", "No - keep ROI-339 unpublished"],
+                               [SECOND])
+    assert hit is not None and hit[0] is SECOND
+
+
+def test_choices_given_as_a_json_string_are_read_whole():
+    assert ask_repeat.repeat_of("Still the #342 kit: publish now?", '["Publish eBay draft at $79.99 as written", "Hold"]',
+                                [FIRST]) == (FIRST, "answer")
 
 
 def test_odd_created_at_values_never_raise():
-    rows = [dict(FIRST, created_at="2026-12-08"), dict(SECOND, created_at=None), dict(FIRST, id="P12", created_at=3)]
+    rows = [dict(FIRST, created_at="2026-12-08"), dict(SECOND, created_at=None), dict(FIRST, id="P12", created_at=3),
+            dict(FIRST, id="P13", created_at=10 ** 400)]
     assert ask_repeat.repeat_of(THIRD_TEXT, THIRD_CHOICES, rows) is None
 
 
