@@ -260,3 +260,18 @@ def test_line_items_and_plurals_after_a_hash_are_not_items():
                                 ["Publish eBay draft at $79.99 as written", "Hold"], [FIRST]) == (FIRST, "answer")
     assert ask_repeat.repeat_of(FIRST["text"], ["Publish eBay draft at $79.99 as written", "Hold line-item 120"],
                                 [FIRST]) == (FIRST, "answer")
+
+
+def test_a_label_behind_punctuation_still_marks_a_non_item():
+    for text in ("See line item (#1040).", "Form: #1040", "Order: #1234", "error (#500)", "PR: #353", "schedule #1040",
+                 "case #1234", "account #12345", "CASE-1234", "REF-12345", "TICKET-360", "line  item #1040", "boxes #1040"):
+        assert ask_repeat.items(text) == set(), text
+    for text in ("item numbers #349", "item #: 349", "Hold #349", "(#349)", "asset #339"):
+        assert ask_repeat.items(text), text
+    assert ask_repeat.repeat_of("See line item (#1040). Still the #342 kit: publish now?",
+                                ["Publish eBay draft at $79.99 as written", "Hold"], [FIRST]) == (FIRST, "answer")
+
+
+def test_a_label_in_the_sentence_before_does_not_hide_an_item():
+    assert ask_repeat.items("Hold the room. #349 collector kit") == {"349"}
+    assert ask_repeat.items("Check the order; #349 next") == {"349"}
