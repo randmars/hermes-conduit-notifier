@@ -54,7 +54,7 @@ def words(text: str) -> set[str]:
 # the text only when no choice names one. Two questions are about different items only when each names
 # items and they share none. An amount is not a subject, but a choice at one amount is not the answer he
 # gave at another.
-_HASH = re.compile(r"#\s?(\d{2,})\b")
+_HASH = re.compile(r"#\s?(\d{2,})\b(?!-\d)")  # not an id written in groups, like #12-34567-89012
 _NAMED = re.compile(r"\b(?:sku|item|asset|lot)s?\s*(?:(?:number|num\.?|nbr\.?|no\.?)\s*#?|#|:)?\s*(?:[a-z]{1,12}-)?(\d{2,})\b",
                     re.I)
 _SKU = re.compile(r"\b(?!(?:HTTPS?|ERR|ERROR|FY|CVE|RFC|ISO|PR|TLS|SHA|MD|UTF|UTC|GMT|GPT|TY|ID|PO|AES)-)[A-Z]{2,6}-(\d{3,})\b")
