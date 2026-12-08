@@ -1,4 +1,4 @@
-"""ask_repeat.would_refuse (report-only): an ask that should not reach Rand is sent back with what to do instead.
+"""ask_repeat.would_refuse (report-only): which asks it would send back, and with what to do instead. Nothing is refused by it: the tool only reports its answer.
 
 The cases are shapes, not text: each one is written here to match the form of asks that reached him
 in the week of 2026-12-01 (who the choices make act, what they acknowledge, what they ask leave
@@ -33,8 +33,6 @@ REFUSED = [
     # --- Passwords ---
     ("password", "The saved Login was refused at the sign-in page.",
      ["I'll type the password into the sign-in form myself", "Park it", "Deny"]),
-    ("password", "Update this Login in 1Password, then reply when done. Title: example.com (primary).",
-     ["Done — password updated on the primary", "Park until I fix it", "Drop this check"]),
     # --- Sign-ins handed to him ---
     ("sign-in", "The receipts page needs a signed-in session.",
      ["I'll sign in on Stud Chrome", "Park it"]),
@@ -220,6 +218,12 @@ def test_the_does_not_approve_note_is_not_part_of_the_question():
 # Each one tripped a pattern in the first build. Anything that names a gated action now goes through,
 # and the patterns themselves were narrowed.
 NEVER_REFUSED = [
+    # a credential change said either way round, and a re- verb (report-only review, 2026-12-08)
+    ("Update this Login in 1Password, then reply when done. Title: example.com (primary).",
+     ["Done — password updated on the primary", "Park until I fix it", "Drop this check"]),
+    ("Please resend the contract to the client.", ["Got it", "Review later"]),
+    ("The release is staged.", ["Redeploy it", "Not now"]),
+    ("The room hold lapsed.", ["Rebook it", "Not now"]),
     ("Delete the 7 GB rebuildable set, or keep it in quarantine?", ["OK - delete the 7 GB set", "Not now"]),
     ("Delete the 7 GB rebuildable set, or keep it in quarantine? Reply when done.", ["Delete the 7 GB set", "Keep in quarantine"]),
     ("Only you can do the merge. Squash-merge PR 12 at head abc1234?", ["Yes, squash-merge at abc1234", "No, hold the merge"]),
