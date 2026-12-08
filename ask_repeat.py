@@ -55,19 +55,20 @@ def words(text: str) -> set[str]:
 # items and they share none. An amount is not a subject, but a choice at one amount is not the answer he
 # gave at another.
 _HASH = re.compile(r"#\s?(\d{2,})\b(?!-\d)")  # not an id written in groups, like #12-34567-89012
-_NAMED = re.compile(r"\b(?:sku|item|asset|lot)s?\s*(?:(?:number|num\.?|nbr\.?|no\.?)\s*#?|#|:)?\s*(?:[a-z]{1,12}-)?(\d{2,})\b",
+_NAMED = re.compile(r"(?<!line )\b(?:sku|item|asset|lot)s?\s*(?:(?:number|num\.?|nbr\.?|no\.?)\s*#?|#|:)?\s*(?:[a-z]{1,12}-)?(\d{2,})\b(?!-\d)",
                     re.I)
 _SKU = re.compile(r"\b(?!(?:HTTPS?|ERR|ERROR|FY|CVE|RFC|ISO|PR|TLS|SHA|MD|UTF|UTC|GMT|GPT|TY|ID|PO|AES)-)[A-Z]{2,6}-(\d{3,})\b")
 # "#" after these is a status code, pull request, year, step or line, not an item.
 _NOT_ITEM_WORD = frozenset("http https pr prs fy error err code status issue issues ticket step steps option line page row "
-                           "rows cve pull rule section part version v".split())
+                           "rows cve pull request rule section part version v".split())
 _AMOUNT = re.compile(r"[$€£]\s?(\d[\d,]*(?:\.\d+)?)")
 
 
 def _item_number(digits: str) -> Optional[str]:
-    """An item number is 2-6 digits and not a year; a longer run is a listing, offer or order id."""
+    """An item number is 3-5 digits and not a year: a shorter one is a line or a box, a longer run is a
+    one-time code or a listing, offer or order id."""
     number = digits.lstrip("0") or "0"
-    if not 2 <= len(number) <= 6 or (len(number) == 4 and number[:2] in ("19", "20")):
+    if not 3 <= len(number) <= 5 or (len(number) == 4 and number[:2] in ("19", "20")):
         return None
     return number
 
@@ -118,7 +119,7 @@ def amounts(text: str) -> set[str]:
 def _when(value) -> float:
     try:
         return float(value or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
 
 
@@ -132,20 +133,19 @@ def repeat_of(text: str, choices: list, history: list[dict]):
     else None. ``history`` is that card's earlier questions, any order; only answered ones count.
 
     "Any number of questions, never the same one twice": a question that decides other items than the
-    earlier question did, or names an item the earlier question, its choices and his answer never named,
+    earlier question did, or decides an item the earlier question, its choices and his answer never named,
     is about something else, so it is not a repeat of that one, however alike the rest reads. A choice about another item, or at an amount his answer did not name, is not his answer."""
     asked = words(text)
     about = subject(text, choices)
-    named = items(" ".join([str(text or "")] + _as_list(choices)))
     rows = sorted((row for row in history if row.get("status") in ANSWERED and row.get("answer")),
                   key=lambda row: _when(row.get("created_at")), reverse=True)
     for row in rows:
         before = items(" ".join([str(row.get("text") or ""), " ".join(_as_list(row.get("choices"))), str(row["answer"])]))
-        if _differ(about, subject(row.get("text"), row.get("choices"))) or named - before:
+        if _differ(about, subject(row.get("text"), row.get("choices"))) or about - before:
             continue
         said = words(str(row["answer"]))
         if len(said) >= 2:
-            for choice in choices or []:
+            for choice in _as_list(choices):
                 if amounts(str(choice)) - amounts(str(row["answer"])) or _differ(items(choice), items(row["answer"])):
                     continue
                 offer = words(str(choice))
