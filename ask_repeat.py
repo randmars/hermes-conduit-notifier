@@ -102,9 +102,9 @@ _SOON = r"(?:\s+\w+){0,2}?\s+"                                                  
 # (kind, pattern over the question, pattern over one choice), most specific kind first.
 _STEPS = (
     ("code",
-     re.compile(r"\b(enter|type|relay|paste|read|send)\w*\b[^.?!]{0,50}\b" + _OTC + r"\b|\b(sms|text|email)\b"
+     re.compile(r"\b(enter|type|relay|paste|send)\b[^.?!]{0,50}\b" + _OTC + r"\b|\b(sms|text|email)\b"
                 r"[^.?!]{0,30}\b(code|otp)\b[^.?!]{0,60}\b(you|your phone|rand)\b", re.I),
-     re.compile(r"\b(clear|complete|finish|do|approve|pass|handle)\w*\b[^.?!]{0,40}\b(mfa|2fa|2-step|two[- ]step|"
+     re.compile(_ME + _SOON + r"(clear|complete|finish|pass|handle)\w*\b[^.?!]{0,40}\b(mfa|2fa|2-step|two[- ]step|"
                 r"two[- ]factor|2sv|otp|sms)\b|\b(type|enter|paste|read|relay|give|do|get|grab)\w*\b[^.?!]{0,30}\b" + _OTC + r"\b|"
                 r"\byou\s+(type|enter)\b|" + _ME + _SOON + r"(open|click|tap|follow)\b[^.?!]{0,40}\blink\b|"
                 r"" + _ME + _SOON + r"finish\b[^.?!]{0,30}\boauth\b", re.I)),
@@ -133,16 +133,14 @@ _STEPS = (
                 r"\b(you|rand)\b[^.?!]{0,20}\b(must|need to|has to|should)\s+(type|enter|update|fix|set)\b[^.?!]{0,40}"
                 r"\bpassword\b", re.I),
      re.compile(_ME + _SOON + r"(update|fix|change|set|correct|sort|type|enter)\w*\b[^.?!]{0,40}\b(password|credentials?)\b|"
-                r"\byou\s+update\b[^.?!]{0,30}\blogin\b|\bi\s+(fixed|updated|changed|corrected)\b[^.?!]{0,40}"
+                r"\byou\s+update\b[^.?!]{0,30}\b(password|1password)\b|\bi\s+(fixed|updated|changed|corrected)\b[^.?!]{0,40}"
                 r"\b(password|credentials?)\b|\bpassword updated\b", re.I)),
     ("sign-in",
      re.compile(r"\bsign in yourself\b|\b(you|rand)\s+(must|need to|have to|has to|should)\s+(sign|log)[ -]in\b|"
-                r"\bneeds?\s+(you|rand)\s+to\s+(sign|log)[ -]in\b|(?:^|[.!?:]\s+)(sign|log)[ -]?(in to|into|in at|in on)\b"
-                r"[^.?!]{0,80}(,| and | then | or )", re.I),
+                r"\bneeds?\s+(you|rand)\s+to\s+(sign|log)[ -]in\b", re.I),
      re.compile(_ME + _SOON + r"(sign|log)[ -]in\b(?!\s+(the|a|an)\s)|^\W*signed in\b|^\W*sign in (to|at|on)\b", re.I)),
     ("his hands",
-     re.compile(r"\bunlock it\b[^.?!]{0,40}\b(then|and) (tell|reply|let)\b|\b(please )?(click|tap|press) allow\b|"
-                r"\bneeds? one phone tap\b", re.I),
+     re.compile(r"\bunlock it\b[^.?!]{0,40}\b(then|and) (tell|reply|let)\b|\b(please )?(click|tap|press) allow\b", re.I),
      re.compile(r"\b(complete|finish|use|do)\w*\b[^.?!]{0,30}\b(passkey|touch ?id|face ?id)\b|"
                 r"^\W*unlocked\b|" + _ME + _SOON + r"(finish )?unlock\b|" + _ME + _SOON + r"(click|tap|press)\s+(allow|it)\b|"
                 r"\bi\s+(saw it and )?clicked\s+allow\b", re.I)),
@@ -160,7 +158,7 @@ _STEPS = (
                 r"\bi(?:['’]ll| will)\s+clear\s+(it|them|(the )?(site )?cache)\b|"
                 r"\bi\s+(already\s+)?(clicked|cleared)\b|\bi\s+(finished|did|completed)\b[^.?!]{0,40}\b(retest|test|"
                 r"check|checklist)\b|" + _ME + _SOON + r"(do|run)\s+(it|this|that)\s+now\b[^.?!]{0,20}\b(report|reply)\b|"
-                r"\bi\s+mint\b|\byou\s+(open|click|check|run|go to)\b|\bowner-attended\b|"
+                r"\bi\s+mint\b|\bowner-attended\b|"
                 r"^\W*(emptied|cleared|pasted|entered|clicked|enrolled)\b|"
                 r"^\W*done\s*[—–:,-]+\s*(i\s+)?(\w+\s+){0,3}?(updated|cleared|ran|picked|clicked|pasted|entered|enrolled|"
                 r"opened|installed|reattached)\b", re.I)),
@@ -220,10 +218,10 @@ _STATUS = ("Not sent: this is a status note, not a question. Nothing in it is fo
 
 # ---- A hands-only chore: no question about tracking it (2026-12-07) ----
 _CHORE = re.compile(r"\bphysical (install|work|step)\b[^?!]{0,80}\b(only you|i can['’]t)\b[^?!]{0,80}\bhow should\b|"
-                    r"\bwhat should i do with your (home )?task\b", re.I)
+                    r"\bwhat should i do with your home task\b", re.I)
 _CHORE_PICK = re.compile(r"\bi haven['’]t finished\b|\bi['’]m dropping it\b|\bkeep it on my list\b|"
                          r"\bi['’]ll do the \w+ myself\b|^\W*(still to do|mark it done|already done|still pending)\b|"
-                         r"\bleave (it )?open for me\b|^\W*done:\s", re.I)
+                         r"\bleave (it )?open for me\b", re.I)
 _CHORE_ROUTE = ("Not sent: a chore only Rand's hands can do gets no question (2026-12-07). Do not ask how to track "
                 "it, whether to keep it open, or whether it is done. Reassign this card to `rand` with one comment "
                 "saying what the chore is and what done looks like, and end your run. If a later software step "
@@ -262,9 +260,10 @@ _GATED_ACTION = re.compile(
     r"\brestart\w*|"
     r"(?<!physical )\b(re)?install\w*|\bmint\w*|"
     # a credential change: a change verb next to a credential word ("enable 2FA", "a new API key", "rotate the token")
-    r"\b(enabl|disabl|add|remov|chang|updat|reset|rotat|creat|issu|revok|delet|regenerat|new|switch)\w*\b[^.?!]{0,25}"
+    r"\b(enabl|disabl|add|remov|chang|updat|reset|rotat|creat|issu|revok|delet|regenerat|new|switch|turn(ing|s|ed)? (on|off)|"
+    r"set(ting)? up|enrol\w*|choos|pick|use)\w*\b[^.?!]{0,25}"
     r"\b(2fa|mfa|totp|2-step|two[- ]step|two[- ]factor|authenticator|passkeys?|api[- ]keys?|keys?|tokens?|credentials?|"
-    r"passwords?|secrets?)\b|"                                  # "a physical install" is a chore
+    r"passwords?|secrets?)\b|\bproduction\b|\bprod\b|\bwrit\w*\b[^.?!]{0,20}\b(live|database|db|registry)\b|"                                  # "a physical install" is a chore
     r"\breleas\w*|"
     r"\bcredential change|\bpassword reset|\breset\w* (the |his |a |that )?password|\b(change|update)\w* (the |his )?2fa",
     re.I)
@@ -273,7 +272,8 @@ _APPROVE = re.compile(r"\bapprov\w*", re.I)                     # a choice that 
 
 
 # The note some askers put in front of a question; it is not part of what is asked.
-_DISCLAIM = re.compile(r"(?:wants your approval\s*)?\(?\s*this tap does not approve[^):]*\)?:?\s*", re.I)
+_DISCLAIM = re.compile(r"(?:wants your approval\s*)?\(\s*this tap does not approve\s*\):?\s*|"
+                       r"^\s*wants your approval \(this tap does not approve\):\s*", re.I)
 
 
 def _gated(part: str) -> bool:
@@ -299,10 +299,20 @@ def _his_step(choice: str):
     return None
 
 
+# A step kind needs an access or device word somewhere in the ask: "Please turn on the comments" or
+# "You open with the joke" are not steps (fourth review, 2026-12-07).
+_ACCESS = re.compile(r"\b(sign[- ]?in|log[- ]?in|login|logins|password|passkey|1password|captcha|h?captcha|recaptcha|cloudflare|"
+                     r"verif\w*|code|otp|2fa|mfa|2sv|sms|text message|control|screen|stud|maxi|mac|chrome|safari|browser|tab|"
+                     r"terminal|command|sudo|device|phone|iphone|ipad|unlock\w*|touch ?id|face ?id|cable|drive|hd\d+|usb|"
+                     r"power(ed)? (on|off)|plug(ged)? in|unplug\w*|signed in|portal|vault|desktop|allow prompt|permission|keychain|mirroring)\b", re.I)
+
+
 def _handed_over(text: str, picks: list[str], skip: frozenset):
     """The kind of step this ask hands him, or None. The question may say so outright. Otherwise the
     choices decide: the first one (the recommended one) has him do it, or every choice that is not a
     park or a decline does. One "I'll do it myself" among real alternatives is his to pick."""
+    if not _ACCESS.search(" ".join([text] + picks)):
+        return None
     for kind, question, _pick in _STEPS:
         if kind not in skip and question.search(text):
             return kind
