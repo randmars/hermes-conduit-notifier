@@ -55,13 +55,13 @@ def words(text: str) -> set[str]:
 # items and they share none. An amount is not a subject, but a choice at one amount is not the answer he
 # gave at another.
 _HASH = re.compile(r"#\s?(\d{2,})\b(?!-\d)")  # not an id written in groups, like #12-34567-89012
-_NAMED = re.compile(r"(?<!line )\b(?:sku|item|asset|lot)s?\s*(?:(?:number|num\.?|nbr\.?|no\.?)\s*[#:]?|#|:)?\s*(?:[a-z]{1,12}-)?(\d{2,})\b(?!-\d)",
+_NAMED = re.compile(r"(?<!line )(?<!line-)\b(?:sku|item|asset|lot)s?\s*(?:(?:number|num\.?|nbr\.?|no\.?)\s*[#:]?|#|:)?\s*(?:[a-z]{1,12}-)?(\d{2,})\b(?!-\d)",
                     re.I)
 _SKU = re.compile(r"\b(?!(?:HTTPS?|ERR|ERROR|FY|CVE|RFC|ISO|PR|TLS|SHA|MD|UTF|UTC|GMT|GPT|TY|ID|PO|AES|IRS|PIN|OTP|SMS|MFA|"
                   r"TOTP|CODE|FORM|INV|ORDER|BOX)-)[A-Z]{2,6}-(\d{3,})\b(?!-\d)")
 # "#" after these is a status code, pull request, year, step or line, not an item.
 _NOT_ITEM_WORD = frozenset("http https pr prs fy error err code status issue issues ticket step steps option line page row "
-                           "rows cve pull request rule section part version v form invoice inv number no box".split())
+                           "rows cve pull request rule section part version v form invoice inv number no box order".split())
 _AMOUNT = re.compile(r"[$€£]\s?(\d[\d,]*(?:\.\d+)?)")
 
 
@@ -81,7 +81,9 @@ def _found(text: str) -> list:
     for hit in _HASH.finditer(text):
         before = text[:hit.start()]
         word = re.search(r"(\w+)\s*$", before)
-        if (before and (before[-1].isalnum() or before[-1] in "#_")) or (word and word.group(1).lower() in _NOT_ITEM_WORD):
+        word = word.group(1).lower() if word else ""
+        if (before and (before[-1].isalnum() or before[-1] in "#_")) or word in _NOT_ITEM_WORD \
+                or word.rstrip("s") in _NOT_ITEM_WORD or re.search(r"\bline[- ]?items?\s*$", before, re.I):
             continue
         found.append((hit.start(), hit.group(1)))
     found += [(hit.start(), hit.group(1)) for hit in _NAMED.finditer(text)]

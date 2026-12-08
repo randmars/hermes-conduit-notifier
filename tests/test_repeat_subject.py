@@ -250,3 +250,13 @@ def test_an_id_written_in_groups_is_not_an_item():
                                ["Yes - publish ROI-339 offer #13-99999-11111 at $89.99 now", "No - keep ROI-339 unpublished"],
                                [SECOND])
     assert hit is not None and hit[0] is SECOND
+
+
+def test_line_items_and_plurals_after_a_hash_are_not_items():
+    for text in ("See line item #1040.", "line-item 120", "line items #120", "forms #1040", "pull requests #353",
+                 "errors #500", "tickets #360", "invoices #1234", "order #1234"):
+        assert ask_repeat.items(text) == set(), text
+    assert ask_repeat.repeat_of("See line item #1040. Still the #342 kit: publish now?",
+                                ["Publish eBay draft at $79.99 as written", "Hold"], [FIRST]) == (FIRST, "answer")
+    assert ask_repeat.repeat_of(FIRST["text"], ["Publish eBay draft at $79.99 as written", "Hold line-item 120"],
+                                [FIRST]) == (FIRST, "answer")
