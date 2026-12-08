@@ -609,6 +609,21 @@ def _listed(conn: Any, key: str) -> list[str]:
     return [str(entry) for entry in value] if isinstance(value, list) else []
 
 
+# Store files this process has already brought up to date, by device, inode,
+# birth time (where the system keeps one: an inode number can be handed out again)
+# and path: a file put in a store's place (a restore, a fresh folder) is new.
+_SET_UP: set[tuple[int, int, float, str]] = set()
+_SET_UP_LOCK = threading.Lock()
+
+
+def _store_key(path: Path) -> Optional[tuple[int, int, float, str]]:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, getattr(st, "st_birthtime", 0.0), str(path))
+
+
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}  # a table _ADDED_COLUMNS names
 
@@ -663,64 +678,89 @@ class PulseStore:
         self.path = Path(path)
         self.busy_timeout_s = busy_timeout_s
         with self._connect() as conn:
-            conn.executescript(_SCHEMA)
-            # A store from before a table had these.
-            for table, column, kind in _ADDED_COLUMNS:
-                if column in _columns(conn, table):
-                    continue
-                try:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
-                except sqlite3.OperationalError:
-                    # Another process opening the same store added it first.
-                    if column not in _columns(conn, table):
-                        raise
-            conn.execute("CREATE INDEX IF NOT EXISTS cards_subject ON cards(subject)")
-            # Attempts from before text_sha: a whole text gets its digest; one
-            # trim_finished may have cut already (finished, of a kind it cuts, one
-            # line) gets UNKNOWN_DIGEST, so no message is taken for it by its first line.
-            for attempt_id, kind, state, text in conn.execute(
-                    "SELECT attempt_id, kind, state, text FROM attempts WHERE text_sha=''").fetchall():
-                # trim_finished keeps only a first line, so a text with a line
-                # break is still whole.
-                cut = state in FINAL and kind != "probe" and "\n" not in (text or "")
-                conn.execute("UPDATE attempts SET text_sha=? WHERE attempt_id=? AND text_sha=''",
-                             (UNKNOWN_DIGEST if cut else text_digest(text or ""), attempt_id))
-            # A report card's why is now its candidate's reason, or nothing: the stock
-            # lines from before (an item's, a whole report's) would show behind Why? as
-            # if they were one. Cleared once,
-            # with its marker in the same transaction, so a store from before candidate
-            # lists, or one a process stopped with midway, is cleared too.
-            if conn.execute("SELECT 1 FROM settings WHERE key=?", (STOCK_WHY_CLEARED,)).fetchone() is None:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    if conn.execute("SELECT 1 FROM settings WHERE key=?", (STOCK_WHY_CLEARED,)).fetchone() is None:
-                        conn.execute("UPDATE cards SET why='' WHERE kind=? AND why=?", (NOTICED, _STOCK_NOTICED_WHY))
-                        conn.execute("UPDATE cards SET why='' WHERE kind='report' AND why=?", (_STOCK_REPORT_WHY,))
-                        conn.execute("INSERT INTO settings(key, value_json) VALUES(?, 'true')", (STOCK_WHY_CLEARED,))
-                    conn.execute("COMMIT")
-                except BaseException:
-                    conn.execute("ROLLBACK")
+            self._set_up(conn)
+
+    def _set_up(self, conn: sqlite3.Connection) -> None:
+        """Brings the store's tables up to date and takes in what the cards say.
+        The one-time part (tables, added columns, digests, the stock-why clear) runs
+        once per store file in this process: Pulse opens its store on every tick, in
+        every profile, and rereading each table's columns 40 times an open was most of
+        an idle dashboard's work. The signals pass still runs on every open."""
+        seen = _store_key(self.path)
+        if seen is None or seen not in _SET_UP:
+            self._migrate(conn)
+            # Keyed after the file exists, so a store made by this open is remembered.
+            seen = _store_key(self.path)
+            if seen is not None:
+                with _SET_UP_LOCK:
+                    _SET_UP.add(seen)
+        self._take_in_signals(conn)
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        conn.executescript(_SCHEMA)
+        # A store from before a table had these.
+        have: dict[str, set[str]] = {}
+        for table, column, kind in _ADDED_COLUMNS:
+            if table not in have:
+                have[table] = _columns(conn, table)
+            if column in have[table]:
+                continue
+            try:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+            except sqlite3.OperationalError:
+                # Another process opening the same store added it first.
+                if column not in _columns(conn, table):
                     raise
-            # Signals as the cards say: each card's rating, Do it and Done, so what Pulse
-            # learns starts from what the store already knows, and takes in (or back) what
-            # a process from before signals, still running, wrote without them. The
-            # two-thumb steps retire once.
-            since = time.time() - prefs.KEEP_S
-            first = conn.execute("SELECT 1 FROM settings WHERE key=?", (SIGNALS_BACKFILLED,)).fetchone() is None
-            if first or any(_signal_gaps(conn, since).values()):
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    _sync_signals(conn, _signal_gaps(conn, since))
-                    if conn.execute("SELECT 1 FROM settings WHERE key=?", (SIGNALS_BACKFILLED,)).fetchone() is None:
-                        conn.execute(f"UPDATE lessons SET undone_at=? WHERE what='level' AND undone_at IS NULL "
-                                     f"AND cause IN ({', '.join('?' * len(STEPPED_CAUSES))})",
-                                     (time.time(), *STEPPED_CAUSES))
-                        conn.execute("DELETE FROM settings WHERE key=?", (OLD_SCORES,))
-                        conn.execute("INSERT INTO settings(key, value_json) VALUES(?, 'true')", (SIGNALS_BACKFILLED,))
-                    conn.execute("COMMIT")
-                except BaseException:
-                    conn.execute("ROLLBACK")
-                    raise
+            have[table].add(column)
+        conn.execute("CREATE INDEX IF NOT EXISTS cards_subject ON cards(subject)")
+        # Attempts from before text_sha: a whole text gets its digest; one
+        # trim_finished may have cut already (finished, of a kind it cuts, one
+        # line) gets UNKNOWN_DIGEST, so no message is taken for it by its first line.
+        for attempt_id, kind, state, text in conn.execute(
+                "SELECT attempt_id, kind, state, text FROM attempts WHERE text_sha=''").fetchall():
+            # trim_finished keeps only a first line, so a text with a line
+            # break is still whole.
+            cut = state in FINAL and kind != "probe" and "\n" not in (text or "")
+            conn.execute("UPDATE attempts SET text_sha=? WHERE attempt_id=? AND text_sha=''",
+                         (UNKNOWN_DIGEST if cut else text_digest(text or ""), attempt_id))
+        # A report card's why is now its candidate's reason, or nothing: the stock
+        # lines from before (an item's, a whole report's) would show behind Why? as
+        # if they were one. Cleared once,
+        # with its marker in the same transaction, so a store from before candidate
+        # lists, or one a process stopped with midway, is cleared too.
+        if conn.execute("SELECT 1 FROM settings WHERE key=?", (STOCK_WHY_CLEARED,)).fetchone() is None:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if conn.execute("SELECT 1 FROM settings WHERE key=?", (STOCK_WHY_CLEARED,)).fetchone() is None:
+                    conn.execute("UPDATE cards SET why='' WHERE kind=? AND why=?", (NOTICED, _STOCK_NOTICED_WHY))
+                    conn.execute("UPDATE cards SET why='' WHERE kind='report' AND why=?", (_STOCK_REPORT_WHY,))
+                    conn.execute("INSERT INTO settings(key, value_json) VALUES(?, 'true')", (STOCK_WHY_CLEARED,))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+    def _take_in_signals(self, conn: sqlite3.Connection) -> None:
+        # Signals as the cards say: each card's rating, Do it and Done, so what Pulse
+        # learns starts from what the store already knows, and takes in (or back) what
+        # a process from before signals, still running, wrote without them. The
+        # two-thumb steps retire once.
+        since = time.time() - prefs.KEEP_S
+        first = conn.execute("SELECT 1 FROM settings WHERE key=?", (SIGNALS_BACKFILLED,)).fetchone() is None
+        if first or any(_signal_gaps(conn, since).values()):
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _sync_signals(conn, _signal_gaps(conn, since))
+                if conn.execute("SELECT 1 FROM settings WHERE key=?", (SIGNALS_BACKFILLED,)).fetchone() is None:
+                    conn.execute(f"UPDATE lessons SET undone_at=? WHERE what='level' AND undone_at IS NULL "
+                                 f"AND cause IN ({', '.join('?' * len(STEPPED_CAUSES))})",
+                                 (time.time(), *STEPPED_CAUSES))
+                    conn.execute("DELETE FROM settings WHERE key=?", (OLD_SCORES,))
+                    conn.execute("INSERT INTO settings(key, value_json) VALUES(?, 'true')", (SIGNALS_BACKFILLED,))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.path), timeout=self.busy_timeout_s, isolation_level=None)
