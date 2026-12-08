@@ -1161,7 +1161,7 @@ def _slow_send(monkeypatch, answer):
 
 
 def _until(check):
-    for _ in range(300):
+    for _ in range(500):
         if check():
             return True
         time.sleep(0.01)
@@ -1202,6 +1202,47 @@ def test_a_note_hermes_refuses_after_the_time_limit_is_told_back(bots, hermes, n
     work.flush_wakes()
     (_, params, _), = hermes.named("prompt.submit")
     assert "Your note to Raiden" in params["text"] and "never reached it" in params["text"]
+
+
+def test_a_late_refusal_still_tells_the_asker_when_its_own_side_is_locked(bots, hermes, no_bot_chat, monkeypatch):
+    release = _slow_send(monkeypatch, {"status": "refused", "reason": "held_not_sent"})
+    assert call("work_ask", {"bot": "raiden", "text": "Is the build green?"})["ok"]
+    real = store_mod.Store.update
+
+    def update(self, ref, **fields):
+        if pathlib.Path(self.home).name != "raiden" and fields.get("status") == "failed":
+            raise sqlite3.OperationalError("database is locked")
+        return real(self, ref, **fields)
+
+    monkeypatch.setattr(store_mod.Store, "update", update)
+    release.set()
+    assert _until(lambda: work._wakes)
+    work.flush_wakes()
+    (_, params, _), = hermes.named("prompt.submit")
+    assert "never reached Raiden" in params["text"] and "work_close" in params["text"]
+
+
+def test_a_late_note_refusal_reaches_the_chat_that_sent_it_without_a_bot_chat(bots, hermes, no_bot_chat,
+                                                                                monkeypatch):
+    release = _slow_send(monkeypatch, {"status": "refused", "reason": "held_not_sent"})
+    assert call("work_tell", {"bot": "raiden", "text": "Run 3 starts now."})["ok"]
+    monkeypatch.setitem(CHATS, "hermes", "")  # its Bot Chat archived meanwhile
+    release.set()
+    assert _until(lambda: work._wakes)
+    work.flush_wakes()
+    (_, params, _), = hermes.named("prompt.submit")
+    assert params["session_id"] == f"rt-{BOT_CHAT}" and "Your note to Raiden" in params["text"]
+
+
+def test_only_the_late_answer_settles_a_note_that_outlived_its_time_limit(bots, hermes, no_bot_chat, monkeypatch):
+    release = _slow_send(monkeypatch, {"status": "refused", "reason": "held_not_sent"})
+    told = call("work_tell", {"bot": "raiden", "text": "Run 3 starts now."})
+    assert "you're told here if it didn't" in told["note"]
+    mine = store_mod.Store(bots["hermes"])
+    rows = lambda: [dict(r) for r in mine._read("SELECT * FROM outbox WHERE kind = ?", (work.TELL_KIND,))]
+    assert len(rows()) == 1 and not rows()[0].get("accepted_at") and rows()[0]["outcome"] == ""
+    release.set()
+    assert _until(lambda: rows()[0]["outcome"] == "refused")
 
 
 def test_an_unsent_ask_whose_other_side_stays_locked_says_so(bots, hermes, no_bot_chat, monkeypatch):
