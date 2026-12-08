@@ -2472,7 +2472,12 @@ def _ask(home: Path, store: work_store.Store, args: dict, coordinator: str) -> d
             closed meanwhile, or "stuck")."""
             failed = f"{name} has no Bot Chat and Hermes couldn't open one ({why})"
             left = ""
-            if _fail_ask_side(target_store, theirs.ref, failed) == "stuck":
+            their_side = _fail_ask_side(target_store, theirs.ref, failed)
+            if their_side == "settled":
+                # Answered or declined there meanwhile: its answer is on its way
+                # to ours (work_reply writes theirs first), so ours stays as it is.
+                return failed + ".", "settled"
+            if their_side == "stuck":
                 # Never delivered, so no turn of theirs was woken for it; an
                 # answer to it finds ours failed and goes nowhere.
                 left = f" {theirs.ref} may still show as open on {name}'s side; it was never delivered."
@@ -2498,14 +2503,16 @@ def _ask(home: Path, store: work_store.Store, args: dict, coordinator: str) -> d
                 raise RuntimeError(f"{asked.ref} was never sent but couldn't be marked failed")
             if ours == "settled":
                 now = store.get(asked.ref)
+                answer = f" {name} answered: «{now.last_result}»" if now is not None and now.last_result else ""
                 return {"ok": True, "ref": asked.ref, "bot": name, "status": now.status if now else "",
-                        "note": f"{asked.ref} was settled meanwhile ({now.status if now else 'closed'}); "
-                                "Hermes didn't take the message, so don't count on more."}
+                        "note": f"{asked.ref} was settled meanwhile ({now.status if now else 'closed'}) though "
+                                f"Hermes didn't take the message.{answer}"}
             return {"ok": False, "ref": asked.ref, "error": "no_bot_chat",
                     "note": f"{told} Nothing was sent; try again once {name}'s Hermes runs."}
         busy = (f" {name} had no Bot Chat, so Hermes opens one with this ask." if outcome == "sent" else
                 f" {name} had no Bot Chat and Hermes didn't confirm it took this ({why}): don't ask again; "
-                "the answer comes if it did, and you're told here if it didn't.")
+                "the answer comes if it did" + (", and you're told here if it didn't." if outcome == "pending"
+                                                 else f". Close {asked.ref} with work_close if no answer comes."))
     where = (f"into {needs.ref}" if needs is not None and needs.status != "interrupted" else
              f"to you as a work update ({needs.ref} is interrupted, waiting on the user)" if needs is not None else
              "to you as a work update")

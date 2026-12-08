@@ -1277,6 +1277,25 @@ def test_a_late_note_refusal_still_tells_the_sender_when_its_row_cant_be_settled
     assert "Your note to Raiden" in params["text"]
 
 
+def test_a_late_refusal_after_the_other_side_answered_leaves_ours_for_the_answer(bots, hermes, no_bot_chat,
+                                                                                   monkeypatch):
+    release = _slow_send(monkeypatch, {"status": "refused", "reason": "held_not_sent"})
+    assert call("work_ask", {"bot": "raiden", "text": "Is the build green?"})["ok"]
+    # Answered on Raiden's side, its write to ours not made yet.
+    store_mod.Store(bots["raiden"]).update("A1", status="done", last_result="Green.")
+    release.set()
+    time.sleep(0.3)
+    assert store_mod.Store(bots["hermes"]).get("A1").status == "waiting"
+    work.flush_wakes()
+    assert not any("never reached" in params.get("text", "") for _, params, _ in hermes.named("prompt.submit"))
+
+
+def test_only_a_send_that_outlived_its_time_limit_promises_word_back(bots, hermes, no_bot_chat):
+    no_bot_chat.receipt = OSError("reset")
+    asked = call("work_ask", {"bot": "raiden", "text": "Is the build green?"})
+    assert asked["ok"] and "told here" not in asked["note"] and 'work_close' in asked["note"]
+
+
 def test_an_unsent_ask_whose_other_side_stays_locked_says_so(bots, hermes, no_bot_chat, monkeypatch):
     no_bot_chat.owner = ValueError("profile authority is not ready")
     real = store_mod.Store.update
