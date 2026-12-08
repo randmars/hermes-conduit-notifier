@@ -19,6 +19,7 @@ No I/O here: all are pure functions of the text, so the board job and the tool s
 from __future__ import annotations
 
 import re
+from typing import Optional
 
 _STOP = frozenset(
     "the and for with that this then now not but you your his her its are was will can may one once only still "
@@ -44,49 +45,56 @@ def words(text: str) -> set[str]:
     return out
 
 
-# What a question is about when one card covers several things: an item number (#349), a SKU (ROI-349) or a
-# long listing, offer or order id. ``words`` drops these (a word with two digits reads as a one-time code),
-# so on their own a question about #349 and the answered one about #342 can read the same (junkie,
-# t_5311d38b, 2026-12-08). One-time codes are short and are not subjects. An amount is not a subject (a
-# re-ask may add a fee), but a choice at one amount is not the answer he gave at another.
-_SUBJECT = re.compile(r"#\s?\d{2,}\b|\b[a-z]{2,}-\d{2,}\b|\b\d{9,}\b", re.I)
-_AMOUNT = re.compile(r"[$€£]\s?\d[\d,]*(?:\.\d+)?")
+# What a question is about when one card covers several things: the first item number (#349), SKU (ROI-349)
+# or long listing, offer or order id it names. ``words`` drops these (a word with two digits reads as a
+# one-time code), so on their own a question about #349 and the answered one about #342 can read the same
+# (junkie, t_5311d38b, 2026-12-08). Two questions are about different things only when each names one and
+# they differ: a token in only one of them (an error code, a date, a timestamp) never makes a repeat new.
+# One-time codes are short and are not subjects. An amount is not a subject, but a choice at one amount is
+# not the answer he gave at another.
+_SUBJECT = re.compile(r"#\s?\d{2,}\b|\b[A-Z]{2,5}-\d{3,}\b|(?<![$€£\d.,])\b\d{9,}\b")
+_AMOUNT = re.compile(r"[$€£]\s?(\d[\d,]*(?:\.\d+)?)")
 
 
-def _marks(pattern: re.Pattern, text: str) -> set[str]:
-    return {re.sub(r"[\s,]", "", hit.lower()).rstrip(".") for hit in pattern.findall(_REFS.sub("", text or ""))}
-
-
-def subjects(text: str) -> set[str]:
-    """The item numbers, SKUs and long ids a question or choice names, normalised."""
-    return _marks(_SUBJECT, text)
+def subject(text: str) -> Optional[str]:
+    """The first item number, SKU or long id a question or choice names, normalised; None if none."""
+    hit = _SUBJECT.search(_REFS.sub("", str(text or "")))
+    return re.sub(r"[\s#]", "", hit.group(0)).lower() if hit else None
 
 
 def amounts(text: str) -> set[str]:
-    """The amounts of money a choice or an answer names, normalised."""
-    return _marks(_AMOUNT, text)
+    """The amounts of money a choice or an answer names, as numbers ($80 and $80.00 are the same)."""
+    out = set()
+    for raw in _AMOUNT.findall(str(text or "")):
+        try:
+            out.add(f"{float(raw.replace(',', '')):.2f}")
+        except ValueError:
+            continue
+    return out
+
+
+def _differ(one: Optional[str], other: Optional[str]) -> bool:
+    return bool(one and other and one != other)
 
 
 def repeat_of(text: str, choices: list, history: list[dict]):
     """(earlier row, "answer" | "question") when this ask repeats one Rand answered on the same card,
     else None. ``history`` is that card's earlier questions, any order; only answered ones count.
 
-    "Any number of questions, never the same one twice": a question that names an item, SKU or long id
-    that the earlier question, its choices and his answer never named is about something else, so it is
-    not a repeat of that one, however alike the rest reads. A choice naming an amount his answer did not
-    name is not the answer he gave."""
+    "Any number of questions, never the same one twice": a question whose first item, SKU or long id is
+    not the earlier question's is about something else, so it is not a repeat of that one, however alike
+    the rest reads. A choice about another item, or at an amount his answer did not name, is not his answer."""
     asked = words(text)
-    about = subjects(" ".join([text or ""] + [str(choice) for choice in choices or []]))
+    about = subject(text)
     rows = sorted((row for row in history if row.get("status") in ANSWERED and row.get("answer")),
                   key=lambda row: row.get("created_at") or 0, reverse=True)
     for row in rows:
-        before = subjects(" ".join([str(row.get("text") or ""), str(row.get("choices") or ""), str(row["answer"])]))
-        if about - before:
+        if _differ(about, subject(row.get("text"))):
             continue
         said = words(str(row["answer"]))
         if len(said) >= 2:
             for choice in choices or []:
-                if amounts(str(choice)) - amounts(str(row["answer"])):
+                if amounts(str(choice)) - amounts(str(row["answer"])) or _differ(subject(choice), subject(row["answer"])):
                     continue
                 offer = words(str(choice))
                 if len(offer) >= 2 and len(offer & said) / min(len(offer), len(said)) >= ANSWER_SHARE \
