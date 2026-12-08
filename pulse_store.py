@@ -609,19 +609,12 @@ def _listed(conn: Any, key: str) -> list[str]:
     return [str(entry) for entry in value] if isinstance(value, list) else []
 
 
-# Store files this process has already brought up to date, by device, inode,
-# birth time (where the system keeps one: an inode number can be handed out again)
-# and path: a file put in a store's place (a restore, a fresh folder) is new.
-_SET_UP: set[tuple[int, int, float, str]] = set()
-_SET_UP_LOCK = threading.Lock()
-
-
-def _store_key(path: Path) -> Optional[tuple[int, int, float, str]]:
-    try:
-        st = path.stat()
-    except OSError:
-        return None
-    return (st.st_dev, st.st_ino, getattr(st, "st_birthtime", 0.0), str(path))
+def _setup_stamp() -> int:
+    """What this code's one-time setup amounts to, as the number a store that has had
+    it carries in its own user_version: the stamp travels with the file, so a store
+    restored from before this setup (or put in place by a copy) is set up again."""
+    digest = hashlib.sha256((_SCHEMA + repr(_ADDED_COLUMNS)).encode()).digest()
+    return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF or 1
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -683,17 +676,14 @@ class PulseStore:
     def _set_up(self, conn: sqlite3.Connection) -> None:
         """Brings the store's tables up to date and takes in what the cards say.
         The one-time part (tables, added columns, digests, the stock-why clear) runs
-        once per store file in this process: Pulse opens its store on every tick, in
-        every profile, and rereading each table's columns 40 times an open was most of
-        an idle dashboard's work. The signals pass still runs on every open."""
-        seen = _store_key(self.path)
-        if seen is None or seen not in _SET_UP:
+        once per store file, which then carries this setup's stamp: Pulse opens its
+        store on every tick, in every profile, and the schema script plus 42 column
+        reads an open kept an idle dashboard's threads queueing for the interpreter.
+        The signals pass still runs on every open."""
+        stamp = _setup_stamp()
+        if conn.execute("PRAGMA user_version").fetchone()[0] != stamp:
             self._migrate(conn)
-            # Keyed after the file exists, so a store made by this open is remembered.
-            seen = _store_key(self.path)
-            if seen is not None:
-                with _SET_UP_LOCK:
-                    _SET_UP.add(seen)
+            conn.execute(f"PRAGMA user_version = {stamp}")
         self._take_in_signals(conn)
 
     def _migrate(self, conn: sqlite3.Connection) -> None:
