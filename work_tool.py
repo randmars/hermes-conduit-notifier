@@ -2215,6 +2215,10 @@ def _first_delivery(target_home: Path, text: str) -> tuple[str, str]:
         from tools.bot_live_delivery import PreDialError
     except ImportError:
         PreDialError = None  # noqa: N806 — an older Hermes: every send error stays unknown
+    try:
+        from tools.bot_live_delivery import read_delivery_result
+    except ImportError:
+        read_delivery_result = None
 
     def said(error: BaseException) -> str:
         return _cut(" ".join(str(error).split()) or type(error).__name__, 200)
@@ -2226,12 +2230,24 @@ def _first_delivery(target_home: Path, text: str) -> tuple[str, str]:
         return "unsent", said(error)
     if owner is None:
         return "unsent", "it has no session store yet"
+    # Named here, so a send that outlives its time limit can still be read
+    # back from the receipt Hermes keeps under it.
+    delivery_id = uuid.uuid4().hex
     try:
-        receipt = work_broker._on_own_thread(lambda: deliver_to_live_owner(target_home, owner, text),
-                                             FIRST_DELIVERY_S)
+        receipt = work_broker._on_own_thread(
+            lambda: deliver_to_live_owner(target_home, owner, text, delivery_id=delivery_id), FIRST_DELIVERY_S)
     except Exception as error:  # noqa: BLE001 — its kind says whether it went out
         # Only a failure before the request reached the gateway is surely unsent.
-        return ("unsent" if PreDialError is not None and isinstance(error, PreDialError) else "unknown"), said(error)
+        if PreDialError is not None and isinstance(error, PreDialError):
+            return "unsent", said(error)
+        receipt = None
+        if read_delivery_result is not None:
+            try:
+                receipt = read_delivery_result(target_home, delivery_id)
+            except Exception:  # noqa: BLE001 — unknown, as before
+                logger.debug("conduit_push: couldn't read a first delivery's receipt", exc_info=True)
+        if not isinstance(receipt, dict) or not receipt:
+            return "unknown", said(error)
     receipt = receipt if isinstance(receipt, dict) else {}
     status = str(receipt.get("status") or "")
     if status in FIRST_DELIVERY_TAKEN:
@@ -2394,8 +2410,12 @@ def _ask(home: Path, store: work_store.Store, args: dict, coordinator: str) -> d
             failed = f"{name} has no Bot Chat and Hermes couldn't open one ({why})"
             try:
                 target_store.update(theirs.ref, status="failed", error=failed)
-            except Exception:  # noqa: BLE001 — never delivered, so no turn reads it
-                logger.debug("conduit_push: couldn't fail an unsent ask on the other side", exc_info=True)
+            except Exception:  # noqa: BLE001 — said below, with the way to close both sides
+                logger.warning("conduit_push: couldn't fail an unsent ask on the other side", exc_info=True)
+                # Ours stays waiting, so work_close withdraws it and closes theirs too.
+                return {"ok": False, "ref": asked.ref, "error": "no_bot_chat",
+                        "note": f"{failed}. Nothing was sent, but {asked.ref} couldn't be closed on {name}'s side. "
+                                f'Close it with work_close {{"ref": "{asked.ref}"}} before you ask again.'}
             # Not caught: an ask of ours left waiting would be asked again beside it.
             store.update(asked.ref, status="failed", error=failed)
             return {"ok": False, "ref": asked.ref, "error": "no_bot_chat",
@@ -2440,7 +2460,10 @@ def _tell(home: Path, store: work_store.Store, args: dict) -> dict:
         # fails after Hermes took it still counts toward the hourly cap.
         row = store.outbox_add("", TELL_KIND, profile, text)
         outcome, why = _first_delivery(target_home, _wake_text([line], set(), tells={line}))
-        store.outbox_done(row, "refused" if outcome == "unsent" else "accepted")
+        try:
+            store.outbox_done(row, "refused" if outcome == "unsent" else "accepted")
+        except Exception:  # noqa: BLE001 — the row already counts toward the cap
+            logger.debug("conduit_push: couldn't settle a note's row", exc_info=True)
         if outcome == "unsent":
             return {"ok": False, "error": "no_bot_chat",
                     "note": f"{name} has no Bot Chat and Hermes couldn't open one ({why}). Nothing was sent; try "

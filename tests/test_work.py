@@ -1025,6 +1025,8 @@ class _BotDelivery:
         self.owner = {"profile_home": "", "session_id": "", "canonical": True} if owner is None else owner
         self.receipt = {"status": "queued"} if receipt is None else receipt
         self.sent = []
+        self.ids = []
+        self.later = {}  # receipts Hermes keeps by delivery id, read after a send gave up
 
     def find_canonical_live_owner(self, home):
         if isinstance(self.owner, BaseException):
@@ -1033,9 +1035,13 @@ class _BotDelivery:
 
     def deliver_to_live_owner(self, home, owner, message, **kw):
         self.sent.append((pathlib.Path(home).name, owner, message))
+        self.ids.append(kw.get("delivery_id"))
         if isinstance(self.receipt, BaseException):
             raise self.receipt
         return self.receipt
+
+    def read_delivery_result(self, home, delivery_id):
+        return self.later.get(delivery_id)
 
 
 @pytest.fixture
@@ -1047,6 +1053,7 @@ def no_bot_chat(bots, monkeypatch):
     module = types.ModuleType("tools.bot_live_delivery")
     module.find_canonical_live_owner = door.find_canonical_live_owner
     module.deliver_to_live_owner = door.deliver_to_live_owner
+    module.read_delivery_result = door.read_delivery_result
     monkeypatch.setitem(sys.modules, "tools", sys.modules.get("tools") or types.ModuleType("tools"))
     monkeypatch.setitem(sys.modules, "tools.bot_live_delivery", module)
     return door
@@ -1113,15 +1120,55 @@ def test_a_first_delivery_that_failed_before_it_went_out_is_unsent(bots, no_bot_
     assert work._first_delivery(bots["raiden"], "hi")[0] == "unknown"
 
 
-def test_a_slow_gateway_lookup_sends_nothing_and_a_slow_send_is_unknown(bots, no_bot_chat, monkeypatch):
+def test_a_slow_gateway_lookup_sends_nothing_and_a_slow_send_reads_its_receipt(bots, no_bot_chat, monkeypatch):
     monkeypatch.setattr(work, "FIRST_LOOKUP_S", 0.05)
     monkeypatch.setattr(work, "FIRST_DELIVERY_S", 0.05)
     module = sys.modules["tools.bot_live_delivery"]
-    monkeypatch.setattr(module, "find_canonical_live_owner", lambda home: time.sleep(0.5))
+    owner = no_bot_chat.owner
+
+    def slow_owner(home):
+        time.sleep(0.5)
+        return owner
+
+    monkeypatch.setattr(module, "find_canonical_live_owner", slow_owner)
     assert work._first_delivery(bots["raiden"], "hi")[0] == "unsent"
+    assert no_bot_chat.sent == []
     monkeypatch.setattr(module, "find_canonical_live_owner", no_bot_chat.find_canonical_live_owner)
-    monkeypatch.setattr(module, "deliver_to_live_owner", lambda *a, **k: time.sleep(0.5))
+    ids = []
+
+    def slow_send(home, owner, message, delivery_id=None, **kw):
+        ids.append(delivery_id)
+        time.sleep(0.5)
+        return {"status": "queued"}
+
+    monkeypatch.setattr(module, "deliver_to_live_owner", slow_send)
+    # Gave up waiting and Hermes keeps no receipt yet: it may have gone.
     assert work._first_delivery(bots["raiden"], "hi")[0] == "unknown"
+    # Hermes' receipt under the send's own id says what happened.
+    monkeypatch.setattr(no_bot_chat, "read_delivery_result",
+                        lambda home, key: {"status": "refused", "reason": "held_not_sent"} if key == ids[-1] else None)
+    monkeypatch.setattr(module, "read_delivery_result", lambda home, key: no_bot_chat.read_delivery_result(home, key))
+    assert work._first_delivery(bots["raiden"], "hi") == ("unsent", "held_not_sent")
+    monkeypatch.setattr(no_bot_chat, "read_delivery_result",
+                        lambda home, key: {"status": "queued"} if key == ids[-1] else None)
+    assert work._first_delivery(bots["raiden"], "hi") == ("sent", "")
+    assert len(ids) == 3 and len(set(ids)) == 3 and all(ids)
+
+
+def test_an_unsent_ask_that_cant_be_closed_on_the_other_side_says_how(bots, hermes, no_bot_chat, monkeypatch):
+    no_bot_chat.owner = ValueError("profile authority is not ready")
+    real = store_mod.Store.update
+
+    def update(self, ref, **fields):
+        if pathlib.Path(self.home).name == "raiden" and fields.get("status") == "failed":
+            raise sqlite3.OperationalError("database is locked")
+        return real(self, ref, **fields)
+
+    monkeypatch.setattr(store_mod.Store, "update", update)
+    asked = call("work_ask", {"bot": "raiden", "text": "Hi?"})
+    assert asked["error"] == "no_bot_chat" and 'work_close {"ref": "A1"}' in asked["note"]
+    # Ours stays waiting, so work_close withdraws it and closes theirs.
+    assert store_mod.Store(bots["hermes"]).get("A1").status == "waiting"
 
 
 def test_an_ask_that_opened_a_bot_chat_is_answered_back(bots, hermes, no_bot_chat, monkeypatch):
