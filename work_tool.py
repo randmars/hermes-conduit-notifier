@@ -907,22 +907,24 @@ def _as_shown(choices: Optional[list], recommended: str) -> list:
 _REPORT_CAP = 5 * 1024 * 1024
 
 
-def _report_ask(where: str, profile: str, text: str, shown: list, refused_now: Optional[str]) -> None:
-    """Report-only (2026-12-08): add one line about a new question to ``conduit/ask-guard-report.jsonl``
-    under the real Hermes home, saying what ask_repeat.would_refuse would have done. It refuses nothing
-    and never fails a question: any error here is logged and the question goes on as before. The line
-    holds no text (ask_repeat.report_line); the file stops growing at 5 MB."""
+def _report_ask(where: str, profile: str, text: str, shown: list, refused_now: Optional[str],
+                sent_back: bool = False) -> None:
+    """Add one line about a new question to ``conduit/ask-guard-report.jsonl`` under the real Hermes home:
+    what ask_repeat.would_refuse said and whether the question was sent back (``sent_back``). It never
+    fails a question: any error here is logged and the question goes on as before. The line holds no text
+    (ask_repeat.report_line); the file stops growing at 5 MB."""
     try:
         if not str(text or "").strip():
             return
-        line = json.dumps(ask_repeat.report_line(where, profile, text, shown, refused_now)) + "\n"
+        line = ask_repeat.report_line(where, profile, text, shown, refused_now)
+        line["sent_back"] = bool(sent_back)
         path = _guard_home() / "conduit" / "ask-guard-report.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists() and path.stat().st_size > _REPORT_CAP:
             return
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            os.write(fd, line.encode())
+            os.write(fd, (json.dumps(line) + "\n").encode())
         finally:
             os.close(fd)
     except Exception:  # noqa: BLE001
@@ -930,25 +932,124 @@ def _report_ask(where: str, profile: str, text: str, shown: list, refused_now: O
 
 
 def _guard_home() -> Path:
-    """The real Hermes home (not a worker's isolated one), where the ask report is kept."""
+    """The real Hermes home (not a worker's isolated one), where the ask check keeps its files."""
     import pwd
 
     override = os.environ.get("CONDUIT_NEEDS_YOU_HOME", "").strip()
     return Path(override) if override else Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes"
 
 
-def _report_chat_ask(home: Path, args: dict) -> None:
-    """Report a new question from a live chat or work_propose. Recording an answer, withdrawing and
-    rewording are not new questions and are not reported."""
-    if any(str(args.get(key) or "").strip() for key in ("id", "answer", "withdraw", "replaces")):
-        return
+def _gate_named(args: dict) -> bool:
+    """True when the question as the asker wrote it, before any shortening, or any of its choices names
+    a gated action, money or an approval: such a question always reaches Rand. True on any error."""
+    try:
+        raw = args.get("choices")
+        picks = [str(choice) for choice in raw] if isinstance(raw, list) else [str(raw or "")]
+        picks.append(str(args.get("recommended") or ""))
+        return ask_repeat.names_a_gate(str(args.get("text") or ""), picks)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _not_a_new_ask(args: dict) -> bool:
+    """Recording an answer, withdrawing and rewording are not new questions."""
+    return any(str(args.get(key) or "").strip() for key in ("id", "answer", "withdraw", "replaces"))
+
+
+def _ask_guard_off() -> bool:
+    """The switch back to report-only, with no restart: the file ``conduit/ask-guard.off`` under the real
+    Hermes home. While it exists the wider check only reports."""
+    try:
+        return (_guard_home() / "conduit" / "ask-guard.off").exists()
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _refused_before(asker: str, text: str, choices: list) -> bool:
+    """Every refusal by the wider check is soft (Rand, 2026-12-08: "Ship it soft"): the first time a
+    question is sent back it is recorded, and the same question sent again unchanged by the same asker
+    within a week goes through. A wrong refusal costs one round trip, never the question. True when it
+    was sent back before, or when the record cannot be kept."""
+    import hashlib
+
+    import fcntl
+    import tempfile
+
+    path = _guard_home() / "conduit" / "ask-guard-refused.json"
+    key = hashlib.sha256(json.dumps([asker, " ".join(str(text).split()), [str(c) for c in choices or []]])
+                         .encode()).hexdigest()[:32]
+    now = time.time()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock = os.open(path.with_name(path.name + ".lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+    except OSError:
+        return True  # cannot keep the record: let the question through rather than refuse it for good
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            seen = json.loads(path.read_text()) if path.exists() else {}
+        except (OSError, ValueError):
+            seen = None
+        if not isinstance(seen, dict):
+            seen, unreadable = {}, True  # a broken record: start a new one, and this question goes through
+        else:
+            unreadable = False
+        seen = {k: v for k, v in seen.items() if isinstance(v, (int, float)) and now - v < 7 * 86400}
+        if key in seen:
+            return True
+        seen[key] = now
+        fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w") as out:
+                out.write(json.dumps(seen))
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return True
+        return unreadable
+    except OSError:
+        return True
+    finally:
+        os.close(lock)
+
+
+def _soft_check(where: str, profile: str, asker: str, text: str, shown: list,
+                refused_now: Optional[str], args: Optional[dict] = None) -> Optional[dict]:
+    """The wider check (ask_repeat.would_refuse), soft: a question it would refuse is sent back once with
+    what to do instead, and goes through when sent again unchanged. A question that names anything gated
+    is never sent back. Off (report-only) while ``conduit/ask-guard.off`` exists. Always reported; its own
+    error never fails a question."""
+    sent_back = None
+    try:
+        if str(text or "").strip() and not _ask_guard_off() and not (args is not None and _gate_named(args)):
+            hit = ask_repeat.would_refuse(text, shown, where, profile)
+            if hit is not None and not _refused_before(asker, text, shown):
+                sent_back = {"ok": False, "error": "not_rands_step", "kind": hit[0], "note": hit[1] + ask_repeat.SOFT}
+    except Exception:  # noqa: BLE001
+        logger.warning("conduit_push: the ask check failed; the question goes through", exc_info=True)
+        sent_back = None
+    _report_ask(where, profile, text, shown, refused_now, sent_back is not None)
+    return sent_back
+
+
+def _report_chat_ask(home: Path, args: dict) -> Optional[dict]:
+    """The soft check on a new question from a live chat or work_propose. Recording an answer, withdrawing
+    and rewording are not new questions: they are neither checked nor reported."""
+    if _not_a_new_ask(args):
+        return None
     try:
         choices, recommended, refused = work_coord._choices(args)
-        if refused is None:
-            _report_ask("chat", work_broker.profile_of(home), str(args.get("text") or ""),
-                        _as_shown(choices, recommended), None)
+        if refused is not None:
+            return None
+        profile = work_broker.profile_of(home)
+        return _soft_check("chat", profile, "chat:" + profile, str(args.get("text") or ""),
+                           _as_shown(choices, recommended), None, args)
     except Exception:  # noqa: BLE001
-        logger.warning("conduit_push: the ask report could not be written; the question goes on", exc_info=True)
+        logger.warning("conduit_push: the ask check failed; the question goes through", exc_info=True)
+        return None
 
 
 def _handle(name: str, args: dict, session_id: Any) -> dict:
@@ -990,7 +1091,9 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
             answered = _answer_for_another_chat(home, args, session_id, chat)
             if answered:
                 return answered
-            _report_chat_ask(home, args)
+            sent_back = _report_chat_ask(home, args)
+            if sent_back:
+                return sent_back
             return work_coord.propose(home, work_store.Store(home), args, session_id, chat=chat)
         if room is None:
             return {"ok": False, "error": "not_bot_chat", "note": NOT_BOT_CHAT}
@@ -1003,7 +1106,9 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
         answered = _answer_for_another_chat(home, args, session_id, "")
         if answered:
             return answered
-        _report_chat_ask(home, args)
+        sent_back = _report_chat_ask(home, args)
+        if sent_back:
+            return sent_back
         return work_coord.propose(home, store, args, session_id)
     if name == "work_list":
         _sweep(home, store)
