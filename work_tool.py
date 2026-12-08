@@ -68,7 +68,7 @@ from typing import Any, Callable, Optional
 import uuid
 from urllib.parse import quote, unquote
 
-from . import (degraded, hermes_store, room_rules, room_work, screen_lock, stamps, work_broker, work_cards,
+from . import (ask_repeat, degraded, hermes_store, room_rules, room_work, screen_lock, stamps, work_broker, work_cards,
                work_coord, work_models, work_panel_cache, work_store, work_trees, work_watch)
 from .sqlite_reads import bounded_read
 
@@ -898,6 +898,59 @@ def _arguments(args: Any) -> dict:
     return args
 
 
+def _as_shown(choices: Optional[list], recommended: str) -> list:
+    """The choices in the order Rand sees them: the recommended one first."""
+    choices = list(choices or [])
+    return ([recommended] if recommended in choices else []) + [choice for choice in choices if choice != recommended]
+
+
+_REPORT_CAP = 5 * 1024 * 1024
+
+
+def _report_ask(where: str, profile: str, text: str, shown: list, refused_now: Optional[str]) -> None:
+    """Report-only (2026-12-08): add one line about a new question to ``conduit/ask-guard-report.jsonl``
+    under the real Hermes home, saying what ask_repeat.would_refuse would have done. It refuses nothing
+    and never fails a question: any error here is logged and the question goes on as before. The line
+    holds no text (ask_repeat.report_line); the file stops growing at 5 MB."""
+    try:
+        if not str(text or "").strip():
+            return
+        line = json.dumps(ask_repeat.report_line(where, profile, text, shown, refused_now)) + "\n"
+        path = _guard_home() / "conduit" / "ask-guard-report.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > _REPORT_CAP:
+            return
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
+    except Exception:  # noqa: BLE001
+        logger.warning("conduit_push: the ask report could not be written; the question goes on", exc_info=True)
+
+
+def _guard_home() -> Path:
+    """The real Hermes home (not a worker's isolated one), where the ask report is kept."""
+    import pwd
+
+    override = os.environ.get("CONDUIT_NEEDS_YOU_HOME", "").strip()
+    return Path(override) if override else Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes"
+
+
+def _report_chat_ask(home: Path, args: dict) -> None:
+    """Report a new question from a live chat or work_propose. Recording an answer, withdrawing and
+    rewording are not new questions and are not reported."""
+    if any(str(args.get(key) or "").strip() for key in ("id", "answer", "withdraw", "replaces")):
+        return
+    try:
+        choices, recommended, refused = work_coord._choices(args)
+        if refused is None:
+            _report_ask("chat", work_broker.profile_of(home), str(args.get("text") or ""),
+                        _as_shown(choices, recommended), None)
+    except Exception:  # noqa: BLE001
+        logger.warning("conduit_push: the ask report could not be written; the question goes on", exc_info=True)
+
+
 def _handle(name: str, args: dict, session_id: Any) -> dict:
     home = _home()
     if home is None:
@@ -934,8 +987,11 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
         if room is None and name == "work_propose" and chat and not _is_child(chat) and not _from_a_peer(chat):
             # Any chat of the bot's may ask a question that waits on the user
             # (Eric, 2026-11-21): its answer comes back to that chat.
-            return (_answer_for_another_chat(home, args, session_id, chat)
-                    or work_coord.propose(home, work_store.Store(home), args, session_id, chat=chat))
+            answered = _answer_for_another_chat(home, args, session_id, chat)
+            if answered:
+                return answered
+            _report_chat_ask(home, args)
+            return work_coord.propose(home, work_store.Store(home), args, session_id, chat=chat)
         if room is None:
             return {"ok": False, "error": "not_bot_chat", "note": NOT_BOT_CHAT}
         if name not in room_work.TOOLS:
@@ -944,7 +1000,11 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
         return _note(home, args)
     store = work_store.Store(home)
     if name == "work_propose":
-        return _answer_for_another_chat(home, args, session_id, "") or work_coord.propose(home, store, args, session_id)
+        answered = _answer_for_another_chat(home, args, session_id, "")
+        if answered:
+            return answered
+        _report_chat_ask(home, args)
+        return work_coord.propose(home, store, args, session_id)
     if name == "work_list":
         _sweep(home, store)
         return _list(store, args)
