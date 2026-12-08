@@ -81,15 +81,30 @@ def test_a_token_in_only_one_question_never_makes_a_repeat_new():
 
 
 def test_only_item_markers_are_subjects():
-    assert ask_repeat.subject("Fresh code M5P2 or 482913 after the tap") is None
-    for text in ("FY-2026", "HTTP-404", "at 1733680000", "call 5551234567", "$ 100000000", "Still the ROI-342 kit"):
-        assert ask_repeat.subject(text) is None, text
-    assert ask_repeat.subject("Junkie · t_aaaa1111: #349 (SKU ROI-349, offer 222222222011) at $64.99") == "item 349"
-    assert ask_repeat.subject("final draft (SKU ROI-342)") == ask_repeat.subject("the #342 kit") == "item 342"
-    assert ask_repeat.subject("asset (offer 111111111011)") == "id 111111111011"
-    assert ask_repeat.subject("text names #342", ["Hold #349", "Publish"]) == "item 349"  # the choices decide
-    assert ask_repeat.subject("text", '["Hold #349", "Publish"]') == "item 349"  # stored as JSON
+    assert ask_repeat.items("Fresh code M5P2 or 482913 after the tap") == set()
+    for text in ("FY-2026", "HTTP-404", "at 1733680000", "call 5551234567", "$ 100000000", "offer 222222222011",
+                 "TY2025", "ABC-2025", "HTTP#404"):
+        assert ask_repeat.items(text) == set(), text
+    assert ask_repeat.items("Junkie · t_aaaa1111: #349 (SKU ROI-349, offer 222222222011) at $64.99") == {"349"}
+    assert ask_repeat.items("final draft (SKU ROI-342)") == ask_repeat.items("the ROI-342 kit") == ask_repeat.items("#0342") == {"342"}
+    assert ask_repeat.items("SKU PRODUCT-349") == {"349"}
+    assert ask_repeat.subject("text names #342", ["Hold #349", "Publish"]) == {"349"}  # the choices decide
+    assert ask_repeat.subject("text names #342", '["Hold", "Publish"]') == {"342"}  # else the text; JSON too
     assert ask_repeat.amounts("at $1,064.99 or €12 or $80 or €12,50") == {"1064.99", "12.00", "80.00", "12.50"}
+
+
+def test_a_new_item_whose_choices_name_an_offer_id_is_new():
+    assert ask_repeat.repeat_of(
+        "#349 collector kit. eBay draft $64.99 UNPUBLISHED (fits $237 room). No sold comps. "
+        "Est. net ~$38. Recommend hold or lower ask ~$38-48, not $64.99.",
+        ["Yes - publish ROI-349 offer 222222222011 at $64.99 now", "No - keep ROI-349 unpublished"], [FIRST]) is None
+
+
+def test_the_same_item_with_a_new_offer_id_is_still_a_repeat():
+    hit = ask_repeat.repeat_of(SECOND["text"].split(": ", 1)[1],
+                               ["Yes - publish ROI-339 offer 333333333011 at $89.99 now", "No - keep ROI-339 unpublished"],
+                               [SECOND])
+    assert hit is not None and hit[0] is SECOND
 
 
 def test_tokens_that_differ_on_both_sides_never_make_a_repeat_new():

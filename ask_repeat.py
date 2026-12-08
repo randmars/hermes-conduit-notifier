@@ -46,23 +46,26 @@ def words(text: str) -> set[str]:
     return out
 
 
-# What a question is about when one card covers several things: the item it decides, named the way cards name
-# items: "#349", "SKU ROI-349", "item 349", "asset #349", or a listing, offer or order id. ``words`` drops
+# What a question is about when one card covers several things: the items it decides, named the way cards name
+# items: "#349", "SKU ROI-349", "ROI-349", "item 349", "asset #349", each read as its number. ``words`` drops
 # these (a word with two digits reads as a one-time code), so on their own a question about #349 and the
-# answered one about #342 can read the same (junkie, t_5311d38b, 2026-12-08). Only these markers count, so a
-# code, a date, a year or an error number is never a subject. The choices say which item is decided, so
-# they are read first. Two questions are about different items only when each names one and they differ.
-# An amount is not a subject, but a choice at one amount is not the answer he gave at another.
-_ITEM = re.compile(r"#\s?(\d{2,})\b|\b(?:sku|item|asset|lot)\s*(?:#|no\.?|:)?\s*(?:[a-z]{1,6}-)?(\d{2,})\b", re.I)
-_ID = re.compile(r"\b(?:offer|listing|order|itm)\s*(?:id)?\s*(?:#|no\.?|:)?\s*(\d{6,})\b", re.I)
+# answered one about #342 can read the same (junkie, t_5311d38b, 2026-12-08). A code, a year, an error
+# number or a listing id is never an item. The choices say which items are decided, so they are read first;
+# the text only when no choice names one. Two questions are about different items only when each names
+# items and they share none. An amount is not a subject, but a choice at one amount is not the answer he
+# gave at another.
+_ITEM = re.compile(r"(?<![\w#])#\s?0*(\d{2,})\b|\b(?:sku|item|asset|lot)\s*(?:#|no\.?|:)?\s*(?:[a-z]{1,12}-)?0*(\d{2,})\b",
+                   re.I)
+_SKU = re.compile(r"\b(?!(?:HTTPS?|ERR|ERROR|FY|CVE|RFC|ISO|PR|TLS|SHA|MD|UTF|UTC|GMT|GPT|TY)-)[A-Z]{2,6}-0*(\d{3,})\b")
 _AMOUNT = re.compile(r"[$€£]\s?(\d[\d,]*(?:\.\d+)?)")
 
 
-def _first_mark(text: str) -> Optional[str]:
+def items(text: str) -> set[str]:
+    """The item numbers a question, choice or answer names."""
     text = _REFS.sub("", str(text or ""))
-    hits = [(hit.start(), "item " + (hit.group(1) or hit.group(2))) for hit in _ITEM.finditer(text)]
-    hits += [(hit.start(), "id " + hit.group(1)) for hit in _ID.finditer(text)]
-    return min(hits)[1] if hits else None
+    found = {a or b for a, b in _ITEM.findall(text)}
+    found |= {n for n in _SKU.findall(text) if not (len(n) == 4 and n[:2] in ("19", "20"))}
+    return {str(int(n)) for n in found}
 
 
 def _as_list(choices) -> list:
@@ -74,14 +77,10 @@ def _as_list(choices) -> list:
     return [str(choice) for choice in choices] if isinstance(choices, (list, tuple)) else []
 
 
-def subject(text: str, choices=None) -> Optional[str]:
-    """The item a question decides: the first item or id its choices name, else the first one its text
-    names; None when it names none."""
-    for choice in _as_list(choices):
-        mark = _first_mark(choice)
-        if mark:
-            return mark
-    return _first_mark(text)
+def subject(text: str, choices=None) -> set[str]:
+    """The items a question decides: those its choices name, else those its text names."""
+    named = set().union(*(items(choice) for choice in _as_list(choices))) if _as_list(choices) else set()
+    return named or items(text)
 
 
 def amounts(text: str) -> set[str]:
@@ -97,19 +96,18 @@ def amounts(text: str) -> set[str]:
     return out
 
 
-def _differ(one: Optional[str], other: Optional[str]) -> bool:
-    """True only when both name an item, or both an id, and they differ: an item number and an offer id
-    cannot be told apart, so they never make a question new."""
-    return bool(one and other and one.split()[0] == other.split()[0] and one != other)
+def _differ(one: set, other: set) -> bool:
+    """True only when both name items and they share none."""
+    return bool(one and other and not one & other)
 
 
 def repeat_of(text: str, choices: list, history: list[dict]):
     """(earlier row, "answer" | "question") when this ask repeats one Rand answered on the same card,
     else None. ``history`` is that card's earlier questions, any order; only answered ones count.
 
-    "Any number of questions, never the same one twice": a question whose first item, SKU or long id is
-    not the earlier question's is about something else, so it is not a repeat of that one, however alike
-    the rest reads. A choice about another item, or at an amount his answer did not name, is not his answer."""
+    "Any number of questions, never the same one twice": a question that decides other items than the
+    earlier question did is about something else, so it is not a repeat of that one, however alike the
+    rest reads. A choice about another item, or at an amount his answer did not name, is not his answer."""
     asked = words(text)
     about = subject(text, choices)
     rows = sorted((row for row in history if row.get("status") in ANSWERED and row.get("answer")),
@@ -120,7 +118,7 @@ def repeat_of(text: str, choices: list, history: list[dict]):
         said = words(str(row["answer"]))
         if len(said) >= 2:
             for choice in choices or []:
-                if amounts(str(choice)) - amounts(str(row["answer"])) or _differ(subject(choice), subject(row["answer"])):
+                if amounts(str(choice)) - amounts(str(row["answer"])) or _differ(items(choice), items(row["answer"])):
                     continue
                 offer = words(str(choice))
                 if len(offer) >= 2 and len(offer & said) / min(len(offer), len(said)) >= ANSWER_SHARE \
