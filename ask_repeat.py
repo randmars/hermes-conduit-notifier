@@ -8,12 +8,13 @@ question on the same card is not a repeat, however many the card has asked.
 ``not_his_job``: the check that refuses today, a headless worker's ask that hands him a step a bot can
 do (his "Does it need Rand?" rules of 2026-12-06). Unchanged.
 
-``would_refuse``: the wider check (2026-12-07), REPORT-ONLY. It says whether the question should
+``would_refuse``: the wider check (2026-12-07). Soft since 2026-12-08 (Rand: "Ship it soft"): the tool
+sends a question back once and lets it through when sent again unchanged; report-only while the file
+``conduit/ask-guard.off`` exists. It says whether the question should
 reach him at all: it hands him a step a bot can do, it is a status note with nothing to decide, it
-asks about a chore only his hands can do, or it asks for a choice the rules already settle. Nothing
-is refused by it: the tool writes what it would have refused to a report (``report_line``), and a
-question that names anything gated is never even counted as a refusal. Switching a kind to refuse
-is a separate change, decided by Rand on the report's numbers.
+asks about a chore only his hands can do, or it asks for a choice the rules already settle. A
+question that names anything gated is never sent back. Every new question is written to a report
+(``report_line``) with no text in it.
 
 No I/O here: all are pure functions of the text, so the board job and the tool share them."""
 from __future__ import annotations
@@ -366,6 +367,7 @@ _OPEN_ROUTE = ("Not sent: opening a PR in Rand's own repos, commenting on a card
                "artifact.")
 
 _TRIED = re.compile(r"\btried:", re.I)
+SOFT = " If this really is a question only Rand can answer, send it again unchanged and it goes through."
 # Anything that names a gated action (AGENTS.md "Hard gates": merge, deploy, send, purchase, payment, booking,
 # delete, credential change, a write to a live system) always reaches him, whatever else it says. A wrong
 # refusal of a real approval costs far more than a reflex ask that gets through (Grok review, 2026-12-07).

@@ -26,8 +26,10 @@ def _rows(tmp_path):
     return [dict(r) for r in con.execute("select * from proposals")]
 
 
-ASK = {"text": "(this tap does not approve) Sign in to Fora Circle in Chrome on stud so Op can read the forum",
-       "choices": ["Yes, I'll sign in now", "Not now"], "recommended": "Yes, I'll sign in now"}
+# A question only Rand can answer. (Until 2026-12-08 this fixture asked him to sign in to a site himself,
+# which the soft check now sends back: see test_the_wider_check_sends_back_once_on_the_worker_path.)
+ASK = {"text": "(this tap does not approve) Two saved Logins could match the forum. Which one should Op use for the read?",
+       "choices": ["The personal Login", "The work Login"], "recommended": "The personal Login"}
 
 
 def test_headless_worker_posts_to_needs_you(monkeypatch, tmp_path):
@@ -99,13 +101,16 @@ def _report(tmp_path):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
-def test_the_wider_check_only_reports_on_the_worker_path(monkeypatch, tmp_path):
+def test_the_wider_check_sends_back_once_on_the_worker_path(monkeypatch, tmp_path):
     out = _run(monkeypatch, tmp_path, dict(HANDED))
-    assert out["ok"] and out["id"].startswith("P")  # reaches Rand: the wider check refuses nothing
-    [line] = _report(tmp_path)
-    assert line["where"] == "worker" and line["would_refuse"] == "sign-in" and line["refused_now"] is None
-    assert line["gated"] is False and line["choices"] == 2
-    assert "forum" not in json.dumps(line) and "sign in" not in json.dumps(line)  # no text in the report
+    assert out.get("error") == "not_rands_step" and out.get("kind") == "sign-in" and "send it again unchanged" in out["note"]
+    assert not work_store.path_for(tmp_path / "rand").exists() or _rows(tmp_path) == []
+    again = _run(monkeypatch, tmp_path, dict(HANDED))
+    assert again["ok"] and again["id"].startswith("P")  # sent again unchanged: it reaches Rand
+    first, second = _report(tmp_path)
+    assert first["where"] == "worker" and first["would_refuse"] == "sign-in" and first["sent_back"] is True
+    assert second["sent_back"] is False and first["refused_now"] is None
+    assert "forum" not in json.dumps(first) and "sign in" not in json.dumps(first)  # no text in the report
 
 
 def test_the_check_that_refuses_today_is_unchanged_and_reported(monkeypatch, tmp_path):
@@ -127,4 +132,5 @@ def test_a_report_that_cannot_be_written_never_fails_the_question(monkeypatch, t
         raise RuntimeError("pattern error")
 
     monkeypatch.setattr(work_tool.ask_repeat, "report_line", boom)
+    monkeypatch.setattr(work_tool.ask_repeat, "would_refuse", boom)
     assert _run(monkeypatch, tmp_path, dict(HANDED))["ok"]
