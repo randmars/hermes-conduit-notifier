@@ -1,0 +1,68 @@
+"""ask_repeat.repeat_of when one card covers several items (junkie, t_5311d38b, 2026-12-08): a question about
+another item is new, however alike the rest reads; the same question again is still a repeat.
+
+Shapes only: the three questions are written in the form of the real ones (item number, SKU, offer id,
+price, the same four choices); descriptions and ids are made up."""
+from test_turn_end_pushes import ROOT, _load
+
+ask_repeat = _load("conduit_push.ask_repeat", ROOT / "ask_repeat.py")
+
+FIRST = {"id": "P10", "status": "answered", "created_at": 1,
+         "text": "Junkie · t_aaaa1111: #342 collector kit. eBay draft $79.99 UNPUBLISHED (fits $237 room). No sold comps. "
+                 "Est. net ~$55. Recommend hold or lower ask ~$55-65, not $79.99.",
+         "choices": '["Hold #342 (recommended)", "Publish eBay draft at $79.99 as written", '
+                    '"New price (reply with $)", "Skip / Depop later"]',
+         "answer": "Publish eBay draft at $79.99 as written"}
+SECOND = {"id": "P11", "status": "answered", "created_at": 2,
+          "text": "Junkie · t_aaaa1111 · asset #339 only (SKU ROI-339, offer 111111111011): final UNPUBLISHED draft is "
+                  "$89.99 FIXED + BO decline $70. Title and description updated; NEW, 1 photo.",
+          "choices": '["Yes - publish ROI-339 offer 111111111011 at $89.99 now", "No - keep ROI-339 unpublished", '
+                     '"Set a different price for ROI-339 (name $)", "Rewrite ROI-339 copy first (say what)"]',
+          "answer": "Yes - publish ROI-339 offer 111111111011 at $89.99 now"}
+THIRD_TEXT = ("#349 collector set (SKU ROI-349, offer 222222222011). Unpublished eBay draft at $64.99 fixed, "
+              "best-offer auto-decline $49. NEW, 3 photos. Est. net ~$38. Cap left after #339 is ~$67, so $64.99 fits.")
+THIRD_CHOICES = ["Hold #349 unpublished for now", "Publish eBay draft at $64.99 as written",
+                 "Publish at a new price (type the $)", "Skip eBay / Depop later"]
+
+
+def _choices(row):
+    import json
+    return json.loads(row["choices"])
+
+
+def test_a_question_about_another_item_on_the_same_card_is_new():
+    assert ask_repeat.repeat_of(THIRD_TEXT, THIRD_CHOICES, [FIRST, SECOND]) is None
+
+
+def test_the_same_question_again_is_still_a_repeat():
+    for row in (FIRST, SECOND):
+        text = row["text"].split(": ", 1)[1]
+        hit = ask_repeat.repeat_of(text, _choices(row), [FIRST, SECOND])
+        assert hit is not None and hit[0]["id"] == row["id"], row["id"]
+
+
+def test_his_answer_offered_again_for_the_same_item_is_a_repeat():
+    hit = ask_repeat.repeat_of("Still the #342 kit: publish now?", ["Publish eBay draft at $79.99 as written", "Hold"], [FIRST])
+    assert hit == (FIRST, "answer")
+
+
+def test_a_choice_at_another_amount_is_not_the_answer_he_gave():
+    assert ask_repeat.repeat_of("The #342 kit draft was repriced.", ["Publish eBay draft at $69.99 as written", "Hold"],
+                                [FIRST]) is None
+
+
+def test_an_added_fee_alone_does_not_make_a_repeat_new():
+    earlier = {"id": "P20", "status": "answered", "created_at": 1,
+               "text": "File the late form from the company to the vendor for Box 1 $16,326.25 (paid in January; form on "
+                       "file). E-file through the service and deliver the recipient copy. Due last month; a small late "
+                       "penalty may apply.",
+               "choices": '["OK - e-file and deliver now", "Hold - do not file yet"]', "answer": "Hold - do not file yet"}
+    again = ("File the late form from the company to the vendor for Box 1 $16,326.25 (paid in January; form on file). "
+             "E-file through the service and deliver the recipient copy. Due last month; late penalty ~$140-$340 may apply.")
+    assert ask_repeat.repeat_of(again, ["OK - try e-file now", "Hold - do not file yet"], [earlier]) is not None
+
+
+def test_one_time_codes_are_not_subjects():
+    assert ask_repeat.subjects("Fresh code M5P2 or 482913 after the tap") == set()
+    assert ask_repeat.subjects("#349 (SKU ROI-349, offer 222222222011) at $64.99") == {"#349", "roi-349", "222222222011"}
+    assert ask_repeat.amounts("at $1,064.99 or €12") == {"$1064.99", "€12"}
