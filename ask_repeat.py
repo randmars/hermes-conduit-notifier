@@ -55,11 +55,12 @@ def words(text: str) -> set[str]:
 # items and they share none. An amount is not a subject, but a choice at one amount is not the answer he
 # gave at another.
 _HASH = re.compile(r"#\s?(\d{2,})\b")
-_NAMED = re.compile(r"\b(?:sku|item|asset|lot)s?\s*(?:#|number|num\.?|nbr\.?|no\.?|:)?\s*(?:[a-z]{1,12}-)?(\d{2,})\b", re.I)
+_NAMED = re.compile(r"\b(?:sku|item|asset|lot)s?\s*(?:(?:number|num\.?|nbr\.?|no\.?)\s*#?|#|:)?\s*(?:[a-z]{1,12}-)?(\d{2,})\b",
+                    re.I)
 _SKU = re.compile(r"\b(?!(?:HTTPS?|ERR|ERROR|FY|CVE|RFC|ISO|PR|TLS|SHA|MD|UTF|UTC|GMT|GPT|TY|ID|PO|AES)-)[A-Z]{2,6}-(\d{3,})\b")
 # "#" after these is a status code, pull request, year, step or line, not an item.
 _NOT_ITEM_WORD = frozenset("http https pr prs fy error err code status issue issues ticket step steps option line page row "
-                           "rows cve pull rule section part version v no number".split())
+                           "rows cve pull rule section part version v".split())
 _AMOUNT = re.compile(r"[$€£]\s?(\d[\d,]*(?:\.\d+)?)")
 
 
@@ -114,6 +115,13 @@ def amounts(text: str) -> set[str]:
     return out
 
 
+def _when(value) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _differ(one: set, other: set) -> bool:
     """True only when both name items and they share none."""
     return bool(one and other and not one & other)
@@ -124,14 +132,16 @@ def repeat_of(text: str, choices: list, history: list[dict]):
     else None. ``history`` is that card's earlier questions, any order; only answered ones count.
 
     "Any number of questions, never the same one twice": a question that decides other items than the
-    earlier question did is about something else, so it is not a repeat of that one, however alike the
-    rest reads. A choice about another item, or at an amount his answer did not name, is not his answer."""
+    earlier question did, or names an item the earlier question, its choices and his answer never named,
+    is about something else, so it is not a repeat of that one, however alike the rest reads. A choice about another item, or at an amount his answer did not name, is not his answer."""
     asked = words(text)
     about = subject(text, choices)
+    named = items(" ".join([str(text or "")] + _as_list(choices)))
     rows = sorted((row for row in history if row.get("status") in ANSWERED and row.get("answer")),
-                  key=lambda row: row.get("created_at") or 0, reverse=True)
+                  key=lambda row: _when(row.get("created_at")), reverse=True)
     for row in rows:
-        if _differ(about, subject(row.get("text"), row.get("choices"))):
+        before = items(" ".join([str(row.get("text") or ""), " ".join(_as_list(row.get("choices"))), str(row["answer"])]))
+        if _differ(about, subject(row.get("text"), row.get("choices"))) or named - before:
             continue
         said = words(str(row["answer"]))
         if len(said) >= 2:

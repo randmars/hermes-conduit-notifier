@@ -174,3 +174,34 @@ def test_item_number_written_out_is_an_item():
 
 def test_a_huge_amount_never_raises():
     assert ask_repeat.amounts("$" + "9" * 400) in ({"inf"}, set())
+
+
+def test_item_number_with_a_hash_is_an_item():
+    for text in ("item number #349", "asset number #339", "lot number #12", "SKU number #349", "item no #349"):
+        assert ask_repeat.items(text), text
+    assert ask_repeat.repeat_of(
+        "item number #349 collector kit. eBay draft $64.99 UNPUBLISHED (fits $237 room). "
+        "No sold comps. Est. net ~$38. Recommend hold or lower ask ~$38-48, not $64.99.",
+        ["Hold item number #349 (recommended)", "Publish eBay draft at $64.99 as written"], [FIRST]) is None
+
+
+def test_a_new_item_named_only_in_the_text_is_new():
+    assert ask_repeat.repeat_of(
+        "After #342: #349 collector kit. eBay draft $64.99 UNPUBLISHED (fits $237 room). No sold comps. "
+        "Est. net ~$38. Recommend hold or lower ask ~$55-65, not $64.99.",
+        ["Hold (recommended)", "Publish eBay draft at $64.99 as written"], [FIRST]) is None
+
+
+def test_another_pull_request_or_invoice_is_another_question():
+    # Rand's rule is "never the same one twice": a question about another numbered thing is a new one.
+    earlier = {"id": "P43", "status": "answered", "created_at": 1,
+               "text": "The filing for the vendor is late (pull request #353). E-file now or hold?",
+               "choices": '["OK - e-file now", "Hold - do not file yet"]', "answer": "Hold - do not file yet"}
+    assert ask_repeat.repeat_of("The filing for the vendor is late (pull request #360). E-file now or hold?",
+                                ["OK - e-file now", "Hold - do not file yet"], [earlier]) is None
+    assert ask_repeat.repeat_of(earlier["text"], ["OK - e-file now", "Hold - do not file yet"], [earlier]) is not None
+
+
+def test_odd_created_at_values_never_raise():
+    rows = [dict(FIRST, created_at="2026-12-08"), dict(SECOND, created_at=None), dict(FIRST, id="P12", created_at=3)]
+    assert ask_repeat.repeat_of(THIRD_TEXT, THIRD_CHOICES, rows) is None
