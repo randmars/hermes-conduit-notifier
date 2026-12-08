@@ -52,3 +52,12 @@ def test_live_chat_check_has_an_off_switch_and_never_fails_the_question(monkeypa
 
     monkeypatch.setattr(work_tool.ask_repeat, "not_his_job", boom)
     assert _chat(monkeypatch, tmp_path, dict(HANDED)) is None
+
+
+
+def test_every_refusal_is_soft_the_same_question_again_goes_through(monkeypatch, tmp_path):
+    first = _chat(monkeypatch, tmp_path, dict(HANDED))
+    assert first and first["error"] == "not_rands_step" and "send it again unchanged" in first["note"]
+    assert _chat(monkeypatch, tmp_path, dict(HANDED)) is None  # sent again unchanged: through
+    other = dict(HANDED, text="The read needs a signed-in session in Chrome on stud, today.")
+    assert _chat(monkeypatch, tmp_path, other) is not None  # a different question is checked afresh
