@@ -251,7 +251,7 @@ _TRIED = re.compile(r"\btried:", re.I)
 # delete, credential change, a write to a live system) always reaches him, whatever else it says. A wrong
 # refusal of a real approval costs far more than a reflex ask that gets through (Grok review, 2026-12-07).
 _GATED_ACTION = re.compile(
-    r"\b(merg\w*|deploy\w*|send|sends|sending|purchas\w*|buy|buys|buying|bought|pay|pays|paid|paying|payments?|charg\w*|"
+    r"\b(?:re-?)?(merg\w*|deploy\w*|send|sends|sending|purchas\w*|buy|buys|buying|bought|pay|pays|paid|paying|payments?|charg\w*|"
     r"refund\w*|book|books|booked|booking\w*|reserv\w*|delet\w*|wipe|wipes|wiped|wiping|eras\w*|reboot\w*|"
     r"authrestart|rotat\w*|revok\w*|publish\w*|migrat\w*|transfer\w*|wire|uninstall\w*|"
     r"apply|applied|applying|cutover|cut(ting|s)? over|switch(es|ed|ing)? over|go(es|ing)? live|turn\w*\b[^.?!]{0,10}\blive|"
@@ -280,8 +280,17 @@ _DISCLAIM = re.compile(r"(?:wants your approval\s*)?\(\s*this tap does not appro
                        r"^\s*wants your approval \(this tap does not approve\):\s*", re.I)
 
 
+# A credential change said either way round ("update the Login in 1Password", "password updated"): a credential
+# word and a change word anywhere in the same question or choice (report-only review, 2026-12-08).
+_CRED_NOUN = re.compile(r"\b(1password|2fa|mfa|totp|2-step|two[- ]step|two[- ]factor|authenticator|passkeys?|api[- ]keys?|"
+                        r"keys?|tokens?|credentials?|passwords?|secrets?|logins?)\b", re.I)
+_CRED_CHANGE = re.compile(r"\b(enabl|disabl|add|remov|chang|updat|reset|rotat|creat|issu|revok|delet|regenerat|new|switch|"
+                          r"fix|set|correct|replac|edit|renew|expir|turn)\w*\b", re.I)
+
+
 def _gated(part: str) -> bool:
-    return bool(_GATED_ACTION.search(part) or _MONEY.search(part) or _APPROVE.search(part))
+    return bool(_GATED_ACTION.search(part) or _MONEY.search(part) or _APPROVE.search(part)
+                or (_CRED_NOUN.search(part) and _CRED_CHANGE.search(part)))
 
 
 def _names_a_gate(text: str, picks: list) -> bool:
