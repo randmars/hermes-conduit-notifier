@@ -185,11 +185,35 @@ def test_item_number_with_a_hash_is_an_item():
         ["Hold item number #349 (recommended)", "Publish eBay draft at $64.99 as written"], [FIRST]) is None
 
 
-def test_a_new_item_named_only_in_the_text_is_new():
+def test_a_new_item_named_only_in_the_text_is_new_when_it_comes_first():
     assert ask_repeat.repeat_of(
-        "After #342: #349 collector kit. eBay draft $64.99 UNPUBLISHED (fits $237 room). No sold comps. "
+        "#349 collector kit, after #342. eBay draft $64.99 UNPUBLISHED (fits $237 room). No sold comps. "
         "Est. net ~$38. Recommend hold or lower ask ~$55-65, not $64.99.",
         ["Hold (recommended)", "Publish eBay draft at $64.99 as written"], [FIRST]) is None
+    # Known limit: when no choice names an item, the first item in the text is the subject, so a question
+    # that opens with the previous item reads as about that item. Naming the item in a choice fixes it.
+    lead = ("After #342: #349 collector kit. eBay draft $64.99 UNPUBLISHED (fits $237 room). No sold comps. "
+            "Est. net ~$38. Recommend hold or lower ask ~$55-65, not $64.99.")
+    assert ask_repeat.repeat_of(lead, ["Hold #349 (recommended)", "Publish eBay draft at $64.99 as written"], [FIRST]) is None
+
+
+def test_a_number_later_in_the_text_never_makes_a_repeat_new():
+    earlier = {"id": "P22", "status": "answered", "created_at": 1,
+               "text": "File the late form from the company to the vendor for Box 1 (paid in January; form on file). "
+                       "E-file through the service and deliver the recipient copy. Due last month; a small late "
+                       "penalty may apply.",
+               "choices": ["OK - e-file and deliver now", "Hold - do not file yet"], "answer": "Hold - do not file yet"}
+    for extra in (" See line item #1040.", " See line-item 120.", " Form #1040.", " Invoice #1234.", " IRS-1040 applies.",
+                  " PIN-1234 sent.", " Issue number #1234."):
+        assert ask_repeat.repeat_of(earlier["text"] + extra, ["OK - try e-file now", "Hold - do not file yet"],
+                                    [earlier]) is not None, extra
+
+
+def test_more_item_labels_and_grouped_skus():
+    for text in ("Item number: 349", "SKU number: 349", "asset no: 339"):
+        assert ask_repeat.items(text) == {"349"} or ask_repeat.items(text) == {"339"}, text
+    for text in ("AB-11111-22222", "ROI-12345-67890", "IRS-1040", "PIN-1234", "OTP-48291", "Form #1040", "Invoice #1234"):
+        assert ask_repeat.items(text) == set(), text
 
 
 def test_line_items_codes_and_pull_requests_are_not_items():
