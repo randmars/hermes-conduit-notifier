@@ -1016,6 +1016,87 @@ def test_an_ask_to_a_bot_that_cant_take_it_is_refused(bots, hermes):
     assert store_mod.Store(bots["hermes"]).list() == [] and hermes.calls == []
 
 
+class _BotDelivery:
+    """Hermes' Bot delivery door (tools.bot_live_delivery) as the plugin
+    sees it: ``owner`` is what discovery gives (an exception raises),
+    ``receipt`` what admission gives (an exception raises)."""
+
+    def __init__(self, owner=None, receipt=None):
+        self.owner = {"profile_home": "", "session_id": "", "canonical": True} if owner is None else owner
+        self.receipt = {"status": "queued"} if receipt is None else receipt
+        self.sent = []
+
+    def find_canonical_live_owner(self, home):
+        if isinstance(self.owner, BaseException):
+            raise self.owner
+        return self.owner
+
+    def deliver_to_live_owner(self, home, owner, message, **kw):
+        self.sent.append((pathlib.Path(home).name, owner, message))
+        if isinstance(self.receipt, BaseException):
+            raise self.receipt
+        return self.receipt
+
+
+@pytest.fixture
+def no_bot_chat(bots, monkeypatch):
+    """Raiden with no Bot Chat (new, or its chat archived to be replaced),
+    and Hermes' Bot delivery door standing in."""
+    monkeypatch.setitem(CHATS, "raiden", "")
+    door = _BotDelivery()
+    module = types.ModuleType("tools.bot_live_delivery")
+    module.find_canonical_live_owner = door.find_canonical_live_owner
+    module.deliver_to_live_owner = door.deliver_to_live_owner
+    monkeypatch.setitem(sys.modules, "tools", sys.modules.get("tools") or types.ModuleType("tools"))
+    monkeypatch.setitem(sys.modules, "tools.bot_live_delivery", module)
+    return door
+
+
+def test_a_note_to_a_bot_with_no_bot_chat_opens_one_through_hermes(bots, hermes, no_bot_chat):
+    told = call("work_tell", {"bot": "Raiden", "text": "Run 3 starts now."})
+    assert told["ok"] and "opens one" in told["note"], told
+    (profile, owner, message), = no_bot_chat.sent
+    # No session named: Hermes' admission makes the hidden Bot Chat with this as its first turn.
+    assert profile == "raiden" and owner["session_id"] == ""
+    assert "Furina tells you" in message and "Run 3 starts now." in message and "needs no answer" in message
+    work.flush_wakes()
+    assert hermes.named("prompt.submit") == []
+    # It counts toward the hourly cap like any note.
+    assert work._pair_count(store_mod.Store(bots["hermes"]), "raiden") == 1
+
+
+def test_an_ask_to_a_bot_with_no_bot_chat_opens_one_and_stays_open(bots, hermes, no_bot_chat):
+    asked = call("work_ask", {"bot": "raiden", "text": "Is the build green?"})
+    assert asked["ok"] and asked["ref"] == "A1" and "opens one" in asked["note"], asked
+    (_, _, message), = no_bot_chat.sent
+    assert "Furina asks you" in message and 'work_reply {"ref": "A1"' in message
+    assert store_mod.Store(bots["hermes"]).get("A1").status == "waiting"
+    assert store_mod.Store(bots["raiden"]).get("A1").status == "running"
+    work.flush_wakes()
+    assert hermes.named("prompt.submit") == []
+
+
+def test_a_bot_with_no_bot_chat_whose_hermes_is_down_is_refused_with_why(bots, hermes, no_bot_chat):
+    no_bot_chat.owner = ValueError("profile authority is not ready")
+    told = call("work_tell", {"bot": "raiden", "text": "Hi."})
+    assert told["error"] == "no_bot_chat" and "not ready" in told["note"] and "Nothing was sent" in told["note"]
+    asked = call("work_ask", {"bot": "raiden", "text": "Hi?"})
+    assert asked["error"] == "no_bot_chat" and "not ready" in asked["note"]
+    # Nothing left waiting on either side, and nothing counted.
+    assert store_mod.Store(bots["hermes"]).get(asked["ref"]).status == "failed"
+    assert store_mod.Store(bots["raiden"]).get("A1").status == "failed"
+    assert no_bot_chat.sent == [] and work._pair_count(store_mod.Store(bots["hermes"]), "raiden") == 1
+
+
+def test_a_first_delivery_hermes_may_have_taken_is_never_sent_twice(bots, hermes, no_bot_chat):
+    no_bot_chat.receipt = OSError("connection reset")
+    asked = call("work_ask", {"bot": "raiden", "text": "Is the build green?"})
+    assert asked["ok"] and "didn't confirm" in asked["note"] and "connection reset" in asked["note"]
+    assert store_mod.Store(bots["raiden"]).get("A1").status == "running"
+    told = call("work_tell", {"bot": "raiden", "text": "Hi."})
+    assert told["ok"] and "Don't send it again" in told["note"]
+
+
 def test_a_bot_with_workstreams_off_is_messaged_with_message_agent(bots, hermes):
     # Issue 799: work_ask and work_tell refuse a bot whose workstreams are
     # off, so the message_agent their refusal named must reach it.
