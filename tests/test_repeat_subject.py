@@ -143,3 +143,34 @@ def test_malformed_rows_never_raise():
             {"id": "P3", "status": "open"}, {}]
     assert ask_repeat.repeat_of(None, None, rows) is None
     assert ask_repeat.repeat_of("#349 publish?", ["Publish #349", "Hold"], rows) is None
+
+
+def test_hash_numbers_that_are_not_items():
+    for text in ("HTTP #404", "PR #35300", "FY #2026", "#2024", "step #12", "error #500", "#333333333011",
+                 "item 333333333011"):
+        assert ask_repeat.items(text) == set(), text
+    for one, two in (("HTTP #404", "HTTP #500"), ("PR #35300", "PR #36000"), ("FY #2026", "FY #2027")):
+        earlier = {"id": "P42", "status": "answered", "created_at": 1,
+                   "text": f"The filing for the vendor is late ({one}). E-file now or hold?",
+                   "choices": '["OK - e-file now", "Hold - do not file yet"]', "answer": "Hold - do not file yet"}
+        assert ask_repeat.repeat_of(f"The filing for the vendor is late ({two}). E-file now or hold?",
+                                    ["OK - e-file now", "Hold - do not file yet"], [earlier]) is not None, one
+
+
+def test_a_new_offer_id_in_the_choice_does_not_hide_the_item():
+    hit = ask_repeat.repeat_of("asset #339 only (SKU ROI-339, offer #333333333011): final UNPUBLISHED draft is $89.99.",
+                               ["Yes - publish #333333333011 at $89.99 now", "No - keep unpublished"], [SECOND])
+    assert hit is not None and hit[0] is SECOND
+
+
+def test_item_number_written_out_is_an_item():
+    for text in ("item number 349", "asset number 339", "lot number 12", "items 349", "item no. 349", "item #349"):
+        assert ask_repeat.items(text), text
+    assert ask_repeat.repeat_of(
+        "item number 349 collector kit. eBay draft $64.99 UNPUBLISHED (fits $237 room). "
+        "No sold comps. Est. net ~$38. Recommend hold or lower ask ~$38-48, not $64.99.",
+        ["Hold (recommended)", "Publish eBay draft at $64.99 as written"], [FIRST]) is None
+
+
+def test_a_huge_amount_never_raises():
+    assert ask_repeat.amounts("$" + "9" * 400) in ({"inf"}, set())

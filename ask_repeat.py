@@ -54,18 +54,36 @@ def words(text: str) -> set[str]:
 # the text only when no choice names one. Two questions are about different items only when each names
 # items and they share none. An amount is not a subject, but a choice at one amount is not the answer he
 # gave at another.
-_ITEM = re.compile(r"(?<![\w#])#\s?0*(\d{2,})\b|\b(?:sku|item|asset|lot)\s*(?:#|no\.?|:)?\s*(?:[a-z]{1,12}-)?0*(\d{2,})\b",
-                   re.I)
-_SKU = re.compile(r"\b(?!(?:HTTPS?|ERR|ERROR|FY|CVE|RFC|ISO|PR|TLS|SHA|MD|UTF|UTC|GMT|GPT|TY)-)[A-Z]{2,6}-0*(\d{3,})\b")
+_HASH = re.compile(r"#\s?(\d{2,})\b")
+_NAMED = re.compile(r"\b(?:sku|item|asset|lot)s?\s*(?:#|number|num\.?|nbr\.?|no\.?|:)?\s*(?:[a-z]{1,12}-)?(\d{2,})\b", re.I)
+_SKU = re.compile(r"\b(?!(?:HTTPS?|ERR|ERROR|FY|CVE|RFC|ISO|PR|TLS|SHA|MD|UTF|UTC|GMT|GPT|TY|ID|PO|AES)-)[A-Z]{2,6}-(\d{3,})\b")
+# "#" after these is a status code, pull request, year, step or line, not an item.
+_NOT_ITEM_WORD = frozenset("http https pr prs fy error err code status issue issues ticket step steps option line page row "
+                           "rows cve pull rule section part version v no number".split())
 _AMOUNT = re.compile(r"[$€£]\s?(\d[\d,]*(?:\.\d+)?)")
+
+
+def _item_number(digits: str) -> Optional[str]:
+    """An item number is 2-6 digits and not a year; a longer run is a listing, offer or order id."""
+    number = digits.lstrip("0") or "0"
+    if not 2 <= len(number) <= 6 or (len(number) == 4 and number[:2] in ("19", "20")):
+        return None
+    return number
 
 
 def items(text: str) -> set[str]:
     """The item numbers a question, choice or answer names."""
     text = _REFS.sub("", str(text or ""))
-    found = {a or b for a, b in _ITEM.findall(text)}
-    found |= {n for n in _SKU.findall(text) if not (len(n) == 4 and n[:2] in ("19", "20"))}
-    return {str(int(n)) for n in found}
+    found = set()
+    for hit in _HASH.finditer(text):
+        before = text[:hit.start()]
+        word = re.search(r"(\w+)\s*$", before)
+        if (before and (before[-1].isalnum() or before[-1] in "#_")) or (word and word.group(1).lower() in _NOT_ITEM_WORD):
+            continue
+        found.add(hit.group(1))
+    found.update(_NAMED.findall(text))
+    found.update(_SKU.findall(text))
+    return {number for number in map(_item_number, found) if number}
 
 
 def _as_list(choices) -> list:
@@ -91,7 +109,7 @@ def amounts(text: str) -> set[str]:
             raw = raw.replace(",", ".")  # 12,50 written the European way
         try:
             out.add(f"{float(raw.replace(',', '')):.2f}")
-        except ValueError:
+        except (ValueError, OverflowError):
             continue
     return out
 
