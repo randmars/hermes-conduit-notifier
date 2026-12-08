@@ -26,8 +26,10 @@ def _rows(tmp_path):
     return [dict(r) for r in con.execute("select * from proposals")]
 
 
-ASK = {"text": "(this tap does not approve) Sign in to Fora Circle in Chrome on stud so Op can read the forum",
-       "choices": ["Yes, I'll sign in now", "Not now"], "recommended": "Yes, I'll sign in now"}
+# A question only Rand can answer. (Until 2026-12-07 this fixture asked him to sign in to a site himself,
+# which "Does it need Rand?" sends to Op: see test_a_step_handed_to_rand_is_sent_back below.)
+ASK = {"text": "(this tap does not approve) Two saved Logins could match the forum. Which one should Op use for the read?",
+       "choices": ["The personal Login", "The work Login"], "recommended": "The personal Login"}
 
 
 def test_headless_worker_posts_to_needs_you(monkeypatch, tmp_path):
@@ -86,3 +88,36 @@ def test_not_a_kanban_worker_keeps_old_answer(monkeypatch, tmp_path):
     out = _run(monkeypatch, tmp_path, dict(ASK), task="")
     assert not out["ok"] and out["error"] in ("unavailable", "off")
     assert not work_store.path_for(tmp_path / "rand").exists()
+
+
+# ---- Does it need Rand? (ask_repeat.not_his_job) on both ask paths ----
+
+HANDED = {"text": "The forum read needs a signed-in session in Chrome on stud.",
+          "choices": ["Yes, I'll sign in now", "Not now"], "recommended": "Yes, I'll sign in now"}
+
+
+def test_a_step_handed_to_rand_is_sent_back(monkeypatch, tmp_path):
+    out = _run(monkeypatch, tmp_path, dict(HANDED))
+    assert out.get("ok") is False and out.get("error") == "not_rands_step" and out.get("kind") == "sign-in"
+    assert "Kanban card assigned to op" in out["note"]
+    assert not work_store.path_for(tmp_path / "rand").exists() or _rows(tmp_path) == []
+    # a real dead end, said as one, still reaches him
+    tried = dict(HANDED, text="Tried: Op's browser and its visible profile were both refused by the site. " + HANDED["text"])
+    assert _run(monkeypatch, tmp_path, tried)["ok"]
+
+
+def test_the_recommended_choice_decides_wherever_it_is_listed(monkeypatch, tmp_path):
+    listed_last = {"text": "The metrics proof needs a member session.",
+                   "choices": ["Add the test member to the allowlist", "Hold", "I will sign in once myself"]}
+    assert _run(monkeypatch, tmp_path, dict(listed_last))["ok"]  # one do-it-myself among real alternatives
+    out = _run(monkeypatch, tmp_path, dict(listed_last, text="The second proof needs a member session.",
+                                           recommended="I will sign in once myself"))
+    assert out.get("error") == "not_rands_step" and out.get("kind") == "sign-in"
+
+
+def test_a_status_note_and_a_look_only_ask_are_sent_back(monkeypatch, tmp_path):
+    note = _run(monkeypatch, tmp_path, {"text": "Fields verified; the result is on the card.", "choices": ["Got it", "Review later"]})
+    assert note.get("error") == "not_rands_step" and note.get("kind") == "not a question"
+    look = _run(monkeypatch, tmp_path, {"text": "Two reports disagree.", "choices": ["Yes, check read-only and report", "Not now"]})
+    assert look.get("error") == "not_rands_step" and look.get("kind") == "nothing live"
+    assert not work_store.path_for(tmp_path / "rand").exists() or _rows(tmp_path) == []

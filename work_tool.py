@@ -951,7 +951,7 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
         # myself". No count limit: a card may ask anything new. What is refused is an ask that offers him
         # an answer he already gave on this card, or re-asks in other words what he already answered.
         if same is None:
-            theirs = ask_repeat.not_his_job(text, choices)
+            theirs = ask_repeat.not_his_job(text, _as_shown(choices, recommended), "worker", who)
             if theirs is not None:
                 return {"ok": False, "error": "not_rands_step", "kind": theirs[0], "note": theirs[1]}
             since = time.time() - 30 * 86400
@@ -981,6 +981,47 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
             "note": f"On Rand's Needs you as {pid}, tied to {task}. Now block this card as needs_input naming {pid}. "
                     f"When he taps, the CoS bridge comments his answer here and unblocks the card; that comment "
                     f"is his answer at source (`needs-you-receipt {pid}`). Don't ask again."}
+
+
+def _as_shown(choices: Optional[list], recommended: str) -> list:
+    """The choices in the order Rand sees them: the recommended one first."""
+    choices = list(choices or [])
+    return ([recommended] if recommended in choices else []) + [choice for choice in choices if choice != recommended]
+
+
+def _ask_guard_off() -> bool:
+    """The switch that turns the live-chat check off without a restart: the file
+    ``conduit/ask-guard-chat.off`` under the real Hermes home (not a worker's isolated one)."""
+    try:
+        import pwd
+
+        override = os.environ.get("CONDUIT_NEEDS_YOU_HOME", "").strip()
+        root = Path(override) if override else Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes"
+        return (root / "conduit" / "ask-guard-chat.off").exists()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _not_his_job_in_chat(home: Path, args: dict) -> Optional[dict]:
+    """A new question from a live chat that should not reach Rand (ask_repeat.not_his_job): the bot is
+    told what to do instead. Recording an answer, withdrawing and rewording pass through, and so does
+    anything this check cannot read: it never fails a question by its own error."""
+    if any(str(args.get(key) or "").strip() for key in ("id", "answer", "withdraw", "replaces")):
+        return None
+    try:
+        if _ask_guard_off():
+            return None
+        text = str(args.get("text") or "")
+        choices, recommended, refused = work_coord._choices(args)
+        if not text.strip() or refused is not None:
+            return None
+        theirs = ask_repeat.not_his_job(text, _as_shown(choices, recommended), "chat", work_broker.profile_of(home))
+    except Exception:  # noqa: BLE001
+        logger.warning("conduit_push: the live-chat ask check failed; the question goes through", exc_info=True)
+        return None
+    if theirs is None:
+        return None
+    return {"ok": False, "error": "not_rands_step", "kind": theirs[0], "note": theirs[1]}
 
 
 def _handle(name: str, args: dict, session_id: Any) -> dict:
@@ -1024,6 +1065,7 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
             # Any chat of the bot's may ask a question that waits on the user
             # (Eric, 2026-11-21): its answer comes back to that chat.
             return (_answer_for_another_chat(home, args, session_id, chat)
+                    or _not_his_job_in_chat(home, args)
                     or work_coord.propose(home, work_store.Store(home), args, session_id, chat=chat))
         if room is None:
             return {"ok": False, "error": "not_bot_chat", "note": NOT_BOT_CHAT}
@@ -1033,7 +1075,8 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
         return _note(home, args)
     store = work_store.Store(home)
     if name == "work_propose":
-        return _answer_for_another_chat(home, args, session_id, "") or work_coord.propose(home, store, args, session_id)
+        return (_answer_for_another_chat(home, args, session_id, "") or _not_his_job_in_chat(home, args)
+                or work_coord.propose(home, store, args, session_id))
     if name == "work_list":
         _sweep(home, store)
         return _list(store, args)
