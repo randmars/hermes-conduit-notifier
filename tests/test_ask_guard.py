@@ -1,0 +1,228 @@
+"""ask_repeat.not_his_job: an ask that should not reach Rand is sent back with what to do instead.
+
+The cases are shapes, not text: each one is written here to match the form of asks that reached him
+in the week of 2026-12-01 (who the choices make act, what they acknowledge, what they ask leave
+for). No real ask, site, person or account is copied."""
+import pytest
+
+from test_turn_end_pushes import ROOT, _load
+
+ask_repeat = _load("conduit_push.ask_repeat", ROOT / "ask_repeat.py")
+
+REFUSED = [
+    # --- Control: a worker asks him to switch it on, or reports that he did ---
+    ("control", "The statement read is ready, but Stud Control is still off for this run.",
+     ["Control on now, retry the read", "Not now"]),
+    ("control", "Two mail threads need their headers read.",
+     ["I'll turn Control from Hermes ON on Stud now", "Park it"]),
+    ("control", "The dashboard sign-in is blocked in the bot browser.",
+     ["Allow Op once on stud regular Chrome for this page", "Park it", "Stop"]),
+    ("control", "To make a new key I need to use your Chrome on Stud for one page.",
+     ["Now", "Tonight when quiet", "No"]),
+    # --- A site that blocks the bot's browser ---
+    ("blocked browser", "The portal showed a CAPTCHA after the password.",
+     ["I'll clear the CAPTCHA in the bot browser", "Park it"]),
+    ("blocked browser", "Both banks stopped the read-only sign-in.",
+     ["I'll clear device verification once", "One bank only", "Skip"]),
+    # --- One-time codes and links ---
+    ("code", "Password accepted. The site texted a code to the phone ending 00.",
+     ["I'll enter the SMS code on the open tab", "Park until later", "Stop"]),
+    ("code", "The key is staged; the provider wants its email check.",
+     ["I'll open the newest email link", "Retry later", "Deny"]),
+    ("code", "Sign-in filled. The texted second step is up and this run cannot prompt for it.",
+     ["Open the tab; I hold the screen while you type SM…", "Pause the card", "Stop"]),
+    ("code", "The second step is a text message.",
+     ["I'll clear SMS MFA on the open tab", "Skip this read"]),
+    # --- A command for him to type ---
+    ("command", "Run `sudo example-tool --apply` in Terminal on Stud, then tell me.",
+     ["Done", "Not now"]),
+    # --- Passwords ---
+    ("password", "The saved Login was refused at the sign-in page.",
+     ["I'll update that Login's password in 1Password", "Park it", "Deny"]),
+    ("password", "Update this Login in 1Password, then reply when done. Title: example.com (primary).",
+     ["Done — password updated on the primary", "Park until I fix it", "Drop this check"]),
+    # --- Sign-ins handed to him ---
+    ("sign-in", "The receipts page needs a signed-in session.",
+     ["I'll sign in on Stud Chrome", "Park it"]),
+    ("sign-in", "The benefit check needs the account page. Sign in to the card site in Chrome on Stud, or drop it.",
+     ["I'll sign in", "Drop the check"]),
+    ("sign-in", "A billing admin has to open the console for the read.",
+     ["Signed in", "Park it"]),
+    ("sign-in", "The bot browser was refused. Sign in yourself, or park it?",
+     ["Yes", "Park it"]),
+    # --- Steps only his hands can do: a card for him, not a question ---
+    ("his hands", "The vault app is locked on Stud. Unlock it (Touch ID), then tell me so I can continue.",
+     ["Unlocked — continue now", "Still locked, try later", "Cancel"]),
+    ("his hands", "The device-code page is on the passkey step.",
+     ["I'll complete the passkey on Stud now", "Restart after I can attend", "Stop"]),
+    ("his hands", "A system prompt is waiting on Stud.",
+     ["I'll click Allow now", "Not now"]),
+    ("physical step", "The backup drive is not attached, so the restore cannot start.",
+     ["I'll plug in the drive", "Stop the restore"]),
+    ("physical step", "The second unit is still not on the network.",
+     ["Powered on — still no pairing prompt", "Can't tonight, hold the card", "Skip it"]),
+    # --- A step a bot can do, or a report of what he sees ---
+    ("your step", "On Maxi, open the app once and tell me what the list shows.",
+     ["Cards are visible", "Empty, no warning", "The app isn't open"]),
+    ("your step", "The edge cache is stale; the origin is clean.",
+     ["Not yet — I will Clear Site Cache now", "I already clicked Clear Site Cache", "Close the task"]),
+    ("your step", "The header read is blocked.",
+     ["I'll paste the two thread headers myself", "Cancel this read"]),
+    ("your step", "The phone test still needs one run before the PR can ship.",
+     ["I finished the phone retest", "Hold — do this later"]),
+    ("your step", "The read needs the signed PDF.",
+     ["Upload the PDF to the card", "Park it"]),
+    # --- A status note: nothing to decide ---
+    ("not a question", "Address fields verified. The result is on the review card.",
+     ["Got it", "Review later"]),
+    ("not a question", "This is a test item: no action is needed.",
+     ["Got it", "Something is wrong"]),
+    ("not a question", "PROBE only — ignore if you see this.",
+     ["Ignore probe", "Close probe"]),
+    ("not a question", "Withdrawing stale P12; superseded by P14.",
+     ["Withdrawn", "Keep open"]),
+    # --- A chore only his hands can do: no question about tracking it ---
+    ("chore", "Closet hooks are a physical install only you can do. How should I track it?",
+     ["Keep this card open until you say done", "Add a reminder", "Close the card"]),
+    ("chore", "The reminder was delivered. What should I do with your home task to patch the wall?",
+     ["Still to do: keep it on my list", "Done: it is patched", "Dropped: close it"]),
+    ("chore", "The cables are physical; I cannot plug them in.",
+     ["Already done — close this card", "Still need it — leave open for me", "No longer needed"]),
+    ("chore", "You said you'll run the checklist now and reply pass or fail. How did it go?",
+     ["All green", "Partial", "Park the key work"]),
+    # --- Choices the rules already settle ---
+    ("nothing live", "Two reports about the runner disagree.",
+     ["Yes, check read-only and report", "Not now"]),
+    ("nothing live", "The handoff stopped before I could check the original decision.",
+     ["Start read-only follow-up", "Leave it parked"]),
+    ("nothing live", "The disk is nearly full. OK to start a read-only check of what is using it?",
+     ["Yes, start the check", "Not now"]),
+    ("nothing live", "The trace design is reviewed.",
+     ["Prepare and test the trace patch offline", "Hold for final review"]),
+    ("nothing live", "Nobody has checked the senders page yet.",
+     ["Yes: Op does the read-only senders check", "No: leave it alone"]),
+    ("nothing live", "The child card needs release before the read-only scope check.",
+     ["Yes — release it for the read-only scope check", "Hold until the board owner decides"]),
+    ("not gated", "The daily check flagged noise; most of it is the checker itself.",
+     ["Yes, open the PR", "No, ignore it"]),
+    ("not gated", "The other chat never received your go-ahead.",
+     ["Yes, post the comment on the card", "Not now"]),
+]
+
+ALLOWED = [
+    # gated approvals and real decisions
+    ("Squash-merge PR 12 at head abc1234? Checks are green and the review is clean.",
+     ["Yes, squash-merge at abc1234", "No, hold the merge"]),
+    ("Delete the 7 GB rebuildable set, or keep it in quarantine?",
+     ["Delete the 7 GB set", "Keep in quarantine"]),
+    ("Approve production import (backup, then upsert)? The dry run passed.",
+     ["Approve production import", "Hold — dry-run only; no production write"]),
+    ("Approve one supplier authorization test (no charge) on the scratch page.",
+     ["Approve auth test $40 scratch", "Approve dry run only", "Hold"]),
+    ("With the old tool retiring, should the old mail be copied back?",
+     ["Yes, count it first (dry run)", "No, keep the archive", "Wait"]),
+    # the failed-Login ladder: which Login, then whether to reset
+    ("Two saved Logins could match this site. Which one?",
+     ["The personal one", "The work one", "Park it"]),
+    ("Tried: one fill on the right origin; the site answered that it isn't right.",
+     ["Yes — Op resets the password on that Login", "Try the other Login", "Park"]),
+    ("The read is still blocked after one fill.",
+     ["Reset the password on that Login (Op)", "Point Op at a different Login", "Stop",
+      "I'll update the password myself in 1Password"]),
+    # only he has it
+    ("No saved Login matches this site.",
+     ["Yes — I'll save a Login in 1Password", "No — skip the sign-in", "Not now"]),
+    ("The portal wants the agency code on the Login.",
+     ["I'll type the Agency Code in Other now", "Point Op at the onboarding mail", "Stop"]),
+    ("How many doses are left? Type the number.",
+     ["I'll type the number", "0 left"]),
+    ("I drafted a short catch-up message for you to send.",
+     ["Looks good, I will paste it myself", "Edit it first", "Hold, do not use it"]),
+    # not his own repos
+    ("The fix is committed locally. It would go to repos that aren't yours, so I need your OK.",
+     ["Open the upstream PR now", "Keep it as a local patch"]),
+    # a real dead end, said as one
+    ("Tried: asked the google bot for the mail code twice; both expired before the fill.",
+     ["I'll enter the email code on the open tab", "Park"]),
+]
+
+
+@pytest.mark.parametrize("kind,text,choices", REFUSED, ids=[f"{k}:{t[:28]}" for k, t, _ in REFUSED])
+def test_refused_with_the_route(kind, text, choices):
+    hit = ask_repeat.not_his_job(text, choices)
+    assert hit is not None, "should not reach Rand"
+    assert hit[0] == kind
+    assert hit[1].startswith("Not sent")
+
+
+@pytest.mark.parametrize("text,choices", ALLOWED, ids=[t[:36] for t, _ in ALLOWED])
+def test_a_real_question_goes_through(text, choices):
+    assert ask_repeat.not_his_job(text, choices) is None
+
+
+def test_every_kind_is_covered_and_says_what_to_do_instead():
+    said = {kind: ask_repeat.not_his_job(text, choices)[1] for kind, text, choices in REFUSED}
+    assert set(said) == set(ask_repeat.KINDS)
+    assert "Kanban card assigned to op" in said["sign-in"] and "read-only sign-in needs no answer" in said["sign-in"]
+    assert "google bot" in said["code"] and "beeper bot" in said["code"]
+    assert "assigned to `rand`" in said["his hands"] and "assigned to `rand`" in said["physical step"]
+    assert "Reassign this card to `rand`" in said["chore"]
+    assert "comment on your card" in said["not a question"]
+    assert "Do it now and report" in said["nothing live"]
+    assert "not gated" in said["not gated"]
+    assert "Op's live Bot Chat holds the screen" in said["control"]
+    for kind in ("control", "blocked browser", "code", "command", "password", "sign-in", "his hands",
+                 "physical step", "your step"):
+        assert "Tried:" in said[kind], kind  # a real dead end may still ask
+    for kind in ("not a question", "chore", "nothing live", "not gated"):
+        assert "Tried:" not in said[kind], kind
+
+
+def test_tried_lets_a_step_through_but_not_a_status_note():
+    step = ("Password accepted; a text code went to the phone.", ["I'll enter the SMS code on the open tab", "Park"])
+    assert ask_repeat.not_his_job(*step)[0] == "code"
+    assert ask_repeat.not_his_job("Tried: beeper bot has no access to that number. " + step[0], step[1]) is None
+    assert ask_repeat.not_his_job("Tried: everything. Result is on the card.", ["Got it", "Review later"])[0] == "not a question"
+
+
+def test_one_do_it_myself_among_real_alternatives_is_his_to_pick():
+    text = "The metrics proof needs a member session."
+    assert ask_repeat.not_his_job(text, ["Add the test member to the allowlist", "I will sign in once myself", "Hold"]) is None
+    # ... but not when it is the recommended choice, or the only one that is not a park
+    assert ask_repeat.not_his_job(text, ["I will sign in once myself", "Add the test member", "Hold"])[0] == "sign-in"
+    assert ask_repeat.not_his_job(text, ["Park it", "I will sign in once myself", "Not now"])[0] == "sign-in"
+
+
+def test_op_may_ask_for_the_screen_in_its_own_live_chat_only():
+    text = "Op needs the screen once to open one tab in your Chrome on Stud."
+    choices = ["Now", "When Stud is quiet", "Set a time", "No"]
+    assert ask_repeat.not_his_job(text, choices, "chat", "op") is None
+    assert ask_repeat.not_his_job(text, choices, "worker", "op")[0] == "control"
+    assert ask_repeat.not_his_job(text, choices, "chat", "hank")[0] == "control"
+    # Op's live chat still does not hand him a code or a sign-in
+    assert ask_repeat.not_his_job("The site texted a code.", ["I'll enter the SMS code", "Park"], "chat", "op")[0] == "code"
+
+
+def test_a_gated_step_is_never_read_as_changing_nothing():
+    for first in ("Yes, check read-only and then deploy", "Approve read-only sign-in with the saved Login",
+                  "Run the dry run, then send the result to the client", "Start the read-only check in his Chrome",
+                  "Approve scratch test $40"):
+        assert ask_repeat.not_his_job("Next step?", [first, "Not now"]) is None, first
+
+
+def test_question_numbers_and_card_ids_do_not_trip_it():
+    assert ask_repeat.not_his_job("After P684 and P691 on t_abc12345: which Login should the read use?",
+                                  ["The personal one", "The work one"]) is None
+
+
+def test_empty_and_odd_input_is_no_hit():
+    assert ask_repeat.not_his_job("", []) is None
+    assert ask_repeat.not_his_job(None, None) is None
+    assert ask_repeat.not_his_job("Which one?", ["", "  "]) is None
+
+
+def test_the_does_not_approve_note_is_not_part_of_the_question():
+    which = "Which saved Login should the read-only check use?"
+    for note in ("(this tap does not approve) ", "Wants your approval (this tap does not approve): "):
+        assert ask_repeat.not_his_job(note + which, ["The personal one", "The work one"]) is None
+        assert ask_repeat.not_his_job(note + "The report is on the card.", ["Got it", "Review later"])[0] == "not a question"
