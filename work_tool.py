@@ -2198,19 +2198,20 @@ FIRST_LOOKUP_S = 15.0
 FIRST_DELIVERY_S = 30.0
 
 
-def _fail_ask_side(side: work_store.Store, ref: str, error: str, tries: int = 3) -> bool:
+def _fail_ask_side(side: work_store.Store, ref: str, error: str, tries: int = 3) -> str:
     """Fails one side of an ask that was never delivered, trying again while
-    its store is busy. False when it couldn't."""
+    its store is busy: "failed", "settled" when it was already answered or
+    closed (nothing to fail), or "stuck" when it couldn't be written."""
     for attempt in range(tries):
         try:
-            side.update(ref, only_if=work_store.ACTIVE, status="failed", error=error)
-            return True
+            stored = side.update(ref, only_if=work_store.ACTIVE, status="failed", error=error)
+            return "failed" if stored is not None else "settled"
         except Exception:  # noqa: BLE001 — a locked store, most likely
             logger.debug("conduit_push: couldn't fail one side of an unsent ask", exc_info=True)
             if attempt + 1 < tries:
                 time.sleep(0.2 * (attempt + 1))
-    logger.warning("conduit_push: an unsent ask stays open on the other side (%s)", ref)
-    return False
+    logger.warning("conduit_push: an unsent ask stays open (%s)", ref)
+    return "stuck"
 
 
 def _receipt_outcome(receipt: Any) -> tuple[str, str]:
@@ -2296,8 +2297,10 @@ def _first_delivery(target_home: Path, text: str,
             receipt = deliver_to_live_owner(target_home, owner, text, delivery_id=delivery_id)
         except BaseException as caught:  # noqa: BLE001 — read below
             error = caught
+        # Read (a receipt may be read back) before the lock: the caller waits on it only briefly.
+        outcome = ended(receipt, error)
         with lock:
-            state["outcome"] = ended(receipt, error)
+            state["outcome"] = outcome
             gave_up = state.get("gave_up", False)
             finished.set()
         if gave_up and late is not None:
@@ -2463,12 +2466,13 @@ def _ask(home: Path, store: work_store.Store, args: dict, coordinator: str) -> d
         busy = _busy_note(target_home, target_chat, name)
         _queue_wake(target_home, target_chat, line, kind="ask", ref=theirs.ref)
     else:
-        def unsent(why: str) -> tuple[str, bool]:
+        def unsent(why: str) -> tuple[str, str]:
             """Both sides of an ask Hermes never took fail: what to say, and
-            whether ours did."""
+            how ours ended ("failed", "settled" when it was answered or
+            closed meanwhile, or "stuck")."""
             failed = f"{name} has no Bot Chat and Hermes couldn't open one ({why})"
             left = ""
-            if not _fail_ask_side(target_store, theirs.ref, failed):
+            if _fail_ask_side(target_store, theirs.ref, failed) == "stuck":
                 # Never delivered, so no turn of theirs was woken for it; an
                 # answer to it finds ours failed and goes nowhere.
                 left = f" {theirs.ref} may still show as open on {name}'s side; it was never delivered."
@@ -2477,8 +2481,10 @@ def _ask(home: Path, store: work_store.Store, args: dict, coordinator: str) -> d
         def late(outcome: str, why: str) -> None:
             if outcome != "unsent":
                 return
-            told, closed = unsent(why)
-            still = "" if closed else f" Close {asked.ref} with work_close; it couldn't be closed here."
+            told, ours = unsent(why)
+            if ours == "settled":
+                return  # answered or withdrawn meanwhile: nothing was lost
+            still = "" if ours == "failed" else f" Close {asked.ref} with work_close; it couldn't be closed here."
             chat = _bot_chat_of(home) or coordinator
             if chat:
                 _queue_wake(home, chat, f"- {asked.ref}: your ask “{asked.title}” never reached {name}: {told} "
@@ -2486,10 +2492,15 @@ def _ask(home: Path, store: work_store.Store, args: dict, coordinator: str) -> d
 
         outcome, why = _first_delivery(target_home, _wake_text([line], {line}), late=late)
         if outcome == "unsent":
-            told, closed = unsent(why)
-            if not closed:
+            told, ours = unsent(why)
+            if ours == "stuck":
                 # Not swallowed: an ask of ours left waiting would be asked again beside it.
                 raise RuntimeError(f"{asked.ref} was never sent but couldn't be marked failed")
+            if ours == "settled":
+                now = store.get(asked.ref)
+                return {"ok": True, "ref": asked.ref, "bot": name, "status": now.status if now else "",
+                        "note": f"{asked.ref} was settled meanwhile ({now.status if now else 'closed'}); "
+                                "Hermes didn't take the message, so don't count on more."}
             return {"ok": False, "ref": asked.ref, "error": "no_bot_chat",
                     "note": f"{told} Nothing was sent; try again once {name}'s Hermes runs."}
         busy = (f" {name} had no Bot Chat, so Hermes opens one with this ask." if outcome == "sent" else
@@ -2534,7 +2545,10 @@ def _tell(home: Path, store: work_store.Store, args: dict, coordinator: str = ""
 
         def late(outcome: str, why: str) -> None:
             # Only this settles a row whose send outlived its time limit.
-            store.outbox_done(row, "refused" if outcome == "unsent" else "accepted")
+            try:
+                store.outbox_done(row, "refused" if outcome == "unsent" else "accepted")
+            except Exception:  # noqa: BLE001 — the row still counts; the sender must hear anyway
+                logger.debug("conduit_push: couldn't settle a late note's row", exc_info=True)
             if outcome != "unsent":
                 return
             chat = _bot_chat_of(home) or coordinator

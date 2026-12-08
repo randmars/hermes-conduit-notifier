@@ -1245,6 +1245,38 @@ def test_only_the_late_answer_settles_a_note_that_outlived_its_time_limit(bots, 
     assert _until(lambda: rows()[0]["outcome"] == "refused")
 
 
+def test_a_late_refusal_of_an_ask_answered_meanwhile_tells_nobody_its_lost(bots, hermes, no_bot_chat, monkeypatch):
+    release = _slow_send(monkeypatch, {"status": "refused", "reason": "held_not_sent"})
+    assert call("work_ask", {"bot": "raiden", "text": "Is the build green?"})["ok"]
+    as_bot(monkeypatch, bots, "raiden")
+    monkeypatch.setitem(CHATS, "raiden", "20261031_raiden_botchat")
+    assert call("work_reply", {"ref": "A1", "text": "Green."}, session_id="20261031_raiden_botchat")["ok"]
+    work.flush_wakes()
+    hermes.calls.clear()
+    release.set()
+    time.sleep(0.3)
+    assert store_mod.Store(bots["hermes"]).get("A1").status == "done"
+    assert store_mod.Store(bots["raiden"]).get("A1").status == "done"
+    work.flush_wakes()
+    assert not any("never reached" in params.get("text", "") for _, params, _ in hermes.named("prompt.submit"))
+
+
+def test_a_late_note_refusal_still_tells_the_sender_when_its_row_cant_be_settled(bots, hermes, no_bot_chat,
+                                                                                  monkeypatch):
+    release = _slow_send(monkeypatch, {"status": "refused", "reason": "held_not_sent"})
+    assert call("work_tell", {"bot": "raiden", "text": "Run 3 starts now."})["ok"]
+
+    def locked(self, item, outcome):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store_mod.Store, "outbox_done", locked)
+    release.set()
+    assert _until(lambda: work._wakes)
+    work.flush_wakes()
+    (_, params, _), = hermes.named("prompt.submit")
+    assert "Your note to Raiden" in params["text"]
+
+
 def test_an_unsent_ask_whose_other_side_stays_locked_says_so(bots, hermes, no_bot_chat, monkeypatch):
     no_bot_chat.owner = ValueError("profile authority is not ready")
     real = store_mod.Store.update
