@@ -121,7 +121,7 @@ _STEPS = (
                 r"\byour (chrome|safari) on (stud|maxi)\b", re.I),
      re.compile(r"\bcontrol\b[^.?!]{0,25}\b(on|confirmed|enabled|granted)\b|\b(turn|switch|enable|allow|grant)\w*\b"
                 r"[^.?!]{0,40}\bcontrol\b|\b(free|open) stud chrome\b|\bscreen is free\b|\bhold(s|ing)? (the )?screen\b|"
-                r"\bcobrowse\b|\bop\b\W{0,6}(bot )?screen\b|\b(stud|his|your) (real|daily|regular) chrome\b|"
+                r"\bop\b\W{0,6}(bot )?screen\b|\b(stud|his|your) (real|daily|regular) chrome\b|"
                 r"\bop (uses|drives)\b[^.?!]{0,20}\b(chrome|safari)\b|\blet op drive\b|"
                 + _ME + _SOON + r"open\b[^.?!]{0,20}\bhermes desktop\b", re.I)),
     ("command",
@@ -216,7 +216,7 @@ def _ack(choice: str) -> set:
     """The words of a choice when every one of them only acknowledges, else an empty set."""
     words = set(re.findall(r"[a-z]+", choice.lower()))
     return words if words and words <= _ACK_WORDS else set()
-_NOTICE = re.compile(r"\bno action is needed\b|\bthis is a test (item|card)\b|\bis obsolete\b|\bwithdrawing stale\b|"
+_NOTICE = re.compile(r"\bno action is needed\b|\bthis is a test (item|card)\b|\bwithdrawing stale\b|"
                      r"\bduplicate dismiss\b|\bdismiss (this|accidental)\b|\btest card\b[^.?!]{0,20}\bignore\b|"
                      r"\bprobe only\b|\bignore if you see this\b", re.I)
 _STATUS = ("Not sent: this is a status note, not a question. Nothing in it is for Rand to decide, so it does not go "
@@ -225,8 +225,7 @@ _STATUS = ("Not sent: this is a status note, not a question. Nothing in it is fo
 
 # ---- A hands-only chore: no question about tracking it (2026-12-07) ----
 _CHORE = re.compile(r"\bphysical (install|work|step)\b[^?!]{0,80}\b(only you|i can['’]t)\b[^?!]{0,80}\bhow should\b|"
-                    r"\bwhat should i do with your (home )?task\b|"
-                    r"\byou said you(['’]ll| will)\b[^.?!]{0,60}\b(reply|report)\b", re.I)
+                    r"\bwhat should i do with your (home )?task\b", re.I)
 _CHORE_PICK = re.compile(r"\bi haven['’]t finished\b|\bi finished\b|\bi['’]m dropping it\b|\bkeep it on my list\b|"
                          r"\bi['’]ll do the \w+ myself\b|^\W*(still to do|mark it done|already done|still pending)\b|"
                          r"\bleave (it )?open for me\b|^\W*done:\s", re.I)
@@ -243,8 +242,6 @@ _GATED = re.compile(r"\b(merge|deploy|send|purchase|buy|pay|delete|wipe|install|
 _DRY = r"(read[- ]only|offline|dry[- ]run|rehearsal|scratch|fixture)"
 _DRY_PICK = re.compile(r"^\W*(yes\W+)?(?:(?:op|sis|roi|lin|hank|leo|nellie|thot|\w+bot)\s+)?(start|run|do|finish|check|verify|"
                        r"look|prepare|authorize|approve|re-?run|begin|recheck|release)e?s?\b[^.?!]{0,60}\b" + _DRY + r"\b", re.I)
-_LOOK_PICK = re.compile(r"^\W*(yes\W+)?(check|verify|inspect|read|look (at|it up|into)|identify|compare|recheck|"
-                        r"prepare|draft)\b(?![^.?!]*\b(fix|change|update|edit|remove|move|replace|continue)\b)", re.I)
 _PLAN_ASK = re.compile(r"\bshould i (prepare|draft|write up|scope)\b[^.?!]{0,80}\b(design|plan|draft|proposal)\b", re.I)
 _DRY_ASK = re.compile(r"\b(ok|okay|may i|can i|should i|approve|authorize)\b[^.?!]{0,60}\b" + _DRY + r"\b[^.?!]{0,80}\?",
                       re.I)
@@ -267,56 +264,33 @@ _GATED_ACTION = re.compile(
     r"\b(merg\w*|deploy\w*|send|sends|sending|purchas\w*|buy|buys|buying|bought|pay|pays|paid|paying|payments?|charg\w*|"
     r"refund\w*|book|books|booked|booking\w*|reserv\w*|delet\w*|wipe|wipes|wiped|wiping|eras\w*|reboot\w*|"
     r"authrestart|rotat\w*|revok\w*|publish\w*|migrat\w*|transfer\w*|wire|uninstall\w*|"
-    r"apply|applied|applying|cutover|roll ?out|rollback|roll back|invoice\w*|refill)\b|"
+    r"apply|applied|applying|cutover|roll ?out|rollback|roll back|invoice\w*|refill|sent|merged|deployed|deleted|restarted|"
+    r"rebooted|installed|released|published|migrated|transferred|rotated|revoked|wiped|erased|refunded|reserved)\b|"
     # a restart of a machine or service, not "restart the device-code flow after I can attend"
-    r"\brestart\w*\b(?!\s*:)(?!\W+(the\s+)?(device[- ]?code|sign[- ]?in|log[- ]?in|login|flow|test|retest|check|read|after|when|later)\b)|"
+    r"\brestart\w*\b(?!\s*:)(?!\W+(the\s+)?(device[- ]?code|sign[- ]?in|log[- ]?in|login|flow|test|retest)\b)|"
     r"(?<!physical )\binstall\w*|"                                  # "a physical install" is a chore
-    r"\breleas\w*\b(?!\s+(it|them|this card|the card|the hold|for)\b)|"  # a card released for read-only work is not a release
+    r"\breleas\w*|"
     r"\bcredential change|\bpassword reset|\breset\w* (the |his |a |that )?password|\b(change|update)\w* (the |his )?2fa",
     re.I)
 _MONEY = re.compile(r"[$€£]\s?\d")
 _APPROVE = re.compile(r"\bapprov\w*", re.I)                     # a choice that approves something is an approval tap
 # A site sending him a code is not his send: taken out before looking for gated words.
-_CODE_SENT = re.compile(r"\b(sen[dt]|text(ed|s)?|e-?mail(ed|s)?)\b[^.?!]{0,40}\b(code|otp|link|passcode)\b", re.I)
+_CODE_SENT = re.compile(r"\b(sent|texted|emailed)\b[^.?!]{0,40}\b(code|otp|link|passcode)\b", re.I)
 
 
-# Background is not what is asked: "I would send nothing", "Hermes restarted at 6", "Park reboot, not now".
-_NEGATED = re.compile(r"\b(no|not|never|nothing|without|don['’]?t|doesn['’]?t|didn['’]?t|won['’]?t|cannot|can['’]?t|"
-                      r"isn['’]?t|wasn['’]?t|aren['’]?t)\b[^.?!,;:—–()]{0,40}", re.I)
-_NOTHING = re.compile(r"\b\w+\s+nothing\b", re.I)
-_PAST = re.compile(r"\b(?<!be )(?<!being )(merged|deployed|sent|purchased|bought|paid|charged|refunded|booked|reserved|deleted|"
-                   r"wiped|erased|restarted|rebooted|rotated|revoked|published|released|migrated|transferred|installed|"
-                   r"uninstalled|applied)\b", re.I)
-# A photo, a screenshot or exact steps sent to a bot is not a send on his behalf.
-_PRIVATE_SEND = re.compile(r"\b(re-?)?send\w*\b[^.?!]{0,30}\b(screenshots?|photos?|pictures?|copies|copy|taps|steps|details|"
-                           r"headers?|prompts?|metrics|review)\b", re.I)
-_SENTENCES = re.compile(r"[^.?!]+[.?!]*")
-
-
-def _asked(text: str) -> str:
-    """What the text asks: its first sentence and every sentence with a question mark; all of it when
-    nothing in it is a question."""
-    sentences = [part for part in _SENTENCES.findall(text) if part.strip()]
-    if not any("?" in part for part in sentences):
-        return text
-    return " ".join(sentences[:1] + [part for part in sentences[1:] if "?" in part])
+# The note some askers put in front of a question; it is not part of what is asked.
+_DISCLAIM = re.compile(r"(?:wants your approval\s*)?\(?\s*this tap does not approve[^):]*\)?:?\s*", re.I)
 
 
 def _gated(part: str) -> bool:
-    for scrub in (_CODE_SENT, _PRIVATE_SEND, _NOTHING, _NEGATED, _PAST):
-        part = scrub.sub(" ", part)
-    return bool(_GATED_ACTION.search(part))
+    return bool(_GATED_ACTION.search(_CODE_SENT.sub(" ", part)) or _MONEY.search(part) or _APPROVE.search(part))
 
 
 def _names_a_gate(text: str, picks: list) -> bool:
-    """True when the question asks for a gated action: in what it asks, or in a choice that does
-    something (a park or a decline names what it holds, not what he is asked to do)."""
-    if _gated(_asked(text)):
-        return True
-    return any(_gated(pick) or _MONEY.search(pick) or _APPROVE.search(_NEGATED.sub(" ", pick))
-               for pick in picks if not _PARK.match(pick))
-# The note some askers put in front of a question; it is not part of what is asked.
-_DISCLAIM = re.compile(r"(?:wants your approval\s*)?\(?\s*this tap does not approve[^):]*\)?:?\s*", re.I)
+    """True when a gated action, an amount of money or an approval is named anywhere in the question or
+    in any choice. Nothing is scrubbed first: a second review showed every scrub (negations, past
+    tense, parks, "background" sentences) could hide a real approval."""
+    return _gated(text) or any(_gated(pick) for pick in picks)
 
 
 KINDS = tuple(kind for kind, _q, _p in _STEPS) + ("not a question", "chore", "nothing live", "not gated")
@@ -376,8 +350,7 @@ def not_his_job(text: str, choices: list, where: str = "worker", profile: str = 
 
     # A choice the rules already settle. Only when the recommended choice names nothing gated.
     if first and not _GATED.search(first):
-        only_parks_beside_it = len(picks) >= 2 and all(_PARK.match(pick) for pick in picks[1:])
-        if (_DRY_PICK.search(first) or (_LOOK_PICK.search(first) and only_parks_beside_it)
+        if (_DRY_PICK.search(first)
                 or ((_DRY_ASK.search(text) or _PLAN_ASK.search(text)) and not _GATED.search(text))):
             return "nothing live", _DRY_ROUTE
     if _OPEN_PICK.search(first) and not _NOT_OURS.search(text + " " + first):
