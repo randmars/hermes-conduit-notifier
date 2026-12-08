@@ -205,3 +205,11 @@ def test_another_pull_request_or_invoice_is_another_question():
 def test_odd_created_at_values_never_raise():
     rows = [dict(FIRST, created_at="2026-12-08"), dict(SECOND, created_at=None), dict(FIRST, id="P12", created_at=3)]
     assert ask_repeat.repeat_of(THIRD_TEXT, THIRD_CHOICES, rows) is None
+
+
+def test_an_id_written_in_groups_is_not_an_item():
+    assert ask_repeat.items("offer #12-34567-89012") == set()
+    hit = ask_repeat.repeat_of("asset #339 only (SKU ROI-339, offer #12-34567-89012): final UNPUBLISHED draft is $89.99.",
+                               ["Yes - publish ROI-339 offer #13-99999-11111 at $89.99 now", "No - keep ROI-339 unpublished"],
+                               [SECOND])
+    assert hit is not None and hit[0] is SECOND
