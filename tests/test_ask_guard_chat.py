@@ -104,3 +104,32 @@ def test_a_record_that_cannot_be_kept_lets_the_question_through(monkeypatch, tmp
     (tmp_path / "rand" / "conduit").mkdir(parents=True)
     (tmp_path / "rand" / "conduit" / "ask-guard-refused.json").mkdir()  # cannot be replaced by a file
     assert _ask(monkeypatch, tmp_path, dict(HANDED)) is None
+
+
+def test_a_gate_word_past_the_shortening_still_counts(monkeypatch, tmp_path):
+    ask = dict(HANDED, choices=["Yes, I will sign in on Stud Chrome in my own browser session and then merge PR 42",
+                                "Not now"], recommended="")
+    assert _ask(monkeypatch, tmp_path, ask) is None
+
+
+def test_a_broken_record_lets_the_question_through(monkeypatch, tmp_path):
+    path = tmp_path / "rand" / "conduit" / "ask-guard-refused.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{")
+    assert _ask(monkeypatch, tmp_path, dict(HANDED)) is None  # the check's own error never sends back
+    assert json.loads(path.read_text())  # and a good record is kept from then on
+    assert _ask(monkeypatch, tmp_path, dict(HANDED)) is None
+
+
+def test_two_askers_at_once_both_keep_their_resend(monkeypatch, tmp_path):
+    import threading
+
+    monkeypatch.setenv("CONDUIT_NEEDS_YOU_HOME", str(tmp_path / "rand"))
+    shown = ["Yes, I'll sign in now", "Not now"]
+    first = []
+    threads = [threading.Thread(target=lambda n=n: first.append(work_tool._refused_before(f"chat:p{n}", "q", shown)))
+               for n in range(12)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert first == [False] * 12
+    assert all(work_tool._refused_before(f"chat:p{n}", "q", shown) for n in range(12))

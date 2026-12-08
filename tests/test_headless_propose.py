@@ -134,3 +134,22 @@ def test_a_report_that_cannot_be_written_never_fails_the_question(monkeypatch, t
     monkeypatch.setattr(work_tool.ask_repeat, "report_line", boom)
     monkeypatch.setattr(work_tool.ask_repeat, "would_refuse", boom)
     assert _run(monkeypatch, tmp_path, dict(HANDED))["ok"]
+
+
+def test_a_gated_question_the_old_check_would_refuse_reaches_rand(monkeypatch, tmp_path):
+    # Review of PR 15: the old worker check does not look at gates; a gated question is never sent back.
+    gated = {"text": "Deploy is blocked. Update the password in 1Password yourself.", "choices": ["Do it", "Not now"]}
+    first = _run(monkeypatch, tmp_path, dict(gated))
+    assert first.get("error") == "not_rands_step" and "send it again unchanged" in first["note"]
+    assert _run(monkeypatch, tmp_path, dict(gated))["ok"]  # sent again unchanged: it reaches Rand
+
+
+def test_a_gate_word_past_the_shortening_still_counts(monkeypatch, tmp_path):
+    # The choice is cut at 60 characters before the check; the gate word after the cut still counts.
+    ask = {"text": "The forum read needs a signed-in session in Chrome on stud.",
+           "choices": ["Yes, I will sign in on Stud Chrome in my own browser session and then merge PR 42", "Not now"]}
+    assert _run(monkeypatch, tmp_path, dict(ask))["ok"]
+
+
+def test_a_rewording_is_not_sent_back_on_the_worker_path(monkeypatch, tmp_path):
+    assert _run(monkeypatch, tmp_path, dict(HANDED, replaces="P3")).get("error") != "not_rands_step"

@@ -284,3 +284,9 @@ def test_a_word_ending_in_s_is_not_cut_to_a_label():
     assert not (_singular("press") & _NOT_ITEM_WORD)
     assert _singular("policies") & _NOT_ITEM_WORD
     assert _singular("boxes") & _NOT_ITEM_WORD
+
+
+def test_plural_labels_after_review():
+    from ask_repeat import _singular, _NOT_ITEM_WORD
+    assert not (_singular("pres") & _NOT_ITEM_WORD)
+    assert _singular("nos") & _NOT_ITEM_WORD and _singular("cases") & _NOT_ITEM_WORD

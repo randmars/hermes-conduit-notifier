@@ -951,13 +951,22 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
         # myself". No count limit: a card may ask anything new. What is refused is an ask that offers him
         # an answer he already gave on this card, or re-asks in other words what he already answered.
         if same is None:
+            gate = _gate_named(args)
             theirs = ask_repeat.not_his_job(text, choices)
             if theirs is not None:
-                _report_ask("worker", who, text, _as_shown(choices, recommended), theirs[0])
-                return {"ok": False, "error": "not_rands_step", "kind": theirs[0], "note": theirs[1]}
-            soft = _soft_check("worker", who, "task:" + task, text, _as_shown(choices, recommended), None)
-            if soft is not None:
-                return soft
+                shown = _as_shown(choices, recommended)
+                # A question that names anything gated always reaches Rand: the check that refuses today
+                # sends it back only once, and the same question sent again unchanged goes through.
+                if not gate or not _refused_before("task:" + task, text, shown):
+                    _report_ask("worker", who, text, shown, theirs[0], sent_back=gate)
+                    return {"ok": False, "error": "not_rands_step", "kind": theirs[0],
+                            "note": theirs[1] + (ask_repeat.SOFT if gate else "")}
+            if gate or _not_a_new_ask(args):
+                _report_ask("worker", who, text, _as_shown(choices, recommended), None)
+            else:
+                soft = _soft_check("worker", who, "task:" + task, text, _as_shown(choices, recommended), None, args)
+                if soft is not None:
+                    return soft
             since = time.time() - 30 * 86400
             history = [row for row in store.proposals_answered(since=since, limit=1000) if row.get("source_id") == task]
             again = ask_repeat.repeat_of(text, choices, history)
@@ -1028,6 +1037,23 @@ def _guard_home() -> Path:
     return Path(override) if override else Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes"
 
 
+def _gate_named(args: dict) -> bool:
+    """True when the question as the asker wrote it, before any shortening, or any of its choices names
+    a gated action, money or an approval: such a question always reaches Rand. True on any error."""
+    try:
+        raw = args.get("choices")
+        picks = [str(choice) for choice in raw] if isinstance(raw, list) else [str(raw or "")]
+        picks.append(str(args.get("recommended") or ""))
+        return ask_repeat.names_a_gate(str(args.get("text") or ""), picks)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _not_a_new_ask(args: dict) -> bool:
+    """Recording an answer, withdrawing and rewording are not new questions."""
+    return any(str(args.get(key) or "").strip() for key in ("id", "answer", "withdraw", "replaces"))
+
+
 def _ask_guard_off() -> bool:
     """The switch back to report-only, with no restart: the file ``conduit/ask-guard.off`` under the real
     Hermes home. While it exists the wider check only reports."""
@@ -1044,39 +1070,59 @@ def _refused_before(asker: str, text: str, choices: list) -> bool:
     was sent back before, or when the record cannot be kept."""
     import hashlib
 
+    import fcntl
+    import tempfile
+
     path = _guard_home() / "conduit" / "ask-guard-refused.json"
     key = hashlib.sha256(json.dumps([asker, " ".join(str(text).split()), [str(c) for c in choices or []]])
                          .encode()).hexdigest()[:32]
     now = time.time()
     try:
-        seen = json.loads(path.read_text()) if path.exists() else {}
-        if not isinstance(seen, dict):
-            seen = {}
-    except (OSError, ValueError):
-        seen = {}
-    seen = {k: v for k, v in seen.items() if isinstance(v, (int, float)) and now - v < 7 * 86400}
-    if key in seen:
-        return True
-    seen[key] = now
-    try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(seen))
-        os.replace(tmp, path)
+        lock = os.open(path.with_name(path.name + ".lock"), os.O_WRONLY | os.O_CREAT, 0o600)
     except OSError:
         return True  # cannot keep the record: let the question through rather than refuse it for good
-    return False
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            seen = json.loads(path.read_text()) if path.exists() else {}
+        except (OSError, ValueError):
+            seen = None
+        if not isinstance(seen, dict):
+            seen, unreadable = {}, True  # a broken record: start a new one, and this question goes through
+        else:
+            unreadable = False
+        seen = {k: v for k, v in seen.items() if isinstance(v, (int, float)) and now - v < 7 * 86400}
+        if key in seen:
+            return True
+        seen[key] = now
+        fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w") as out:
+                out.write(json.dumps(seen))
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return True
+        return unreadable
+    except OSError:
+        return True
+    finally:
+        os.close(lock)
 
 
 def _soft_check(where: str, profile: str, asker: str, text: str, shown: list,
-                refused_now: Optional[str]) -> Optional[dict]:
+                refused_now: Optional[str], args: Optional[dict] = None) -> Optional[dict]:
     """The wider check (ask_repeat.would_refuse), soft: a question it would refuse is sent back once with
     what to do instead, and goes through when sent again unchanged. A question that names anything gated
     is never sent back. Off (report-only) while ``conduit/ask-guard.off`` exists. Always reported; its own
     error never fails a question."""
     sent_back = None
     try:
-        if str(text or "").strip() and not _ask_guard_off():
+        if str(text or "").strip() and not _ask_guard_off() and not (args is not None and _gate_named(args)):
             hit = ask_repeat.would_refuse(text, shown, where, profile)
             if hit is not None and not _refused_before(asker, text, shown):
                 sent_back = {"ok": False, "error": "not_rands_step", "kind": hit[0], "note": hit[1] + ask_repeat.SOFT}
@@ -1090,7 +1136,7 @@ def _soft_check(where: str, profile: str, asker: str, text: str, shown: list,
 def _report_chat_ask(home: Path, args: dict) -> Optional[dict]:
     """The soft check on a new question from a live chat or work_propose. Recording an answer, withdrawing
     and rewording are not new questions: they are neither checked nor reported."""
-    if any(str(args.get(key) or "").strip() for key in ("id", "answer", "withdraw", "replaces")):
+    if _not_a_new_ask(args):
         return None
     try:
         choices, recommended, refused = work_coord._choices(args)
@@ -1098,7 +1144,7 @@ def _report_chat_ask(home: Path, args: dict) -> Optional[dict]:
             return None
         profile = work_broker.profile_of(home)
         return _soft_check("chat", profile, "chat:" + profile, str(args.get("text") or ""),
-                           _as_shown(choices, recommended), None)
+                           _as_shown(choices, recommended), None, args)
     except Exception:  # noqa: BLE001
         logger.warning("conduit_push: the ask check failed; the question goes through", exc_info=True)
         return None

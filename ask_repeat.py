@@ -83,9 +83,9 @@ def _singular(word):
     forms = {word}
     if word.endswith("ies") and len(word) > 4:
         forms.add(word[:-3] + "y")
-    elif word.endswith("es") and len(word) > 3:
-        forms.update({word[:-2], word[:-1]})
-    elif word.endswith("s") and not word.endswith("ss") and len(word) > 3:
+    elif re.search(r"(?:[sxz]|ch|sh)es$", word) and len(word) > 4:
+        forms.update({word[:-2], word[:-1]})  # "boxes" -> box, "cases" -> case
+    elif word.endswith("s") and not word.endswith(("ss", "us", "is")) and len(word) > 2:
         forms.add(word[:-1])
     return forms
 
@@ -433,6 +433,13 @@ def _names_a_gate(text: str, picks: list) -> bool:
     in any choice. Nothing is scrubbed first: a second review showed every scrub (negations, past
     tense, parks, "background" sentences) could hide a real approval."""
     return _gated(text) or any(_gated(pick) for pick in picks)
+
+
+def names_a_gate(text: str, choices: list) -> bool:
+    """_names_a_gate on the question as would_refuse reads it (references and the "this tap does not
+    approve" disclaimer taken out first), for callers that hold the full, unshortened question."""
+    picks = [str(choice) for choice in choices or [] if str(choice).strip()]
+    return _names_a_gate(_DISCLAIM.sub("", _REFS.sub("", text or "")), picks)
 
 
 KINDS = tuple(kind for kind, _q, _p in _STEPS) + ("not a question", "chore", "nothing live", "not gated")
