@@ -17,8 +17,6 @@ REFUSED = [
      ["I'll turn Control from Hermes ON on Stud now", "Park it"]),
     ("control", "The dashboard sign-in is blocked in the bot browser.",
      ["Allow Op once on stud regular Chrome for this page", "Park it", "Stop"]),
-    ("control", "To make a new key I need to use your Chrome on Stud for one page.",
-     ["Now", "Tonight when quiet", "No"]),
     # --- A site that blocks the bot's browser ---
     ("blocked browser", "The portal showed a CAPTCHA after the password.",
      ["I'll clear the CAPTCHA in the bot browser", "Park it"]),
@@ -27,18 +25,14 @@ REFUSED = [
     # --- One-time codes and links ---
     ("code", "Password accepted. The site texted a code to the phone ending 00.",
      ["I'll enter the SMS code on the open tab", "Park until later", "Stop"]),
-    ("code", "The key is staged; the provider wants its email check.",
-     ["I'll open the newest email link", "Retry later", "Deny"]),
     ("code", "Sign-in filled. The texted second step is up and this run cannot prompt for it.",
      ["Open the tab; I hold the screen while you type SM…", "Pause the card", "Stop"]),
-    ("code", "The second step is a text message.",
-     ["I'll clear SMS MFA on the open tab", "Skip this read"]),
     # --- A command for him to type ---
     ("command", "Run `sudo example-tool --check` in Terminal on Stud, then tell me.",
      ["Done", "Not now"]),
     # --- Passwords ---
     ("password", "The saved Login was refused at the sign-in page.",
-     ["I'll update that Login's password in 1Password", "Park it", "Deny"]),
+     ["I'll type the password into the sign-in form myself", "Park it", "Deny"]),
     ("password", "Update this Login in 1Password, then reply when done. Title: example.com (primary).",
      ["Done — password updated on the primary", "Park until I fix it", "Drop this check"]),
     # --- Sign-ins handed to him ---
@@ -62,8 +56,6 @@ REFUSED = [
     ("physical step", "The second unit is still not on the network.",
      ["Powered on — still no pairing prompt", "Can't tonight, hold the card", "Skip it"]),
     # --- A step a bot can do, or a report of what he sees ---
-    ("your step", "On Maxi, open the app once and tell me what the list shows.",
-     ["Cards are visible", "Empty, no warning", "The app isn't open"]),
     ("your step", "The edge cache is stale; the origin is clean.",
      ["Not yet — I will Clear Site Cache now", "I already clicked Clear Site Cache", "Close the task"]),
     ("your step", "The header read is blocked.",
@@ -93,8 +85,6 @@ REFUSED = [
      ["Yes, check read-only and report", "Not now"]),
     ("nothing live", "The handoff stopped before I could check the original decision.",
      ["Start read-only follow-up", "Leave it parked"]),
-    ("nothing live", "The disk is nearly full. OK to start a read-only check of what is using it?",
-     ["Yes, start the check", "Not now"]),
     ("nothing live", "The trace design is reviewed.",
      ["Prepare and test the trace patch offline", "Hold for final review"]),
     ("nothing live", "Nobody has checked the senders page yet.",
@@ -276,6 +266,22 @@ NEVER_REFUSED = [
     ("Which subject line should the client get?", ["Read the short one", "Not now"]),
     ("The old Login is obsolete. Which saved Login should the read use.", ["The personal one", "The work one"]),
     ("On Stud, please open the release page.", ["No delay, deploy now", "Leave it"]),
+    # third review (2026-12-07)
+    ("I emailed the payment link to the vendor, then reply when done.", ["Done", "Not now"]),
+    ("Have you sent the link to the client? Reply when done.", ["Done", "Not now"]),
+    ("On Stud, please open Terminal and restart the login service.", ["Yes", "Not now"]),
+    ("On Stud, please open the security page and enable 2FA on the bank account.", ["Yes", "Not now"]),
+    ("On Stud, please open the provider page and mint a new API key.", ["Yes", "Not now"]),
+    ("Reply with the code name you prefer.", ["Atlas", "Beacon"]),
+    ("Please open with the short version or the long one?", ["The short one", "The long one"]),
+    ("Please run the numbers by me: which budget do you want?", ["The lean one", "The full one"]),
+    ("Which draft should the editor see?", ["I finished the short one", "I finished the long one"]),
+    ("How long was the vendor call?", ["I ran long", "It was short"]),
+    ("Which photo should the listing use?", ["The one Rand looks happy in", "The dock"]),
+    ("When can you talk?", ["I'm at my phone until 4", "After dinner"]),
+    ("Should I start a read-only check? Which hotel do you want?", ["The marina", "The hill"]),
+    ("The probe only runs on weekdays. Which saved Login should the read use.", ["The personal one", "The work one"]),
+    ("Please reinstall the gateway, then reply when done.", ["Yes", "Not now"]),
     ("The release is staged.", ["Release it now", "Hold"]),
     ("The child card needs release before the read-only scope check.", ["Yes — release it for the check", "Hold"]),
     ("Please restart the gateway now?", ["Yes, restart it", "Not now"]),
@@ -290,11 +296,7 @@ def test_a_gated_approval_or_a_real_question_is_never_refused(text, choices):
 
 
 def test_op_screen_consent_in_its_own_chat_reaches_him_however_it_is_worded():
+    choices = ["Control on now, then Op opens the tab", "When Stud is quiet", "No"]
     for text in ("On Stud, open your Chrome for one tab.", "Op needs the screen once to open one tab in your Chrome on Stud."):
-        assert ask_repeat.not_his_job(text, ["Now", "When Stud is quiet", "No"], "chat", "op") is None
-        assert ask_repeat.not_his_job(text, ["Now", "When Stud is quiet", "No"], "worker", "op") is not None
-
-
-def test_a_site_sending_a_code_is_not_a_gated_send():
-    assert ask_repeat.not_his_job("Password accepted. The site sent a text code to the phone.",
-                                  ["I'll enter the SMS code on the open tab", "Park"])[0] == "code"
+        assert ask_repeat.not_his_job(text, choices, "chat", "op") is None
+        assert ask_repeat.not_his_job(text, choices, "worker", "op")[0] == "control"
