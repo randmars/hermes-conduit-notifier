@@ -951,9 +951,10 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
         # myself". No count limit: a card may ask anything new. What is refused is an ask that offers him
         # an answer he already gave on this card, or re-asks in other words what he already answered.
         if same is None:
-            theirs = ask_repeat.not_his_job(text, _as_shown(choices, recommended), "worker", who)
-            if theirs is not None:
-                return {"ok": False, "error": "not_rands_step", "kind": theirs[0], "note": theirs[1]}
+            shown = _as_shown(choices, recommended)
+            theirs = ask_repeat.not_his_job(text, shown, "worker", who)
+            if theirs is not None and not _refused_before("task:" + task, text, shown):
+                return {"ok": False, "error": "not_rands_step", "kind": theirs[0], "note": theirs[1] + ask_repeat.SOFT}
             since = time.time() - 30 * 86400
             history = [row for row in store.proposals_answered(since=since, limit=1000) if row.get("source_id") == task]
             again = ask_repeat.repeat_of(text, choices, history)
@@ -989,15 +990,49 @@ def _as_shown(choices: Optional[list], recommended: str) -> list:
     return ([recommended] if recommended in choices else []) + [choice for choice in choices if choice != recommended]
 
 
+def _refused_before(asker: str, text: str, choices: list) -> bool:
+    """Every refusal by ask_repeat.not_his_job is soft: the first time a question is refused it is
+    recorded, and the same question sent again unchanged by the same asker within a week goes through.
+    A wrong refusal then costs one round trip, never the question. True when it was refused before."""
+    import hashlib
+
+    path = _guard_home() / "conduit" / "ask-guard-refused.json"
+    key = hashlib.sha256(json.dumps([asker, " ".join(str(text).split()), [str(c) for c in choices or []]])
+                         .encode()).hexdigest()[:32]
+    now = time.time()
+    try:
+        seen = json.loads(path.read_text()) if path.exists() else {}
+        if not isinstance(seen, dict):
+            seen = {}
+    except (OSError, ValueError):
+        seen = {}
+    seen = {k: v for k, v in seen.items() if isinstance(v, (int, float)) and now - v < 7 * 86400}
+    if key in seen:
+        return True
+    seen[key] = now
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(seen))
+        os.replace(tmp, path)
+    except OSError:
+        return True  # cannot keep the record: let the question through rather than refuse it for good
+    return False
+
+
+def _guard_home() -> Path:
+    """The real Hermes home (not a worker's isolated one), where the ask check keeps its two files."""
+    import pwd
+
+    override = os.environ.get("CONDUIT_NEEDS_YOU_HOME", "").strip()
+    return Path(override) if override else Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes"
+
+
 def _ask_guard_off() -> bool:
     """The switch that turns the live-chat check off without a restart: the file
-    ``conduit/ask-guard-chat.off`` under the real Hermes home (not a worker's isolated one)."""
+    ``conduit/ask-guard-chat.off`` under the real Hermes home."""
     try:
-        import pwd
-
-        override = os.environ.get("CONDUIT_NEEDS_YOU_HOME", "").strip()
-        root = Path(override) if override else Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes"
-        return (root / "conduit" / "ask-guard-chat.off").exists()
+        return (_guard_home() / "conduit" / "ask-guard-chat.off").exists()
     except Exception:  # noqa: BLE001
         return False
 
@@ -1015,13 +1050,14 @@ def _not_his_job_in_chat(home: Path, args: dict) -> Optional[dict]:
         choices, recommended, refused = work_coord._choices(args)
         if not text.strip() or refused is not None:
             return None
-        theirs = ask_repeat.not_his_job(text, _as_shown(choices, recommended), "chat", work_broker.profile_of(home))
+        shown = _as_shown(choices, recommended)
+        theirs = ask_repeat.not_his_job(text, shown, "chat", work_broker.profile_of(home))
+        if theirs is None or _refused_before("chat:" + work_broker.profile_of(home), text, shown):
+            return None
     except Exception:  # noqa: BLE001
         logger.warning("conduit_push: the live-chat ask check failed; the question goes through", exc_info=True)
         return None
-    if theirs is None:
-        return None
-    return {"ok": False, "error": "not_rands_step", "kind": theirs[0], "note": theirs[1]}
+    return {"ok": False, "error": "not_rands_step", "kind": theirs[0], "note": theirs[1] + ask_repeat.SOFT}
 
 
 def _handle(name: str, args: dict, session_id: Any) -> dict:

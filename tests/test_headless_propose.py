@@ -101,6 +101,8 @@ def test_a_step_handed_to_rand_is_sent_back(monkeypatch, tmp_path):
     assert out.get("ok") is False and out.get("error") == "not_rands_step" and out.get("kind") == "sign-in"
     assert "Kanban card assigned to op" in out["note"]
     assert not work_store.path_for(tmp_path / "rand").exists() or _rows(tmp_path) == []
+    again = _run(monkeypatch, tmp_path, dict(HANDED))  # the same question sent again unchanged goes through
+    assert again["ok"] and again["id"].startswith("P")
     # a real dead end, said as one, still reaches him
     tried = dict(HANDED, text="Tried: Op's browser and its visible profile were both refused by the site. " + HANDED["text"])
     assert _run(monkeypatch, tmp_path, tried)["ok"]

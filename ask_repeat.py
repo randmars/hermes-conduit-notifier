@@ -94,8 +94,8 @@ _HANDS = ("If only his hands can do it (a passkey or Touch ID prompt, a cable, a
           "link it as the parent of your card, and block on it (kind dependency). Your card resumes by itself "
           "when he closes his. From a live chat with him, say the one step once in your reply instead.")
 
-_OTC = (r"(?:otp|passcode|(?:sms|text(?:ed)?|e-?mail(?:ed)?|mfa|2fa|2sv|one[- ]time|verification|security|sign-?in|login|"
-        r"6-digit|device|fresh)\W+(?:\w+\W+)?code)")                     # a one-time code, never bare "the code"
+_OTC = (r"(?:otp|passcode|(?:sms|text(?:ed)?|e-?mail(?:ed)?|mfa|2fa|2sv|one[- ]time|verification|sign-?in|login|"
+        r"6-digit)\W+(?:\w+\W+)?code)")                     # a one-time code, never bare "the code"
 _ME = r"(?:\bi(?:['’]ll| will| can|['’]m going to)?|\byou(?:['’]ll| will)?|\brand(?: will)?)"   # who a choice makes act
 _SOON = r"(?:\s+\w+){0,2}?\s+"                                                               # "I will just ..."
 
@@ -105,7 +105,7 @@ _STEPS = (
      re.compile(r"\b(enter|type|relay|paste|send)\b[^.?!]{0,50}\b" + _OTC + r"\b|\b(sms|text|email)\b"
                 r"[^.?!]{0,30}\b(code|otp)\b[^.?!]{0,60}\b(you|your phone|rand)\b", re.I),
      re.compile(_ME + _SOON + r"(clear|complete|finish|pass|handle)\w*\b[^.?!]{0,40}\b(mfa|2fa|2-step|two[- ]step|"
-                r"two[- ]factor|2sv|otp|sms)\b|\b(type|enter|paste|read|relay|give|do|get|grab)\w*\b[^.?!]{0,30}\b" + _OTC + r"\b|"
+                r"two[- ]factor|2sv|otp|sms)\b|\b(type|enter|paste|relay|give)\b[^.?!]{0,30}\b" + _OTC + r"\b|"
                 r"\byou\s+(type|enter)\b|" + _ME + _SOON + r"(open|click|tap|follow)\b[^.?!]{0,40}\blink\b|"
                 r"" + _ME + _SOON + r"finish\b[^.?!]{0,30}\boauth\b", re.I)),
     ("blocked browser",
@@ -128,26 +128,23 @@ _STEPS = (
      re.compile(r"\b(run|type|paste)\b[^.?!]{0,60}\b(terminal|sudo)\b", re.I),
      re.compile(_ME + _SOON + r"(run|type|paste)\b[^.?!]{0,40}\b(command|terminal|script|sudo)\b|\brun it yourself\b", re.I)),
     ("password",
-     re.compile(r"\bupdate (this|that|the) login\b[^?!]{0,60}\breply when done\b|"
-                r"\b(type|enter|update|fix|set)\w*\b[^.?!]{0,50}\bpassword\b[^.?!]{0,40}\b(yourself|myself)\b|"
-                r"\b(you|rand)\b[^.?!]{0,20}\b(must|need to|has to|should)\s+(type|enter|update|fix|set)\b[^.?!]{0,40}"
-                r"\bpassword\b", re.I),
+     re.compile(r"(?!x)x"),  # decided by the choices
      re.compile(_ME + _SOON + r"(update|fix|change|set|correct|sort|type|enter)\w*\b[^.?!]{0,40}\b(password|credentials?)\b|"
                 r"\byou\s+update\b[^.?!]{0,30}\b(password|1password)\b|\bi\s+(fixed|updated|changed|corrected)\b[^.?!]{0,40}"
                 r"\b(password|credentials?)\b|\bpassword updated\b", re.I)),
     ("sign-in",
      re.compile(r"\bsign in yourself\b|\b(you|rand)\s+(must|need to|have to|has to|should)\s+(sign|log)[ -]in\b|"
                 r"\bneeds?\s+(you|rand)\s+to\s+(sign|log)[ -]in\b", re.I),
-     re.compile(_ME + _SOON + r"(sign|log)[ -]in\b(?!\s+(the|a|an)\s)|^\W*signed in\b|^\W*sign in (to|at|on)\b", re.I)),
+     re.compile(_ME + _SOON + r"(sign|log)[ -]in\b(?!\s+(the|a|an)\s)|^\W*sign in (to|at|on)\b", re.I)),
     ("his hands",
      re.compile(r"\bunlock it\b[^.?!]{0,40}\b(then|and) (tell|reply|let)\b|\b(please )?(click|tap|press) allow\b", re.I),
      re.compile(r"\b(complete|finish|use|do)\w*\b[^.?!]{0,30}\b(passkey|touch ?id|face ?id)\b|"
-                r"^\W*unlocked\b|" + _ME + _SOON + r"(finish )?unlock\b|" + _ME + _SOON + r"(click|tap|press)\s+(allow|it)\b|"
+                r"^\W*unlocked\b|" + _ME + _SOON + r"(finish )?unlock\b|" + _ME + _SOON + r"(click|tap|press)\s+allow\b|"
                 r"\bi\s+(saw it and )?clicked\s+allow\b", re.I)),
     ("physical step",
      re.compile(r"\bplease (power|plug|unplug|reconnect|turn on)\b|\b(power on|plug in|reconnect)\b[^.?!]{0,60}\b(then|and) "
                 r"(tell|reply|let me know)\b", re.I),
-     re.compile(_ME + _SOON + r"(plug|power|wake|reattach|reconnect|switch on)\b|" + _ME + _SOON + r"(attach|connect)\b[^.?!]{0,30}"
+     re.compile(_ME + _SOON + r"(plug (it |\w+ )?in|power (it |\w+ )?(on|off|up)|wake|reattach|reconnect|switch (it |\w+ )?on)\b|" + _ME + _SOON + r"(attach|connect)\b[^.?!]{0,30}"
                 r"\b(drive|disk|cable|usb|hd\d+|ipad|iphone|phone|serial|uart)\b|^\W*(powered on|plugged in|"
                 r"reconnect(ed)?|attached|already reattached)\b|\bi['’]ll run (the )?checklist\b", re.I)),
     ("your step",
@@ -156,7 +153,7 @@ _STEPS = (
                 r"\b(myself|yourself)\b|" + _ME + _SOON + r"(paste|pull|export|drop|send)\b[^.?!]{0,50}\b(headers?|rows?|"
                 r"statement|screenshot|inventory|copies|fields|facts)\b|^\W*(paste|upload)\b|"
                 r"\bi(?:['’]ll| will)\s+clear\s+(it|them|(the )?(site )?cache)\b|"
-                r"\bi\s+(already\s+)?(clicked|cleared)\b|\bi\s+(finished|did|completed)\b[^.?!]{0,40}\b(retest|test|"
+                r"\bi\s+(already\s+)?cleared\b|\bi\s+(finished|did|completed)\b[^.?!]{0,40}\b(retest|test|"
                 r"check|checklist)\b|" + _ME + _SOON + r"(do|run)\s+(it|this|that)\s+now\b[^.?!]{0,20}\b(report|reply)\b|"
                 r"\bi\s+mint\b|\bowner-attended\b|"
                 r"^\W*(emptied|cleared|pasted|entered|clicked|enrolled)\b|"
@@ -193,6 +190,8 @@ _ROUTES = {
 }
 _AGAIN = (" If you have done that and it truly failed, ask again with \"Tried:\" in the question, saying what you "
           "tried and the exact error, and why Rand can do it when a bot cannot.")
+# Every refusal is soft: the same question sent again unchanged goes through (work_tool keeps the record).
+SOFT = " If this really is a question only Rand can answer, send it again unchanged and it goes through."
 
 # A choice that only parks or declines: it does not decide whether the ask hands him a step.
 _PARK = re.compile(r"^\W*(not now|not yet|no\b|later\b|park\b|hold\b|skip\b|stop\b|drop\b|deny\b|cancel\b|leave\b|pause\b|"
@@ -202,16 +201,13 @@ _PARK = re.compile(r"^\W*(not now|not yet|no\b|later\b|park\b|hold\b|skip\b|stop
 # ---- Not a question at all: every choice only acknowledges ----
 _ACK_WORDS = frozenset("got it ok okay seen noted dismiss dismissed withdrawn ignore close keep leave open both review later "
                        "the task something is wrong not now an approval probe this".split())
-_REAL_ACK = frozenset("got seen noted dismiss dismissed withdrawn ignore".split())
+_REAL_ACK = frozenset("got seen noted dismiss dismissed withdrawn".split())
 
 
 def _ack(choice: str) -> set:
     """The words of a choice when every one of them only acknowledges, else an empty set."""
     words = set(re.findall(r"[a-z]+", choice.lower()))
     return words if words and words <= _ACK_WORDS else set()
-_NOTICE = re.compile(r"\bno action is needed\b|^\W*(this is a test (item|card)\b|withdrawing stale\b|duplicate dismiss\b|"
-                     r"dismiss (this|accidental)\b|test card\b[^.?!]{0,20}\bignore\b|probe only\b)|\bignore if you see this\b",
-                     re.I)
 _STATUS = ("Not sent: this is a status note, not a question. Nothing in it is for Rand to decide, so it does not go "
            "on his Needs you list. Put the status in a comment on your card and carry on. If an earlier question "
            "of yours is stale, withdraw it yourself (work_propose with withdraw); do not ask him to dismiss it.")
@@ -220,7 +216,7 @@ _STATUS = ("Not sent: this is a status note, not a question. Nothing in it is fo
 _CHORE = re.compile(r"\bphysical (install|work|step)\b[^?!]{0,80}\b(only you|i can['’]t)\b[^?!]{0,80}\bhow should\b|"
                     r"\bwhat should i do with your home task\b", re.I)
 _CHORE_PICK = re.compile(r"\bi haven['’]t finished\b|\bi['’]m dropping it\b|\bkeep it on my list\b|"
-                         r"\bi['’]ll do the \w+ myself\b|^\W*(still to do|mark it done|already done|still pending)\b|"
+                         r"^\W*(still to do|mark it done|already done|still pending)\b|"
                          r"\bleave (it )?open for me\b", re.I)
 _CHORE_ROUTE = ("Not sent: a chore only Rand's hands can do gets no question (2026-12-07). Do not ask how to track "
                 "it, whether to keep it open, or whether it is done. Reassign this card to `rand` with one comment "
@@ -254,7 +250,8 @@ _GATED_ACTION = re.compile(
     r"\b(merg\w*|deploy\w*|send|sends|sending|purchas\w*|buy|buys|buying|bought|pay|pays|paid|paying|payments?|charg\w*|"
     r"refund\w*|book|books|booked|booking\w*|reserv\w*|delet\w*|wipe|wipes|wiped|wiping|eras\w*|reboot\w*|"
     r"authrestart|rotat\w*|revok\w*|publish\w*|migrat\w*|transfer\w*|wire|uninstall\w*|"
-    r"apply|applied|applying|cutover|roll ?out|rollback|roll back|invoice\w*|refill|sent|merged|deployed|deleted|restarted|"
+    r"apply|applied|applying|cutover|cut(ting|s)? over|go(es|ing)? live|ship\w*|roll(s|ed|ing)? (it |them |this |that )?back|"
+    r"push\w*\b[^.?!]{0,15}\blive|roll ?out|rollback|roll back|invoice\w*|refill|sent|merged|deployed|deleted|restarted|"
     r"rebooted|installed|released|published|migrated|transferred|rotated|revoked|wiped|erased|refunded|reserved)\b|"
     # a restart of a machine or service, not "restart the device-code flow after I can attend"
     r"\brestart\w*|"
@@ -336,9 +333,7 @@ def not_his_job(text: str, choices: list, where: str = "worker", profile: str = 
 
     # Not a question: every choice only acknowledges, or the text says nothing is needed and asks nothing.
     acks = [_ack(pick) for pick in picks]
-    if picks and all(acks) and any(words & _REAL_ACK for words in acks):
-        return "not a question", _STATUS
-    if _NOTICE.search(text) and "?" not in text:
+    if len(picks) >= 2 and all(acks) and any(words & _REAL_ACK for words in acks):
         return "not a question", _STATUS
 
     # A chore only his hands can do, tracked by question.
