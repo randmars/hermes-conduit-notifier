@@ -2189,8 +2189,12 @@ def _other_bot(home: Path, args: dict, what: str) -> tuple[Optional[tuple[str, P
     return (profile, target_home, name, _bot_chat_of(target_home)), {}
 
 
-# A Bot delivery's receipt that Hermes took the message (cron's own reading).
-FIRST_DELIVERY_TAKEN = frozenset({"queued", "claimed", "settled"})
+# A Bot delivery's receipt that Hermes took the message (cron's own reading;
+# "canonical" is an older owner's spelling of an admitted, unsettled one).
+FIRST_DELIVERY_TAKEN = frozenset({"queued", "claimed", "settled", "canonical"})
+# Seconds for the gateway lookup (it dials nothing) and for the delivery.
+FIRST_LOOKUP_S = 15.0
+FIRST_DELIVERY_S = 30.0
 
 
 def _first_delivery(target_home: Path, text: str) -> tuple[str, str]:
@@ -2198,31 +2202,45 @@ def _first_delivery(target_home: Path, text: str) -> tuple[str, str]:
     (tools.bot_live_delivery, as a cron job's ``bot-chat:<profile>`` uses),
     whose admission makes the bot's hidden Bot Chat (gateway/session_bot.py
     ``_create_bot_chat``) and queues ``text`` as its first turn. The plugin
-    never makes a Bot Chat itself (gateway_chats.own_title). ("sent", ""),
+    never makes a Bot Chat itself (gateway_chats.own_title). Each step runs
+    on a thread of its own with a time limit, never on the caller's (a
+    gateway-hosted tool's thread has a loop running). ("sent", ""),
     ("unsent", why) when Hermes surely didn't take it, ("unknown", why) when
-    it may have."""
+    it may have: never send that again."""
     try:
         from tools.bot_live_delivery import deliver_to_live_owner, find_canonical_live_owner
     except ImportError:
         return "unsent", "this Hermes has no Bot delivery"
     try:
-        # Raises ValueError while the bot's gateway is down or starting.
-        owner = find_canonical_live_owner(target_home)
-    except Exception as error:  # noqa: BLE001 — nothing was dialed
-        return "unsent", _cut(" ".join(str(error).split()) or type(error).__name__, 200)
+        from tools.bot_live_delivery import PreDialError
+    except ImportError:
+        PreDialError = None  # noqa: N806 — an older Hermes: every send error stays unknown
+
+    def said(error: BaseException) -> str:
+        return _cut(" ".join(str(error).split()) or type(error).__name__, 200)
+
+    try:
+        # Dials nothing; raises ValueError while the bot's gateway is down or starting.
+        owner = work_broker._on_own_thread(lambda: find_canonical_live_owner(target_home), FIRST_LOOKUP_S)
+    except Exception as error:  # noqa: BLE001 — nothing was sent
+        return "unsent", said(error)
     if owner is None:
         return "unsent", "it has no session store yet"
     try:
-        receipt = deliver_to_live_owner(target_home, owner, text)
-    except Exception as error:  # noqa: BLE001 — its own words say which
-        why = _cut(" ".join(str(error).split()) or type(error).__name__, 200)
-        # Failed before the request went out: surely not taken.
-        return ("unsent" if type(error).__name__ == "PreDialError" else "unknown"), why
-    status = str((receipt or {}).get("status") or "") if isinstance(receipt, dict) else ""
+        receipt = work_broker._on_own_thread(lambda: deliver_to_live_owner(target_home, owner, text),
+                                             FIRST_DELIVERY_S)
+    except Exception as error:  # noqa: BLE001 — its kind says whether it went out
+        # Only a failure before the request reached the gateway is surely unsent.
+        return ("unsent" if PreDialError is not None and isinstance(error, PreDialError) else "unknown"), said(error)
+    receipt = receipt if isinstance(receipt, dict) else {}
+    status = str(receipt.get("status") or "")
     if status in FIRST_DELIVERY_TAKEN:
         return "sent", ""
-    why = (receipt or {}).get("error") or (receipt or {}).get("reason") or status or "no receipt"
-    return ("unknown" if status in ("", "ambiguous") else "unsent"), _cut(" ".join(str(why).split()), 200)
+    why = receipt.get("error") or receipt.get("reason") or status
+    if status == "ambiguous" or not why:
+        return "unknown", _cut(" ".join(str(why or "no receipt").split()), 200)
+    # A settled refusal (refused, failed, cancelled), or an error with no status.
+    return "unsent", _cut(" ".join(str(why).split()), 200)
 
 
 def _to_bots_off(home: Path, args: Any) -> bool:
@@ -2374,11 +2392,12 @@ def _ask(home: Path, store: work_store.Store, args: dict, coordinator: str) -> d
         outcome, why = _first_delivery(target_home, _wake_text([line], {line}))
         if outcome == "unsent":
             failed = f"{name} has no Bot Chat and Hermes couldn't open one ({why})"
-            for side, ref in ((target_store, theirs.ref), (store, asked.ref)):
-                try:
-                    side.update(ref, status="failed", error=failed)
-                except Exception:  # noqa: BLE001 — the refusal below still says so
-                    logger.debug("conduit_push: couldn't fail an unsent ask", exc_info=True)
+            try:
+                target_store.update(theirs.ref, status="failed", error=failed)
+            except Exception:  # noqa: BLE001 — never delivered, so no turn reads it
+                logger.debug("conduit_push: couldn't fail an unsent ask on the other side", exc_info=True)
+            # Not caught: an ask of ours left waiting would be asked again beside it.
+            store.update(asked.ref, status="failed", error=failed)
             return {"ok": False, "ref": asked.ref, "error": "no_bot_chat",
                     "note": f"{failed}. Nothing was sent; try again once {name}'s Hermes runs."}
         busy = (f" {name} had no Bot Chat, so Hermes opens one with this ask." if outcome == "sent" else
@@ -2417,12 +2436,15 @@ def _tell(home: Path, store: work_store.Store, args: dict) -> dict:
     # at once, since the other bot's own outbox row carries its delivery: its
     # ref names this bot, so a wake Hermes refuses is told back here.
     if not target_chat:
+        # Counted before it goes, as a note into a Bot Chat is: a send that
+        # fails after Hermes took it still counts toward the hourly cap.
+        row = store.outbox_add("", TELL_KIND, profile, text)
         outcome, why = _first_delivery(target_home, _wake_text([line], set(), tells={line}))
+        store.outbox_done(row, "refused" if outcome == "unsent" else "accepted")
         if outcome == "unsent":
             return {"ok": False, "error": "no_bot_chat",
                     "note": f"{name} has no Bot Chat and Hermes couldn't open one ({why}). Nothing was sent; try "
                             f"again once {name}'s Hermes runs."}
-        store.outbox_done(store.outbox_add("", TELL_KIND, profile, text), "accepted")
         if outcome == "sent":
             return {"ok": True, "bot": name,
                     "note": f"Told {name}. It needs no answer. {name} had no Bot Chat, so Hermes opens one with this."}

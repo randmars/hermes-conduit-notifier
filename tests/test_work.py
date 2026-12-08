@@ -1085,7 +1085,55 @@ def test_a_bot_with_no_bot_chat_whose_hermes_is_down_is_refused_with_why(bots, h
     # Nothing left waiting on either side, and nothing counted.
     assert store_mod.Store(bots["hermes"]).get(asked["ref"]).status == "failed"
     assert store_mod.Store(bots["raiden"]).get("A1").status == "failed"
-    assert no_bot_chat.sent == [] and work._pair_count(store_mod.Store(bots["hermes"]), "raiden") == 1
+    # Both tries count toward the hourly cap, as a refused wake into a Bot Chat does.
+    assert no_bot_chat.sent == [] and work._pair_count(store_mod.Store(bots["hermes"]), "raiden") == 2
+
+
+@pytest.mark.parametrize("receipt, outcome", [
+    ({"status": "canonical", "admission_id": "a1"}, "sent"),  # an older owner's admitted spelling
+    ({"status": "settled"}, "sent"),
+    ({"status": "refused", "reason": "held_not_sent"}, "unsent"),
+    ({"error": "profile_mismatch"}, "unsent"),  # a settled refusal with no status
+    ({"status": "ambiguous", "error": "lost"}, "unknown"),
+    ({}, "unknown"),
+])
+def test_a_first_delivery_reads_hermes_receipt(bots, no_bot_chat, receipt, outcome):
+    no_bot_chat.receipt = receipt
+    assert work._first_delivery(bots["raiden"], "hi")[0] == outcome
+
+
+def test_a_first_delivery_that_failed_before_it_went_out_is_unsent(bots, no_bot_chat, monkeypatch):
+    class PreDialError(ValueError):
+        pass
+
+    monkeypatch.setattr(sys.modules["tools.bot_live_delivery"], "PreDialError", PreDialError, raising=False)
+    no_bot_chat.receipt = PreDialError("connect refused")
+    assert work._first_delivery(bots["raiden"], "hi") == ("unsent", "connect refused")
+    no_bot_chat.receipt = OSError("reset after send")
+    assert work._first_delivery(bots["raiden"], "hi")[0] == "unknown"
+
+
+def test_a_slow_gateway_lookup_sends_nothing_and_a_slow_send_is_unknown(bots, no_bot_chat, monkeypatch):
+    monkeypatch.setattr(work, "FIRST_LOOKUP_S", 0.05)
+    monkeypatch.setattr(work, "FIRST_DELIVERY_S", 0.05)
+    module = sys.modules["tools.bot_live_delivery"]
+    monkeypatch.setattr(module, "find_canonical_live_owner", lambda home: time.sleep(0.5))
+    assert work._first_delivery(bots["raiden"], "hi")[0] == "unsent"
+    monkeypatch.setattr(module, "find_canonical_live_owner", no_bot_chat.find_canonical_live_owner)
+    monkeypatch.setattr(module, "deliver_to_live_owner", lambda *a, **k: time.sleep(0.5))
+    assert work._first_delivery(bots["raiden"], "hi")[0] == "unknown"
+
+
+def test_an_ask_that_opened_a_bot_chat_is_answered_back(bots, hermes, no_bot_chat, monkeypatch):
+    # Its record names no Bot Chat (there was none): the answer still finds its way.
+    asked = call("work_ask", {"bot": "raiden", "text": "Is the build green?"})
+    assert asked["ok"] and store_mod.Store(bots["raiden"]).get("A1").coordinator == ""
+    monkeypatch.setitem(CHATS, "raiden", "20261031_raiden_botchat")
+    as_bot(monkeypatch, bots, "raiden")
+    answered = call("work_reply", {"ref": "A1", "text": "Green."}, session_id="20261031_raiden_botchat")
+    assert answered["ok"], answered
+    mine = store_mod.Store(bots["hermes"]).get("A1")
+    assert mine.status == "done" and mine.last_result == "Green."
 
 
 def test_a_first_delivery_hermes_may_have_taken_is_never_sent_twice(bots, hermes, no_bot_chat):
@@ -1095,6 +1143,8 @@ def test_a_first_delivery_hermes_may_have_taken_is_never_sent_twice(bots, hermes
     assert store_mod.Store(bots["raiden"]).get("A1").status == "running"
     told = call("work_tell", {"bot": "raiden", "text": "Hi."})
     assert told["ok"] and "Don't send it again" in told["note"]
+    # One delivery each, never a second try inside the tool.
+    assert len(no_bot_chat.sent) == 2
 
 
 def test_a_bot_with_workstreams_off_is_messaged_with_message_agent(bots, hermes):
