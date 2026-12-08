@@ -55,12 +55,13 @@ def words(text: str) -> set[str]:
 # items and they share none. An amount is not a subject, but a choice at one amount is not the answer he
 # gave at another.
 _HASH = re.compile(r"#\s?(\d{2,})\b(?!-\d)")  # not an id written in groups, like #12-34567-89012
-_NAMED = re.compile(r"(?<!line )\b(?:sku|item|asset|lot)s?\s*(?:(?:number|num\.?|nbr\.?|no\.?)\s*#?|#|:)?\s*(?:[a-z]{1,12}-)?(\d{2,})\b(?!-\d)",
+_NAMED = re.compile(r"(?<!line )\b(?:sku|item|asset|lot)s?\s*(?:(?:number|num\.?|nbr\.?|no\.?)\s*[#:]?|#|:)?\s*(?:[a-z]{1,12}-)?(\d{2,})\b(?!-\d)",
                     re.I)
-_SKU = re.compile(r"\b(?!(?:HTTPS?|ERR|ERROR|FY|CVE|RFC|ISO|PR|TLS|SHA|MD|UTF|UTC|GMT|GPT|TY|ID|PO|AES)-)[A-Z]{2,6}-(\d{3,})\b")
+_SKU = re.compile(r"\b(?!(?:HTTPS?|ERR|ERROR|FY|CVE|RFC|ISO|PR|TLS|SHA|MD|UTF|UTC|GMT|GPT|TY|ID|PO|AES|IRS|PIN|OTP|SMS|MFA|"
+                  r"TOTP|CODE|FORM|INV|ORDER|BOX)-)[A-Z]{2,6}-(\d{3,})\b(?!-\d)")
 # "#" after these is a status code, pull request, year, step or line, not an item.
 _NOT_ITEM_WORD = frozenset("http https pr prs fy error err code status issue issues ticket step steps option line page row "
-                           "rows cve pull request rule section part version v".split())
+                           "rows cve pull request rule section part version v form invoice inv number no box".split())
 _AMOUNT = re.compile(r"[$€£]\s?(\d[\d,]*(?:\.\d+)?)")
 
 
@@ -73,19 +74,24 @@ def _item_number(digits: str) -> Optional[str]:
     return number
 
 
-def items(text: str) -> set[str]:
-    """The item numbers a question, choice or answer names."""
+def _found(text: str) -> list:
+    """(position, item number) for every item a question, choice or answer names, in order."""
     text = _REFS.sub("", str(text or ""))
-    found = set()
+    found = []
     for hit in _HASH.finditer(text):
         before = text[:hit.start()]
         word = re.search(r"(\w+)\s*$", before)
         if (before and (before[-1].isalnum() or before[-1] in "#_")) or (word and word.group(1).lower() in _NOT_ITEM_WORD):
             continue
-        found.add(hit.group(1))
-    found.update(_NAMED.findall(text))
-    found.update(_SKU.findall(text))
-    return {number for number in map(_item_number, found) if number}
+        found.append((hit.start(), hit.group(1)))
+    found += [(hit.start(), hit.group(1)) for hit in _NAMED.finditer(text)]
+    found += [(hit.start(), hit.group(1)) for hit in _SKU.finditer(text)]
+    return sorted((at, number) for at, number in ((at, _item_number(digits)) for at, digits in found) if number)
+
+
+def items(text: str) -> set[str]:
+    """The item numbers a question, choice or answer names."""
+    return {number for _at, number in _found(text)}
 
 
 def _as_list(choices) -> list:
@@ -97,10 +103,20 @@ def _as_list(choices) -> list:
     return [str(choice) for choice in choices] if isinstance(choices, (list, tuple)) else []
 
 
-def subject(text: str, choices=None) -> set[str]:
-    """The items a question decides: those its choices name, else those its text names."""
+def _decided(text: str, choices=None) -> tuple[set, bool]:
+    """(the items a question decides, whether its choices name them). The choices say which items are
+    decided; when none names one, the first item its text names is the subject (a later number in the
+    text, such as a line or a form, is not)."""
     named = set().union(*(items(choice) for choice in _as_list(choices))) if _as_list(choices) else set()
-    return named or items(text)
+    if named:
+        return named, True
+    first = _found(text)
+    return ({first[0][1]} if first else set()), False
+
+
+def subject(text: str, choices=None) -> set[str]:
+    """The items a question decides (see ``_decided``)."""
+    return _decided(text, choices)[0]
 
 
 def amounts(text: str) -> set[str]:
@@ -133,15 +149,15 @@ def repeat_of(text: str, choices: list, history: list[dict]):
     else None. ``history`` is that card's earlier questions, any order; only answered ones count.
 
     "Any number of questions, never the same one twice": a question that decides other items than the
-    earlier question did, or decides an item the earlier question, its choices and his answer never named,
+    earlier question did, or whose choices decide an item the earlier question, its choices and his answer never named,
     is about something else, so it is not a repeat of that one, however alike the rest reads. A choice about another item, or at an amount his answer did not name, is not his answer."""
     asked = words(text)
-    about = subject(text, choices)
+    about, from_choices = _decided(text, choices)
     rows = sorted((row for row in history if row.get("status") in ANSWERED and row.get("answer")),
                   key=lambda row: _when(row.get("created_at")), reverse=True)
     for row in rows:
         before = items(" ".join([str(row.get("text") or ""), " ".join(_as_list(row.get("choices"))), str(row["answer"])]))
-        if _differ(about, subject(row.get("text"), row.get("choices"))) or about - before:
+        if _differ(about, subject(row.get("text"), row.get("choices"))) or (from_choices and about - before):
             continue
         said = words(str(row["answer"]))
         if len(said) >= 2:
