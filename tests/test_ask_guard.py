@@ -26,7 +26,7 @@ REFUSED = [
     ("code", "Password accepted. The site texted a code to the phone ending 00.",
      ["I'll enter the SMS code on the open tab", "Park until later", "Stop"]),
     ("code", "Sign-in filled. The texted second step is up and this run cannot prompt for it.",
-     ["Open the tab; I hold the screen while you type SM…", "Pause the card", "Stop"]),
+     ["I'll type the SMS code into the open tab", "Pause the card", "Stop"]),
     # --- A command for him to type ---
     ("command", "Run `sudo example-tool --check` in Terminal on Stud, then tell me.",
      ["Done", "Not now"]),
@@ -84,7 +84,7 @@ REFUSED = [
     ("nothing live", "The handoff stopped before I could check the original decision.",
      ["Start read-only follow-up", "Leave it parked"]),
     ("nothing live", "The trace design is reviewed.",
-     ["Prepare and test the trace patch offline", "Hold for final review"]),
+     ["Run the trace patch tests offline", "Hold for final review"]),
     ("nothing live", "Nobody has checked the senders page yet.",
      ["Yes: Op does the read-only senders check", "No: leave it alone"]),
     ("nothing live", "The scope check waits on the child card.",
@@ -309,6 +309,19 @@ NEVER_REFUSED = [
     ("Roll it back tonight?", ["I'll sign in on Stud and do it", "Leave it"]),
     ("Cut over tonight?", ["I'll sign in on Stud and do it", "Leave it"]),
     ("Should Op reset it on that saved Login? The other way is you fix the password yourself.", ["Yes, Op resets it", "Leave it"]),
+    # sixth review (2026-12-07)
+    ("Switch over tonight?", ["I'll sign in on Stud and do it", "Leave it"]),
+    ("Turn it live tonight?", ["I'll sign in on Stud and do it", "Leave it"]),
+    ("The bank login rejected the saved secret.", ["I'll fix the password tonight", "Leave it"]),
+    ("The bank login rejected the saved secret.", ["I'll set the password tonight", "Leave it"]),
+    ("The vendor bill for the chairs is due.", ["Authorize a read-only check, then prepay the vendor", "Not now"]),
+    ("The client is waiting on the contract.", ["Yes, open the PR, then email the client", "Not now"]),
+    ("Drop the ex-employees from the phone export?", ["I'll drop the rows", "Leave them"]),
+    ("Please turn on comments in the phone draft. Which tone should they use?", ["The warmer one", "The shorter one"]),
+    ("Which draft should the editor see?", ["I haven't finished the short one", "I haven't finished the long one"]),
+    ("What should the login page error say?", ["You type a short line", "You type a long line"]),
+    ("I verified the totals. Which night should we have dinner?", ["I cleared Friday", "I cleared Saturday"]),
+    ("The phone waiver needs a signature color.", ["I'll sign in blue ink", "Use black"]),
     ("The release is staged.", ["Release it now", "Hold"]),
     ("The child card needs release before the read-only scope check.", ["Yes — release it for the check", "Hold"]),
     ("Please restart the gateway now?", ["Yes, restart it", "Not now"]),
@@ -323,7 +336,7 @@ def test_a_gated_approval_or_a_real_question_is_never_refused(text, choices):
 
 
 def test_op_screen_consent_in_its_own_chat_reaches_him_however_it_is_worded():
-    choices = ["Control on now, then Op opens the tab", "When Stud is quiet", "No"]
+    choices = ["Control on now", "When Stud is quiet", "No"]
     for text in ("On Stud, open your Chrome for one tab.", "Op needs the screen once to open one tab in your Chrome on Stud."):
         assert ask_repeat.not_his_job(text, choices, "chat", "op") is None
         assert ask_repeat.not_his_job(text, choices, "worker", "op")[0] == "control"

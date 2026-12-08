@@ -106,7 +106,7 @@ _STEPS = (
                 r"[^.?!]{0,30}\b(code|otp)\b[^.?!]{0,60}\b(you|your phone|rand)\b", re.I),
      re.compile(_ME + _SOON + r"(clear|complete|finish|pass|handle)\w*\b[^.?!]{0,40}\b(mfa|2fa|2-step|two[- ]step|"
                 r"two[- ]factor|2sv|otp|sms)\b|\b(type|enter|paste|relay|give)\b[^.?!]{0,30}\b" + _OTC + r"\b|"
-                r"\byou\s+(type|enter)\b|" + _ME + _SOON + r"(open|click|tap|follow)\b[^.?!]{0,40}\blink\b|"
+                r"" + _ME + _SOON + r"(open|click|tap|follow)\b[^.?!]{0,40}\blink\b|"
                 r"" + _ME + _SOON + r"finish\b[^.?!]{0,30}\boauth\b", re.I)),
     ("blocked browser",
      re.compile(r"\b(clear|complete|solve|finish|pass)\w*\b[^.?!]{0,40}\b(h?captcha|recaptcha|cloudflare|turnstile|cf)\b|"
@@ -135,15 +135,14 @@ _STEPS = (
     ("sign-in",
      re.compile(r"\bsign in yourself\b|\b(you|rand)\s+(must|need to|have to|has to|should)\s+(sign|log)[ -]in\b|"
                 r"\bneeds?\s+(you|rand)\s+to\s+(sign|log)[ -]in\b", re.I),
-     re.compile(_ME + _SOON + r"(sign|log)[ -]in\b(?!\s+(the|a|an)\s)|^\W*sign in (to|at|on)\b", re.I)),
+     re.compile(_ME + _SOON + r"(sign|log)[ -]in\b(?=\s*$|\s+(to|at|on|myself|now|tonight|later|once|again|there|here)\b)|^\W*sign in (to|at|on)\b", re.I)),
     ("his hands",
      re.compile(r"\bunlock it\b[^.?!]{0,40}\b(then|and) (tell|reply|let)\b|\b(please )?(click|tap|press) allow\b", re.I),
      re.compile(r"\b(complete|finish|use|do)\w*\b[^.?!]{0,30}\b(passkey|touch ?id|face ?id)\b|"
                 r"^\W*unlocked\b|" + _ME + _SOON + r"(finish )?unlock\b|" + _ME + _SOON + r"(click|tap|press)\s+allow\b|"
                 r"\bi\s+(saw it and )?clicked\s+allow\b", re.I)),
     ("physical step",
-     re.compile(r"\bplease (power|plug|unplug|reconnect|turn on)\b|\b(power on|plug in|reconnect)\b[^.?!]{0,60}\b(then|and) "
-                r"(tell|reply|let me know)\b", re.I),
+     re.compile(r"\b(power on|plug in|reconnect)\b[^.?!]{0,60}\b(then|and) (tell|reply|let me know)\b", re.I),
      re.compile(_ME + _SOON + r"(plug (it |\w+ )?in|power (it |\w+ )?(on|off|up)|wake|reattach|reconnect|switch (it |\w+ )?on)\b|" + _ME + _SOON + r"(attach|connect)\b[^.?!]{0,30}"
                 r"\b(drive|disk|cable|usb|hd\d+|ipad|iphone|phone|serial|uart)\b|^\W*(powered on|plugged in|"
                 r"reconnect(ed)?|attached|already reattached)\b|\bi['’]ll run (the )?checklist\b", re.I)),
@@ -153,7 +152,7 @@ _STEPS = (
                 r"\b(myself|yourself)\b|" + _ME + _SOON + r"(paste|pull|export|drop|send)\b[^.?!]{0,50}\b(headers?|rows?|"
                 r"statement|screenshot|inventory|copies|fields|facts)\b|^\W*(paste|upload)\b|"
                 r"\bi(?:['’]ll| will)\s+clear\s+(it|them|(the )?(site )?cache)\b|"
-                r"\bi\s+(already\s+)?cleared\b|\bi\s+(finished|did|completed)\b[^.?!]{0,40}\b(retest|test|"
+                r"\bi\s+(already\s+)?cleared\s+(it|the (site )?cache|cloudflare|the captcha|captcha)\b|\bi\s+(finished|did|completed)\b[^.?!]{0,40}\b(retest|test|"
                 r"check|checklist)\b|" + _ME + _SOON + r"(do|run)\s+(it|this|that)\s+now\b[^.?!]{0,20}\b(report|reply)\b|"
                 r"\bi\s+mint\b|\bowner-attended\b|"
                 r"^\W*(emptied|cleared|pasted|entered|clicked|enrolled)\b|"
@@ -218,6 +217,7 @@ _CHORE = re.compile(r"\bphysical (install|work|step)\b[^?!]{0,80}\b(only you|i c
 _CHORE_PICK = re.compile(r"\bi haven['’]t finished\b|\bi['’]m dropping it\b|\bkeep it on my list\b|"
                          r"^\W*(still to do|mark it done|already done|still pending)\b|"
                          r"\bleave (it )?open for me\b", re.I)
+_CHORE_TEXT = re.compile(r"\b(physical|home task|chore|by hand|reminder)\b", re.I)
 _CHORE_ROUTE = ("Not sent: a chore only Rand's hands can do gets no question (2026-12-07). Do not ask how to track "
                 "it, whether to keep it open, or whether it is done. Reassign this card to `rand` with one comment "
                 "saying what the chore is and what done looks like, and end your run. If a later software step "
@@ -250,14 +250,17 @@ _GATED_ACTION = re.compile(
     r"\b(merg\w*|deploy\w*|send|sends|sending|purchas\w*|buy|buys|buying|bought|pay|pays|paid|paying|payments?|charg\w*|"
     r"refund\w*|book|books|booked|booking\w*|reserv\w*|delet\w*|wipe|wipes|wiped|wiping|eras\w*|reboot\w*|"
     r"authrestart|rotat\w*|revok\w*|publish\w*|migrat\w*|transfer\w*|wire|uninstall\w*|"
-    r"apply|applied|applying|cutover|cut(ting|s)? over|go(es|ing)? live|ship\w*|roll(s|ed|ing)? (it |them |this |that )?back|"
+    r"apply|applied|applying|cutover|cut(ting|s)? over|switch(es|ed|ing)? over|go(es|ing)? live|turn\w*\b[^.?!]{0,10}\blive|"
+    r"prepa(y|id|ying)|e-?mail(s|ed|ing)? (it|them|the|him|her|a|an|to)|text(s|ed|ing)? (it|them|him|her|the)|"
+    r"drop(s|ped|ping)? (the |those |these )?(rows?|records?|table|data|users?|accounts?|files?|ex-\w+)|"
+    r"authoriz\w*|authoris\w*|ship\w*|roll(s|ed|ing)? (it |them |this |that )?back|"
     r"push\w*\b[^.?!]{0,15}\blive|roll ?out|rollback|roll back|invoice\w*|refill|sent|merged|deployed|deleted|restarted|"
     r"rebooted|installed|released|published|migrated|transferred|rotated|revoked|wiped|erased|refunded|reserved)\b|"
     # a restart of a machine or service, not "restart the device-code flow after I can attend"
     r"\brestart\w*|"
     r"(?<!physical )\b(re)?install\w*|\bmint\w*|"
     # a credential change: a change verb next to a credential word ("enable 2FA", "a new API key", "rotate the token")
-    r"\b(enabl|disabl|add|remov|chang|updat|reset|rotat|creat|issu|revok|delet|regenerat|new|switch|turn(ing|s|ed)? (on|off)|"
+    r"\b(enabl|disabl|add|remov|chang|updat|reset|rotat|creat|issu|revok|delet|regenerat|new|switch|turn(ing|s|ed)? (on|off)|fix|set|correct|sort|"
     r"set(ting)? up|enrol\w*|choos|pick|use)\w*\b[^.?!]{0,25}"
     r"\b(2fa|mfa|totp|2-step|two[- ]step|two[- ]factor|authenticator|passkeys?|api[- ]keys?|keys?|tokens?|credentials?|"
     r"passwords?|secrets?)\b|\bproduction\b|\bprod\b|\bwrit\w*\b[^.?!]{0,20}\b(live|database|db|registry)\b|"                                  # "a physical install" is a chore
@@ -288,8 +291,24 @@ KINDS = tuple(kind for kind, _q, _p in _STEPS) + ("not a question", "chore", "no
 _SENT_BACK = "Not sent (Does it need Rand?, harness/hermes/does-it-need-rand.md). "
 
 
+# A tail that only reports back is not a second action.
+_REPORT_TAIL = re.compile(r"\s*(,|\band\b|\bthen\b|—|–|-)\s*(report|reply|tell (me|you|op)|let (me|you|op) know|post the result|"
+                          r"bring (me|it)\b[^.?!]{0,40}|continue|retry|rerun|re-run|resume)\b[^.?!]{0,30}$", re.I)
+_LEAD = re.compile(r"^\W*(yes|ok|okay|sure|no|not yet|done)\b\W*", re.I)  # "Yes, check read-only" is one action
+_COMPOUND = re.compile(r"\b(and|then|also|plus)\b|[,;&+]", re.I)
+
+
+def _one_action(choice: str) -> bool:
+    """True when the choice does one thing (a reporting tail aside). A choice with two actions ("I'll sign in
+    and do it", "check read-only, then prepay") is never read as only a step or a settled choice: its
+    second action may be the real approval (sixth review)."""
+    return not _COMPOUND.search(_LEAD.sub("", _REPORT_TAIL.sub("", choice)))
+
+
 def _his_step(choice: str):
     """The kind of step this one choice has Rand do, or None."""
+    if not _one_action(choice):
+        return None
     for kind, _question, pick in _STEPS:
         if pick.search(choice):
             return kind
@@ -337,7 +356,7 @@ def not_his_job(text: str, choices: list, where: str = "worker", profile: str = 
         return "not a question", _STATUS
 
     # A chore only his hands can do, tracked by question.
-    if _CHORE.search(text) or sum(1 for pick in picks if _CHORE_PICK.search(pick)) >= 2:
+    if _CHORE.search(text) or (sum(1 for pick in picks if _CHORE_PICK.search(pick)) >= 2 and _CHORE_TEXT.search(text)):
         return "chore", _CHORE_ROUTE
 
     # A step handed to him. "Tried:" lets a real dead end through.
@@ -348,9 +367,9 @@ def not_his_job(text: str, choices: list, where: str = "worker", profile: str = 
             return kind, _SENT_BACK + _ROUTES[kind] + _AGAIN
 
     # A choice the rules already settle. Only when the recommended choice names nothing gated.
-    if first and not _GATED.search(first):
+    if first and not _GATED.search(first) and _one_action(first):
         if _DRY_PICK.search(first):
             return "nothing live", _DRY_ROUTE
-    if _OPEN_PICK.search(first) and not _NOT_OURS.search(text + " " + first):
+    if _OPEN_PICK.search(first) and _one_action(first) and not _NOT_OURS.search(text + " " + first):
         return "not gated", _OPEN_ROUTE
     return None
