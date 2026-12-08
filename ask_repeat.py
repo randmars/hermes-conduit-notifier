@@ -18,7 +18,9 @@ is a separate change, decided by Rand on the report's numbers.
 No I/O here: all are pure functions of the text, so the board job and the tool share them."""
 from __future__ import annotations
 
+import json
 import re
+from typing import Optional
 
 _STOP = frozenset(
     "the and for with that this then now not but you your his her its are was will can may one once only still "
@@ -44,16 +46,133 @@ def words(text: str) -> set[str]:
     return out
 
 
+# What a question is about when one card covers several things: the items it decides, named the way cards name
+# items: "#349", "SKU ROI-349", "ROI-349", "item 349", "asset #349", each read as its number. ``words`` drops
+# these (a word with two digits reads as a one-time code), so on their own a question about #349 and the
+# answered one about #342 can read the same (junkie, t_5311d38b, 2026-12-08). A code, a year, an error
+# number or a listing id is never an item. The choices say which items are decided, so they are read first;
+# the text only when no choice names one. Two questions are about different items only when each names
+# items and they share none. An amount is not a subject, but a choice at one amount is not the answer he
+# gave at another.
+_HASH = re.compile(r"#\s?(\d{2,})\b(?!-\d)")  # not an id written in groups, like #12-34567-89012
+_NAMED = re.compile(r"\b(?:sku|item|asset|lot)s?\s*(?:(?:numbers?|num\.?|nbr\.?|no\.?)\s*[#:]?|#\s*:?|:)?\s*(?:[a-z]{1,12}-)?(\d{2,})\b(?!-\d)",
+                    re.I)
+_SKU = re.compile(r"\b(?!(?:HTTPS?|ERR|ERROR|FY|CVE|RFC|ISO|PR|TLS|SHA|MD|UTF|UTC|GMT|GPT|TY|ID|PO|AES|IRS|PIN|OTP|SMS|MFA|"
+                  r"TOTP|CODE|FORM|INV|ORDER|BOX|CASE|REF|TICKET|ACCT|CLAIM)-)[A-Z]{2,6}-(\d{3,})\b(?!-\d)")
+# "#" after these is a status code, pull request, year, step or line, not an item.
+_NOT_ITEM_WORD = frozenset("http https pr prs fy error err code status issue issues ticket step steps option line page row "
+                           "rows cve pull request rule section part version v form invoice inv number no box order schedule case account "
+                           "acct ref reference ticket claim policy room unit suite flight confirmation".split())
+_AMOUNT = re.compile(r"[$€£]\s?(\d[\d,]*(?:\.\d+)?)")
+
+
+def _item_number(digits: str) -> Optional[str]:
+    """An item number is 3-5 digits and not a year: a shorter one is a line or a box, a longer run is a
+    one-time code or a listing, offer or order id."""
+    number = digits.lstrip("0") or "0"
+    if not 3 <= len(number) <= 5 or (len(number) == 4 and number[:2] in ("19", "20")):
+        return None
+    return number
+
+
+def _found(text: str) -> list:
+    """(position, item number) for every item a question, choice or answer names, in order."""
+    text = _REFS.sub("", str(text or ""))
+    found = []
+    for hit in _HASH.finditer(text):
+        before = text[:hit.start()]
+        if before and (before[-1].isalnum() or before[-1] in "#_"):
+            continue
+        # The label in front, past a colon, bracket, hyphen or quote but not a sentence break: "Form: #1040",
+        # "error (#500)", "line item (#12)"; "Hold the room. #349" keeps #349.
+        tail = before[-40:].lower()
+        label = re.search(r"([a-z]+)[\s:(\[\-'\"]*$", tail)
+        word = label.group(1) if label else ""
+        if word and (word in _NOT_ITEM_WORD or word.rstrip("s") in _NOT_ITEM_WORD or word.rstrip("es") in _NOT_ITEM_WORD
+                     or re.search(r"\bline[\s\-]*items?[\s:(\[\-'\"]*$", tail)):
+            continue
+        found.append((hit.start(), hit.group(1)))
+    found += [(hit.start(), hit.group(1)) for hit in _NAMED.finditer(text)
+              if not re.search(r"\bline[\s\W]*$", text[:hit.start()], re.I)]
+    found += [(hit.start(), hit.group(1)) for hit in _SKU.finditer(text)]
+    return sorted((at, number) for at, number in ((at, _item_number(digits)) for at, digits in found) if number)
+
+
+def items(text: str) -> set[str]:
+    """The item numbers a question, choice or answer names."""
+    return {number for _at, number in _found(text)}
+
+
+def _as_list(choices) -> list:
+    if isinstance(choices, str):
+        try:
+            choices = json.loads(choices)
+        except ValueError:
+            return [choices]
+    return [str(choice) for choice in choices] if isinstance(choices, (list, tuple)) else []
+
+
+def _decided(text: str, choices=None) -> tuple[set, bool]:
+    """(the items a question decides, whether its choices name them). The choices say which items are
+    decided; when none names one, the first item its text names is the subject (a later number in the
+    text, such as a line or a form, is not)."""
+    named = set().union(*(items(choice) for choice in _as_list(choices))) if _as_list(choices) else set()
+    if named:
+        return named, True
+    first = _found(text)
+    return ({first[0][1]} if first else set()), False
+
+
+def subject(text: str, choices=None) -> set[str]:
+    """The items a question decides (see ``_decided``)."""
+    return _decided(text, choices)[0]
+
+
+def amounts(text: str) -> set[str]:
+    """The amounts of money a choice or an answer names, as numbers ($80 and $80.00 are the same)."""
+    out = set()
+    for raw in _AMOUNT.findall(str(text or "")):
+        if "." not in raw and re.fullmatch(r"\d+,\d{2}", raw):
+            raw = raw.replace(",", ".")  # 12,50 written the European way
+        try:
+            out.add(f"{float(raw.replace(',', '')):.2f}")
+        except (ValueError, OverflowError):
+            continue
+    return out
+
+
+def _when(value) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _differ(one: set, other: set) -> bool:
+    """True only when both name items and they share none."""
+    return bool(one and other and not one & other)
+
+
 def repeat_of(text: str, choices: list, history: list[dict]):
     """(earlier row, "answer" | "question") when this ask repeats one Rand answered on the same card,
-    else None. ``history`` is that card's earlier questions, any order; only answered ones count."""
+    else None. ``history`` is that card's earlier questions, any order; only answered ones count.
+
+    "Any number of questions, never the same one twice": a question that decides other items than the
+    earlier question did, or whose choices decide an item the earlier question, its choices and his answer never named,
+    is about something else, so it is not a repeat of that one, however alike the rest reads. A choice about another item, or at an amount his answer did not name, is not his answer."""
     asked = words(text)
+    about, from_choices = _decided(text, choices)
     rows = sorted((row for row in history if row.get("status") in ANSWERED and row.get("answer")),
-                  key=lambda row: row.get("created_at") or 0, reverse=True)
+                  key=lambda row: _when(row.get("created_at")), reverse=True)
     for row in rows:
+        before = items(" ".join([str(row.get("text") or ""), " ".join(_as_list(row.get("choices"))), str(row["answer"])]))
+        if _differ(about, subject(row.get("text"), row.get("choices"))) or (from_choices and about - before):
+            continue
         said = words(str(row["answer"]))
         if len(said) >= 2:
-            for choice in choices or []:
+            for choice in _as_list(choices):
+                if amounts(str(choice)) - amounts(str(row["answer"])) or _differ(items(choice), items(row["answer"])):
+                    continue
                 offer = words(str(choice))
                 if len(offer) >= 2 and len(offer & said) / min(len(offer), len(said)) >= ANSWER_SHARE \
                         and len(offer & said) / len(offer | said) >= 0.5:
