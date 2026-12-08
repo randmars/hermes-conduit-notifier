@@ -5,12 +5,17 @@ number of questions, never the same one twice). A question is a repeat when it o
 he already gave on that card, or asks again what he already answered there in other words. A new
 question on the same card is not a repeat, however many the card has asked.
 
-``not_his_job``: whether the question should reach him at all (his "Does it need Rand?" rules of
-2026-12-06 and 12-07): it hands him a step a bot can do, it is a status note with nothing to
-decide, it asks about a chore only his hands can do, or it asks for a choice the rules already
-settle. The asker is told what to do instead.
+``not_his_job``: the check that refuses today, a headless worker's ask that hands him a step a bot can
+do (his "Does it need Rand?" rules of 2026-12-06). Unchanged.
 
-No I/O here: both are pure functions of the text, so the board job and the tool share them."""
+``would_refuse``: the wider check (2026-12-07), REPORT-ONLY. It says whether the question should
+reach him at all: it hands him a step a bot can do, it is a status note with nothing to decide, it
+asks about a chore only his hands can do, or it asks for a choice the rules already settle. Nothing
+is refused by it: the tool writes what it would have refused to a report (``report_line``), and a
+question that names anything gated is never even counted as a refusal. Switching a kind to refuse
+is a separate change, decided by Rand on the report's numbers.
+
+No I/O here: all are pure functions of the text, so the board job and the tool share them."""
 from __future__ import annotations
 
 import re
@@ -190,7 +195,6 @@ _ROUTES = {
 _AGAIN = (" If you have done that and it truly failed, ask again with \"Tried:\" in the question, saying what you "
           "tried and the exact error, and why Rand can do it when a bot cannot.")
 # Every refusal is soft: the same question sent again unchanged goes through (work_tool keeps the record).
-SOFT = " If this really is a question only Rand can answer, send it again unchanged and it goes through."
 
 # A choice that only parks or declines: it does not decide whether the ask hands him a step.
 _PARK = re.compile(r"^\W*(not now|not yet|no\b|later\b|park\b|hold\b|skip\b|stop\b|drop\b|deny\b|cancel\b|leave\b|pause\b|"
@@ -338,7 +342,7 @@ def _handed_over(text: str, picks: list[str], skip: frozenset):
     return kind if kind and kind not in skip else None
 
 
-def not_his_job(text: str, choices: list, where: str = "worker", profile: str = ""):
+def would_refuse(text: str, choices: list, where: str = "worker", profile: str = ""):
     """(kind, what to do instead) when this ask should not reach Rand, else None.
 
     ``choices`` are in the order he would see them, the recommended one first. ``where`` is "worker"
@@ -373,3 +377,60 @@ def not_his_job(text: str, choices: list, where: str = "worker", profile: str = 
     if _OPEN_PICK.search(first) and _one_action(first) and not _NOT_OURS.search(text + " " + first):
         return "not gated", _OPEN_ROUTE
     return None
+
+
+# ---- Does it need Rand? (Rand, 2026-12-06; harness/hermes/does-it-need-rand.md) ----
+# A headless ask that hands Rand a step a bot can do is sent back with the route. "Tried:" in the question,
+# naming what failed on that route, lets it through: the check stops reflex asks, not real dead ends.
+_LIVE_SCREEN = ("Screen route: a Kanban worker cannot hold the screen. Write the one exact step on your card and block "
+           "with a reason that starts \"Op's governing Bot Chat, desktop control on Stud:\" (another bot's worker "
+           "cards that step to op). Op's live chat asks Rand once for consent and does the step itself.")
+_LIVE_STEPS = (
+    ("control", re.compile(r"\b(turn|switch|enable|open|allow|grant)\w*\b[^.?!]{0,50}\bcontrol\b|\bcontrol\b[^.?!]{0,30}\b"
+                           r"(is |still )?(offline|off|denied)\b|\bop\b\W{0,6}(bot )?screen\b|hermes desktop", re.I),
+     "Do not ask Rand to switch Control on or to work on Op Screen. " + _LIVE_SCREEN),
+    ("blocked browser", re.compile(r"\b(clear|complete|solve|finish|pass)\w*\b[^.?!]{0,40}\b(h?captcha|recaptcha|cloudflare|"
+                                   r"turnstile|cf)\b|\b(h?captcha|recaptcha|cloudflare)\b[^.?!]{0,60}\b(myself|yourself|you)\b", re.I),
+     "A site that blocks your browser is not Rand's to clear. Your own browser first; if it is blocked, his Chrome "
+     "or Safari with his consent. " + _LIVE_SCREEN),
+    ("code", re.compile(r"\b(enter|type|relay|paste|read|send)\w*\b[^.?!]{0,50}\b(code|otp|passcode)\b|\b(sms|text|email)\b"
+                        r"[^.?!]{0,30}\b(code|otp)\b[^.?!]{0,60}\b(you|your phone|rand)\b", re.I),
+     "A bot permitted to use the Login enters the code or opens the link itself. Ask the google bot for a mail "
+     "code or the beeper bot for a text code, start a fresh sign-in so it is current, and enter it. Never write "
+     "the code anywhere. Prefer a passkey or authenticator where the site offers one."),
+    ("command", re.compile(r"\b(run|type|paste)\b[^.?!]{0,60}\b(terminal|sudo)\b|\bsudo [a-z]", re.I),
+     "Do not ask Rand to type a command. Run it yourself; if your terminal refuses it, card the machine's own "
+     "bot (Sis on Stud, Hermaxi on Maxi) with the exact command."),
+    ("password", re.compile(r"\b(type|enter|update|fix|set|save)\w*\b[^.?!]{0,50}\bpassword\b[^.?!]{0,40}\b(you|yourself|myself|"
+                            r"1password)\b", re.I),
+     "Do not ask Rand to type or fix a password. Check the fill first; then one question on which Login to use; "
+     "then one question on whether he wants a reset, which Op does itself. For a test, create a test account."),
+)
+def not_his_job(text: str, choices: list):
+    """(kind, what to do instead) when this ask hands Rand a step the SOP gives to a bot, else None."""
+    if _TRIED.search(text or ""):
+        return None
+    whole = " ".join([_REFS.sub("", text or "")] + [str(c) for c in choices or []])
+    for kind, pattern, route in _LIVE_STEPS:
+        if pattern.search(whole):
+            return kind, ("Not sent (Does it need Rand?, harness/hermes/does-it-need-rand.md). " + route +
+                          " If you have done that and it truly failed, ask again with \"Tried:\" in the question, "
+                          "saying what you tried and the exact error, and why Rand can do it when a bot cannot.")
+    return None
+
+
+def report_line(where: str, profile: str, text: str, choices: list, live_kind) -> dict:
+    """One report record for a new question, with no text in it: when, where from, which bot, a key to
+    find the question again in the Needs you store, its shape, what ``would_refuse`` would have done,
+    whether it names anything gated, and what the check that refuses today did (``live_kind``)."""
+    import hashlib
+    import json
+    import time
+
+    picks = [str(choice) for choice in choices or [] if str(choice).strip()]
+    plain = " ".join(str(text or "").split())
+    key = hashlib.sha256(json.dumps([plain, picks]).encode()).hexdigest()[:16]
+    gated = _names_a_gate(_DISCLAIM.sub("", _REFS.sub("", plain)), picks)
+    hit = would_refuse(plain, picks, where, profile)
+    return {"t": round(time.time(), 3), "where": where, "profile": profile, "key": key, "chars": len(plain),
+            "choices": len(picks), "gated": gated, "would_refuse": hit[0] if hit else None, "refused_now": live_kind}

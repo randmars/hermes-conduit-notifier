@@ -951,10 +951,10 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
         # myself". No count limit: a card may ask anything new. What is refused is an ask that offers him
         # an answer he already gave on this card, or re-asks in other words what he already answered.
         if same is None:
-            shown = _as_shown(choices, recommended)
-            theirs = ask_repeat.not_his_job(text, shown, "worker", who)
-            if theirs is not None and not _refused_before("task:" + task, text, shown):
-                return {"ok": False, "error": "not_rands_step", "kind": theirs[0], "note": theirs[1] + ask_repeat.SOFT}
+            theirs = ask_repeat.not_his_job(text, choices)
+            _report_ask("worker", who, text, _as_shown(choices, recommended), theirs[0] if theirs else None)
+            if theirs is not None:
+                return {"ok": False, "error": "not_rands_step", "kind": theirs[0], "note": theirs[1]}
             since = time.time() - 30 * 86400
             history = [row for row in store.proposals_answered(since=since, limit=1000) if row.get("source_id") == task]
             again = ask_repeat.repeat_of(text, choices, history)
@@ -990,74 +990,51 @@ def _as_shown(choices: Optional[list], recommended: str) -> list:
     return ([recommended] if recommended in choices else []) + [choice for choice in choices if choice != recommended]
 
 
-def _refused_before(asker: str, text: str, choices: list) -> bool:
-    """Every refusal by ask_repeat.not_his_job is soft: the first time a question is refused it is
-    recorded, and the same question sent again unchanged by the same asker within a week goes through.
-    A wrong refusal then costs one round trip, never the question. True when it was refused before."""
-    import hashlib
+_REPORT_CAP = 5 * 1024 * 1024
 
-    path = _guard_home() / "conduit" / "ask-guard-refused.json"
-    key = hashlib.sha256(json.dumps([asker, " ".join(str(text).split()), [str(c) for c in choices or []]])
-                         .encode()).hexdigest()[:32]
-    now = time.time()
+
+def _report_ask(where: str, profile: str, text: str, shown: list, refused_now: Optional[str]) -> None:
+    """Report-only (2026-12-08): add one line about a new question to ``conduit/ask-guard-report.jsonl``
+    under the real Hermes home, saying what ask_repeat.would_refuse would have done. It refuses nothing
+    and never fails a question: any error here is logged and the question goes on as before. The line
+    holds no text (ask_repeat.report_line); the file stops growing at 5 MB."""
     try:
-        seen = json.loads(path.read_text()) if path.exists() else {}
-        if not isinstance(seen, dict):
-            seen = {}
-    except (OSError, ValueError):
-        seen = {}
-    seen = {k: v for k, v in seen.items() if isinstance(v, (int, float)) and now - v < 7 * 86400}
-    if key in seen:
-        return True
-    seen[key] = now
-    try:
+        if not str(text or "").strip():
+            return
+        line = json.dumps(ask_repeat.report_line(where, profile, text, shown, refused_now)) + "\n"
+        path = _guard_home() / "conduit" / "ask-guard-report.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(seen))
-        os.replace(tmp, path)
-    except OSError:
-        return True  # cannot keep the record: let the question through rather than refuse it for good
-    return False
+        if path.exists() and path.stat().st_size > _REPORT_CAP:
+            return
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
+    except Exception:  # noqa: BLE001
+        logger.warning("conduit_push: the ask report could not be written; the question goes on", exc_info=True)
 
 
 def _guard_home() -> Path:
-    """The real Hermes home (not a worker's isolated one), where the ask check keeps its two files."""
+    """The real Hermes home (not a worker's isolated one), where the ask report is kept."""
     import pwd
 
     override = os.environ.get("CONDUIT_NEEDS_YOU_HOME", "").strip()
     return Path(override) if override else Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes"
 
 
-def _ask_guard_off() -> bool:
-    """The switch that turns the live-chat check off without a restart: the file
-    ``conduit/ask-guard-chat.off`` under the real Hermes home."""
-    try:
-        return (_guard_home() / "conduit" / "ask-guard-chat.off").exists()
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def _not_his_job_in_chat(home: Path, args: dict) -> Optional[dict]:
-    """A new question from a live chat that should not reach Rand (ask_repeat.not_his_job): the bot is
-    told what to do instead. Recording an answer, withdrawing and rewording pass through, and so does
-    anything this check cannot read: it never fails a question by its own error."""
+def _report_chat_ask(home: Path, args: dict) -> None:
+    """Report a new question from a live chat or work_propose. Recording an answer, withdrawing and
+    rewording are not new questions and are not reported."""
     if any(str(args.get(key) or "").strip() for key in ("id", "answer", "withdraw", "replaces")):
-        return None
+        return
     try:
-        if _ask_guard_off():
-            return None
-        text = str(args.get("text") or "")
         choices, recommended, refused = work_coord._choices(args)
-        if not text.strip() or refused is not None:
-            return None
-        shown = _as_shown(choices, recommended)
-        theirs = ask_repeat.not_his_job(text, shown, "chat", work_broker.profile_of(home))
-        if theirs is None or _refused_before("chat:" + work_broker.profile_of(home), text, shown):
-            return None
+        if refused is None:
+            _report_ask("chat", work_broker.profile_of(home), str(args.get("text") or ""),
+                        _as_shown(choices, recommended), None)
     except Exception:  # noqa: BLE001
-        logger.warning("conduit_push: the live-chat ask check failed; the question goes through", exc_info=True)
-        return None
-    return {"ok": False, "error": "not_rands_step", "kind": theirs[0], "note": theirs[1] + ask_repeat.SOFT}
+        logger.warning("conduit_push: the ask report could not be written; the question goes on", exc_info=True)
 
 
 def _handle(name: str, args: dict, session_id: Any) -> dict:
@@ -1100,9 +1077,11 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
         if room is None and name == "work_propose" and chat and not _is_child(chat) and not _from_a_peer(chat):
             # Any chat of the bot's may ask a question that waits on the user
             # (Eric, 2026-11-21): its answer comes back to that chat.
-            return (_answer_for_another_chat(home, args, session_id, chat)
-                    or _not_his_job_in_chat(home, args)
-                    or work_coord.propose(home, work_store.Store(home), args, session_id, chat=chat))
+            answered = _answer_for_another_chat(home, args, session_id, chat)
+            if answered:
+                return answered
+            _report_chat_ask(home, args)
+            return work_coord.propose(home, work_store.Store(home), args, session_id, chat=chat)
         if room is None:
             return {"ok": False, "error": "not_bot_chat", "note": NOT_BOT_CHAT}
         if name not in room_work.TOOLS:
@@ -1111,8 +1090,11 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
         return _note(home, args)
     store = work_store.Store(home)
     if name == "work_propose":
-        return (_answer_for_another_chat(home, args, session_id, "") or _not_his_job_in_chat(home, args)
-                or work_coord.propose(home, store, args, session_id))
+        answered = _answer_for_another_chat(home, args, session_id, "")
+        if answered:
+            return answered
+        _report_chat_ask(home, args)
+        return work_coord.propose(home, store, args, session_id)
     if name == "work_list":
         _sweep(home, store)
         return _list(store, args)

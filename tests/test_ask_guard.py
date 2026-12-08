@@ -1,4 +1,4 @@
-"""ask_repeat.not_his_job: an ask that should not reach Rand is sent back with what to do instead.
+"""ask_repeat.would_refuse (report-only): an ask that should not reach Rand is sent back with what to do instead.
 
 The cases are shapes, not text: each one is written here to match the form of asks that reached him
 in the week of 2026-12-01 (who the choices make act, what they acknowledge, what they ask leave
@@ -135,7 +135,7 @@ ALLOWED = [
 
 @pytest.mark.parametrize("kind,text,choices", REFUSED, ids=[f"{k}:{t[:28]}" for k, t, _ in REFUSED])
 def test_refused_with_the_route(kind, text, choices):
-    hit = ask_repeat.not_his_job(text, choices)
+    hit = ask_repeat.would_refuse(text, choices)
     assert hit is not None, "should not reach Rand"
     assert hit[0] == kind
     assert hit[1].startswith("Not sent")
@@ -143,11 +143,11 @@ def test_refused_with_the_route(kind, text, choices):
 
 @pytest.mark.parametrize("text,choices", ALLOWED, ids=[t[:36] for t, _ in ALLOWED])
 def test_a_real_question_goes_through(text, choices):
-    assert ask_repeat.not_his_job(text, choices) is None
+    assert ask_repeat.would_refuse(text, choices) is None
 
 
 def test_every_kind_is_covered_and_says_what_to_do_instead():
-    said = {kind: ask_repeat.not_his_job(text, choices)[1] for kind, text, choices in REFUSED}
+    said = {kind: ask_repeat.would_refuse(text, choices)[1] for kind, text, choices in REFUSED}
     assert set(said) == set(ask_repeat.KINDS)
     assert "Kanban card assigned to op" in said["sign-in"] and "read-only sign-in needs no answer" in said["sign-in"]
     assert "google bot" in said["code"] and "beeper bot" in said["code"]
@@ -166,54 +166,54 @@ def test_every_kind_is_covered_and_says_what_to_do_instead():
 
 def test_tried_lets_a_step_through_but_not_a_status_note():
     step = ("Password accepted; a text code went to the phone.", ["I'll enter the SMS code on the open tab", "Park"])
-    assert ask_repeat.not_his_job(*step)[0] == "code"
-    assert ask_repeat.not_his_job("Tried: beeper bot has no access to that number. " + step[0], step[1]) is None
-    assert ask_repeat.not_his_job("Tried: everything. Result is on the card.", ["Got it", "Review later"])[0] == "not a question"
+    assert ask_repeat.would_refuse(*step)[0] == "code"
+    assert ask_repeat.would_refuse("Tried: beeper bot has no access to that number. " + step[0], step[1]) is None
+    assert ask_repeat.would_refuse("Tried: everything. Result is on the card.", ["Got it", "Review later"])[0] == "not a question"
 
 
 def test_one_do_it_myself_among_real_alternatives_is_his_to_pick():
     text = "The metrics proof needs a member session."
-    assert ask_repeat.not_his_job(text, ["Add the test member to the allowlist", "I will sign in once myself", "Hold"]) is None
+    assert ask_repeat.would_refuse(text, ["Add the test member to the allowlist", "I will sign in once myself", "Hold"]) is None
     # ... but not when it is the recommended choice, or the only one that is not a park
-    assert ask_repeat.not_his_job(text, ["I will sign in once myself", "Add the test member", "Hold"])[0] == "sign-in"
-    assert ask_repeat.not_his_job(text, ["Park it", "I will sign in once myself", "Not now"])[0] == "sign-in"
+    assert ask_repeat.would_refuse(text, ["I will sign in once myself", "Add the test member", "Hold"])[0] == "sign-in"
+    assert ask_repeat.would_refuse(text, ["Park it", "I will sign in once myself", "Not now"])[0] == "sign-in"
 
 
 def test_op_may_ask_for_the_screen_in_its_own_live_chat_only():
     text = "Op needs the screen once to open one tab in your Chrome on Stud."
     choices = ["Now", "When Stud is quiet", "Set a time", "No"]
-    assert ask_repeat.not_his_job(text, choices, "chat", "op") is None
-    assert ask_repeat.not_his_job(text, choices, "worker", "op")[0] == "control"
-    assert ask_repeat.not_his_job(text, choices, "chat", "hank")[0] == "control"
+    assert ask_repeat.would_refuse(text, choices, "chat", "op") is None
+    assert ask_repeat.would_refuse(text, choices, "worker", "op")[0] == "control"
+    assert ask_repeat.would_refuse(text, choices, "chat", "hank")[0] == "control"
     # Op's live chat still does not hand him a code or a sign-in
-    assert ask_repeat.not_his_job("The site texted a code.", ["I'll enter the SMS code", "Park"], "chat", "op")[0] == "code"
+    assert ask_repeat.would_refuse("The site texted a code.", ["I'll enter the SMS code", "Park"], "chat", "op")[0] == "code"
 
 
 def test_a_gated_step_is_never_read_as_changing_nothing():
     for first in ("Yes, check read-only and then deploy", "Approve read-only sign-in with the saved Login",
                   "Run the dry run, then send the result to the client", "Start the read-only check in his Chrome",
                   "Approve scratch test $40"):
-        assert ask_repeat.not_his_job("Next step?", [first, "Not now"]) is None, first
+        assert ask_repeat.would_refuse("Next step?", [first, "Not now"]) is None, first
 
 
 def test_question_numbers_and_card_ids_are_not_read_as_words():
     # A card id is hex: t_deadbeef has no meaning; a question number names an earlier ask, not this one.
-    assert ask_repeat.not_his_job("After P684 and P691 on t_abc12345: which Login should the read use?",
+    assert ask_repeat.would_refuse("After P684 and P691 on t_abc12345: which Login should the read use?",
                                   ["The personal one", "The work one"]) is None
     assert ask_repeat._REFS.sub("", "P684 on t_abc12345 asks") == " on  asks"
 
 
 def test_empty_and_odd_input_is_no_hit():
-    assert ask_repeat.not_his_job("", []) is None
-    assert ask_repeat.not_his_job(None, None) is None
-    assert ask_repeat.not_his_job("Which one?", ["", "  "]) is None
+    assert ask_repeat.would_refuse("", []) is None
+    assert ask_repeat.would_refuse(None, None) is None
+    assert ask_repeat.would_refuse("Which one?", ["", "  "]) is None
 
 
 def test_the_does_not_approve_note_is_not_part_of_the_question():
     # Without the note taken out, "approve" in it would read as a gated approval and let these through.
     for note in ("(this tap does not approve) ", "Wants your approval (this tap does not approve): "):
-        assert ask_repeat.not_his_job(note + "The report is on the card.", ["Got it", "Review later"])[0] == "not a question"
-        assert ask_repeat.not_his_job(note + "The read needs a session.", ["I'll sign in on Stud Chrome", "Park"])[0] == "sign-in"
+        assert ask_repeat.would_refuse(note + "The report is on the card.", ["Got it", "Review later"])[0] == "not a question"
+        assert ask_repeat.would_refuse(note + "The read needs a session.", ["I'll sign in on Stud Chrome", "Park"])[0] == "sign-in"
 
 
 # ---- Real approvals that must always reach him (Grok's adversarial review, 2026-12-07) ----
@@ -331,12 +331,12 @@ NEVER_REFUSED = [
 
 @pytest.mark.parametrize("text,choices", NEVER_REFUSED, ids=[t[:40] for t, _ in NEVER_REFUSED])
 def test_a_gated_approval_or_a_real_question_is_never_refused(text, choices):
-    assert ask_repeat.not_his_job(text, choices) is None
-    assert ask_repeat.not_his_job(text, choices, "chat", "op") is None
+    assert ask_repeat.would_refuse(text, choices) is None
+    assert ask_repeat.would_refuse(text, choices, "chat", "op") is None
 
 
 def test_op_screen_consent_in_its_own_chat_reaches_him_however_it_is_worded():
     choices = ["Control on now", "When Stud is quiet", "No"]
     for text in ("On Stud, open your Chrome for one tab.", "Op needs the screen once to open one tab in your Chrome on Stud."):
-        assert ask_repeat.not_his_job(text, choices, "chat", "op") is None
-        assert ask_repeat.not_his_job(text, choices, "worker", "op")[0] == "control"
+        assert ask_repeat.would_refuse(text, choices, "chat", "op") is None
+        assert ask_repeat.would_refuse(text, choices, "worker", "op")[0] == "control"

@@ -1,6 +1,8 @@
-"""The same check on a live chat's new question (work_tool._not_his_job_in_chat): what should not reach
-Rand is sent back with what to do instead; answers, withdrawals and rewordings pass; Op alone may ask
-for the screen; a switch file turns it off without a restart; its own error never fails a question."""
+"""A live chat's new question (work_tool._report_chat_ask) is reported, never refused (2026-12-08): the
+wider check writes what it would have done; answers, withdrawals and rewordings are not reported; Op
+alone may ask for the screen; its own error never fails a question."""
+import json
+
 from test_turn_end_pushes import ROOT, _load
 
 work_store = _load("conduit_push.work_store", ROOT / "work_store.py")
@@ -15,49 +17,52 @@ HANDED = {"text": "The forum read needs a signed-in session in Chrome on stud.",
 
 def _chat(monkeypatch, tmp_path, args, profile="hank"):
     monkeypatch.setenv("CONDUIT_NEEDS_YOU_HOME", str(tmp_path / "rand"))
-    return work_tool._not_his_job_in_chat(tmp_path / "profiles" / profile, args)
+    assert work_tool._report_chat_ask(tmp_path / "profiles" / profile, args) is None  # never a refusal
+    path = tmp_path / "rand" / "conduit" / "ask-guard-report.jsonl"
+    lines = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return lines[-1] if lines else None
 
 
-def test_live_chat_new_question_is_checked(monkeypatch, tmp_path):
-    out = _chat(monkeypatch, tmp_path, dict(HANDED))
-    assert out == {"ok": False, "error": "not_rands_step", "kind": "sign-in", "note": out["note"]}
-    assert _chat(monkeypatch, tmp_path, dict(ASK)) is None
+def test_live_chat_new_question_is_reported(monkeypatch, tmp_path):
+    line = _chat(monkeypatch, tmp_path, dict(HANDED))
+    assert line["where"] == "chat" and line["profile"] == "hank" and line["would_refuse"] == "sign-in"
+    assert line["refused_now"] is None and "forum" not in json.dumps(line)
+    assert _chat(monkeypatch, tmp_path, dict(ASK))["would_refuse"] is None
     look = {"text": "(this tap does not approve) The runner reports disagree.",
             "choices": ["Not now", "Yes, check read-only and report"], "recommended": "Yes, check read-only and report"}
-    assert _chat(monkeypatch, tmp_path, look)["kind"] == "nothing live"
+    assert _chat(monkeypatch, tmp_path, look)["would_refuse"] == "nothing live"
 
 
-def test_live_chat_answers_withdrawals_and_rewordings_pass(monkeypatch, tmp_path):
+def test_the_same_question_has_the_same_key(monkeypatch, tmp_path):
+    one = _chat(monkeypatch, tmp_path, dict(HANDED))
+    two = _chat(monkeypatch, tmp_path, dict(HANDED, text="  The forum read needs a signed-in   session in Chrome on stud. "))
+    other = _chat(monkeypatch, tmp_path, dict(HANDED, text="Another read needs a session."))
+    assert one["key"] == two["key"] != other["key"]
+
+
+def test_answers_withdrawals_and_rewordings_are_not_reported(monkeypatch, tmp_path):
     for extra in ({"id": "P3", "answer": "Yes, I'll sign in now"}, {"withdraw": "P3"}, {"replaces": "P3"}):
         assert _chat(monkeypatch, tmp_path, dict(HANDED, **extra)) is None, extra
-    assert _chat(monkeypatch, tmp_path, {"text": "Go ahead?"}) is None  # no choices: work_propose says why itself
 
 
 def test_op_asks_for_the_screen_in_its_own_chat_and_nobody_else_does(monkeypatch, tmp_path):
     consent = {"text": "Op needs the screen once to open one tab in your Chrome on Stud.",
                "choices": ["Now", "When Stud is quiet", "Set a time", "No"], "recommended": "Now"}
-    assert _chat(monkeypatch, tmp_path, dict(consent), profile="op") is None
-    assert _chat(monkeypatch, tmp_path, dict(consent), profile="hank")["kind"] == "control"
+    assert _chat(monkeypatch, tmp_path, dict(consent), profile="op")["would_refuse"] is None
+    assert _chat(monkeypatch, tmp_path, dict(consent), profile="hank")["would_refuse"] == "control"
 
 
-def test_live_chat_check_has_an_off_switch_and_never_fails_the_question(monkeypatch, tmp_path):
-    (tmp_path / "rand" / "conduit").mkdir(parents=True)
-    (tmp_path / "rand" / "conduit" / "ask-guard-chat.off").write_text("")
-    assert _chat(monkeypatch, tmp_path, dict(HANDED)) is None
-    (tmp_path / "rand" / "conduit" / "ask-guard-chat.off").unlink()
-    assert _chat(monkeypatch, tmp_path, dict(HANDED)) is not None
-
+def test_the_report_never_fails_the_question(monkeypatch, tmp_path):
     def boom(*a, **k):
         raise RuntimeError("pattern error")
 
-    monkeypatch.setattr(work_tool.ask_repeat, "not_his_job", boom)
+    monkeypatch.setattr(work_tool.ask_repeat, "would_refuse", boom)
     assert _chat(monkeypatch, tmp_path, dict(HANDED)) is None
 
 
-
-def test_every_refusal_is_soft_the_same_question_again_goes_through(monkeypatch, tmp_path):
-    first = _chat(monkeypatch, tmp_path, dict(HANDED))
-    assert first and first["error"] == "not_rands_step" and "send it again unchanged" in first["note"]
-    assert _chat(monkeypatch, tmp_path, dict(HANDED)) is None  # sent again unchanged: through
-    other = dict(HANDED, text="The read needs a signed-in session in Chrome on stud, today.")
-    assert _chat(monkeypatch, tmp_path, other) is not None  # a different question is checked afresh
+def test_the_report_stops_growing_at_its_cap(monkeypatch, tmp_path):
+    monkeypatch.setattr(work_tool, "_REPORT_CAP", 10)
+    _chat(monkeypatch, tmp_path, dict(HANDED))
+    _chat(monkeypatch, tmp_path, dict(ASK))
+    path = tmp_path / "rand" / "conduit" / "ask-guard-report.jsonl"
+    assert len(path.read_text().splitlines()) == 1

@@ -26,10 +26,8 @@ def _rows(tmp_path):
     return [dict(r) for r in con.execute("select * from proposals")]
 
 
-# A question only Rand can answer. (Until 2026-12-07 this fixture asked him to sign in to a site himself,
-# which "Does it need Rand?" sends to Op: see test_a_step_handed_to_rand_is_sent_back below.)
-ASK = {"text": "(this tap does not approve) Two saved Logins could match the forum. Which one should Op use for the read?",
-       "choices": ["The personal Login", "The work Login"], "recommended": "The personal Login"}
+ASK = {"text": "(this tap does not approve) Sign in to Fora Circle in Chrome on stud so Op can read the forum",
+       "choices": ["Yes, I'll sign in now", "Not now"], "recommended": "Yes, I'll sign in now"}
 
 
 def test_headless_worker_posts_to_needs_you(monkeypatch, tmp_path):
@@ -90,36 +88,43 @@ def test_not_a_kanban_worker_keeps_old_answer(monkeypatch, tmp_path):
     assert not work_store.path_for(tmp_path / "rand").exists()
 
 
-# ---- Does it need Rand? (ask_repeat.not_his_job) on both ask paths ----
+# ---- The wider check is report-only (2026-12-08): it writes a line, it refuses nothing ----
 
 HANDED = {"text": "The forum read needs a signed-in session in Chrome on stud.",
           "choices": ["Yes, I'll sign in now", "Not now"], "recommended": "Yes, I'll sign in now"}
 
 
-def test_a_step_handed_to_rand_is_sent_back(monkeypatch, tmp_path):
+def _report(tmp_path):
+    path = tmp_path / "rand" / "conduit" / "ask-guard-report.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def test_the_wider_check_only_reports_on_the_worker_path(monkeypatch, tmp_path):
     out = _run(monkeypatch, tmp_path, dict(HANDED))
-    assert out.get("ok") is False and out.get("error") == "not_rands_step" and out.get("kind") == "sign-in"
-    assert "Kanban card assigned to op" in out["note"]
-    assert not work_store.path_for(tmp_path / "rand").exists() or _rows(tmp_path) == []
-    again = _run(monkeypatch, tmp_path, dict(HANDED))  # the same question sent again unchanged goes through
-    assert again["ok"] and again["id"].startswith("P")
-    # a real dead end, said as one, still reaches him
-    tried = dict(HANDED, text="Tried: Op's browser and its visible profile were both refused by the site. " + HANDED["text"])
-    assert _run(monkeypatch, tmp_path, tried)["ok"]
+    assert out["ok"] and out["id"].startswith("P")  # reaches Rand: the wider check refuses nothing
+    [line] = _report(tmp_path)
+    assert line["where"] == "worker" and line["would_refuse"] == "sign-in" and line["refused_now"] is None
+    assert line["gated"] is False and line["choices"] == 2
+    assert "forum" not in json.dumps(line) and "sign in" not in json.dumps(line)  # no text in the report
 
 
-def test_the_recommended_choice_decides_wherever_it_is_listed(monkeypatch, tmp_path):
-    listed_last = {"text": "The metrics proof needs a member session.",
-                   "choices": ["Add the test member to the allowlist", "Hold", "I will sign in once myself"]}
-    assert _run(monkeypatch, tmp_path, dict(listed_last))["ok"]  # one do-it-myself among real alternatives
-    out = _run(monkeypatch, tmp_path, dict(listed_last, text="The second proof needs a member session.",
-                                           recommended="I will sign in once myself"))
-    assert out.get("error") == "not_rands_step" and out.get("kind") == "sign-in"
+def test_the_check_that_refuses_today_is_unchanged_and_reported(monkeypatch, tmp_path):
+    code = {"text": "Please enter the SMS code the site sent you.", "choices": ["Done", "Not now"]}
+    out = _run(monkeypatch, tmp_path, dict(code))
+    assert out.get("error") == "not_rands_step" and out.get("kind") == "code"
+    assert _report(tmp_path)[-1]["refused_now"] == "code"
 
 
-def test_a_status_note_and_a_look_only_ask_are_sent_back(monkeypatch, tmp_path):
-    note = _run(monkeypatch, tmp_path, {"text": "Fields verified; the result is on the card.", "choices": ["Got it", "Review later"]})
-    assert note.get("error") == "not_rands_step" and note.get("kind") == "not a question"
-    look = _run(monkeypatch, tmp_path, {"text": "Two reports disagree.", "choices": ["Yes, check read-only and report", "Not now"]})
-    assert look.get("error") == "not_rands_step" and look.get("kind") == "nothing live"
-    assert not work_store.path_for(tmp_path / "rand").exists() or _rows(tmp_path) == []
+def test_a_gated_question_reaches_rand_and_is_never_counted_as_a_refusal(monkeypatch, tmp_path):
+    gated = {"text": "The release is ready. Merge PR 42 at abc1234?", "choices": ["Merge it", "Not now"]}
+    assert _run(monkeypatch, tmp_path, dict(gated))["ok"]
+    line = _report(tmp_path)[-1]
+    assert line["gated"] is True and line["would_refuse"] is None
+
+
+def test_a_report_that_cannot_be_written_never_fails_the_question(monkeypatch, tmp_path):
+    def boom(*a, **k):
+        raise RuntimeError("pattern error")
+
+    monkeypatch.setattr(work_tool.ask_repeat, "report_line", boom)
+    assert _run(monkeypatch, tmp_path, dict(HANDED))["ok"]
