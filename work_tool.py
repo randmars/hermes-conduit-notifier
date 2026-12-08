@@ -51,6 +51,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import contextlib
+import contextvars
 from copy import deepcopy
 import hashlib
 import itertools
@@ -2197,16 +2198,47 @@ FIRST_LOOKUP_S = 15.0
 FIRST_DELIVERY_S = 30.0
 
 
-def _first_delivery(target_home: Path, text: str) -> tuple[str, str]:
+def _fail_ask_side(side: work_store.Store, ref: str, error: str, tries: int = 3) -> bool:
+    """Fails one side of an ask that was never delivered, trying again while
+    its store is busy. False when it couldn't."""
+    for attempt in range(tries):
+        try:
+            side.update(ref, only_if=work_store.ACTIVE, status="failed", error=error)
+            return True
+        except Exception:  # noqa: BLE001 — a locked store, most likely
+            logger.debug("conduit_push: couldn't fail one side of an unsent ask", exc_info=True)
+            if attempt + 1 < tries:
+                time.sleep(0.2 * (attempt + 1))
+    logger.warning("conduit_push: an unsent ask stays open on the other side (%s)", ref)
+    return False
+
+
+def _receipt_outcome(receipt: Any) -> tuple[str, str]:
+    """A Bot delivery receipt read as ("sent", ""), ("unsent", why) or
+    ("unknown", why)."""
+    receipt = receipt if isinstance(receipt, dict) else {}
+    status = str(receipt.get("status") or "")
+    if status in FIRST_DELIVERY_TAKEN:
+        return "sent", ""
+    why = receipt.get("error") or receipt.get("reason") or status
+    if status == "ambiguous" or not why:
+        return "unknown", _cut(" ".join(str(why or "no receipt").split()), 200)
+    # A settled refusal (refused, failed, cancelled), or an error with no status.
+    return "unsent", _cut(" ".join(str(why).split()), 200)
+
+
+def _first_delivery(target_home: Path, text: str,
+                    late: Optional[Callable[[str, str], None]] = None) -> tuple[str, str]:
     """Into a bot that has no Bot Chat yet: Hermes' own Bot delivery door
     (tools.bot_live_delivery, as a cron job's ``bot-chat:<profile>`` uses),
     whose admission makes the bot's hidden Bot Chat (gateway/session_bot.py
     ``_create_bot_chat``) and queues ``text`` as its first turn. The plugin
     never makes a Bot Chat itself (gateway_chats.own_title). Each step runs
-    on a thread of its own with a time limit, never on the caller's (a
-    gateway-hosted tool's thread has a loop running). ("sent", ""),
-    ("unsent", why) when Hermes surely didn't take it, ("unknown", why) when
-    it may have: never send that again."""
+    on a thread of its own with a time limit, never on the caller's.
+    ("sent", ""), ("unsent", why) when Hermes surely didn't take it,
+    ("unknown", why) when it may have: never send that again. A send still
+    going at its time limit is "unknown", and ``late`` hears how it ended
+    ((outcome, why), from that send's thread) once Hermes answers."""
     try:
         from tools.bot_live_delivery import deliver_to_live_owner, find_canonical_live_owner
     except ImportError:
@@ -2230,33 +2262,56 @@ def _first_delivery(target_home: Path, text: str) -> tuple[str, str]:
         return "unsent", said(error)
     if owner is None:
         return "unsent", "it has no session store yet"
-    # Named here, so a send that outlives its time limit can still be read
-    # back from the receipt Hermes keeps under it.
+    # Named here, so a send that fails can still be read back from the
+    # receipt Hermes keeps under it.
     delivery_id = uuid.uuid4().hex
-    try:
-        receipt = work_broker._on_own_thread(
-            lambda: deliver_to_live_owner(target_home, owner, text, delivery_id=delivery_id), FIRST_DELIVERY_S)
-    except Exception as error:  # noqa: BLE001 — its kind says whether it went out
+
+    def ended(receipt: Any, error: Optional[BaseException]) -> tuple[str, str]:
+        if error is None:
+            return _receipt_outcome(receipt)
         # Only a failure before the request reached the gateway is surely unsent.
         if PreDialError is not None and isinstance(error, PreDialError):
             return "unsent", said(error)
-        receipt = None
+        kept = None
         if read_delivery_result is not None:
             try:
-                receipt = read_delivery_result(target_home, delivery_id)
+                kept = read_delivery_result(target_home, delivery_id)
             except Exception:  # noqa: BLE001 — unknown, as before
                 logger.debug("conduit_push: couldn't read a first delivery's receipt", exc_info=True)
-        if not isinstance(receipt, dict) or not receipt:
-            return "unknown", said(error)
-    receipt = receipt if isinstance(receipt, dict) else {}
-    status = str(receipt.get("status") or "")
-    if status in FIRST_DELIVERY_TAKEN:
-        return "sent", ""
-    why = receipt.get("error") or receipt.get("reason") or status
-    if status == "ambiguous" or not why:
-        return "unknown", _cut(" ".join(str(why or "no receipt").split()), 200)
-    # A settled refusal (refused, failed, cancelled), or an error with no status.
-    return "unsent", _cut(" ".join(str(why).split()), 200)
+        return _receipt_outcome(kept) if isinstance(kept, dict) and kept else ("unknown", said(error))
+
+    lock = threading.Lock()
+    state: dict[str, Any] = {}
+    finished = threading.Event()
+
+    def run() -> None:
+        receipt, error = None, None
+        try:
+            transport_module = sys.modules.get("tui_gateway.transport")
+            if transport_module is not None and hasattr(transport_module, "bind_transport"):
+                transport_module.bind_transport(None)
+            receipt = deliver_to_live_owner(target_home, owner, text, delivery_id=delivery_id)
+        except BaseException as caught:  # noqa: BLE001 — read below
+            error = caught
+        with lock:
+            state["outcome"] = ended(receipt, error)
+            gave_up = state.get("gave_up", False)
+            finished.set()
+        if gave_up and late is not None:
+            try:
+                late(*state["outcome"])
+            except Exception:  # noqa: BLE001 — nothing else to tell
+                logger.warning("conduit_push: couldn't act on a late first delivery", exc_info=True)
+
+    thread = threading.Thread(target=contextvars.Context().run, args=(run,), name="conduit-first-delivery",
+                              daemon=True)
+    thread.start()
+    finished.wait(FIRST_DELIVERY_S)
+    with lock:
+        if finished.is_set():
+            return state["outcome"]
+        state["gave_up"] = True
+    return "unknown", "Hermes didn't answer in time"
 
 
 def _to_bots_off(home: Path, args: Any) -> bool:
@@ -2405,21 +2460,32 @@ def _ask(home: Path, store: work_store.Store, args: dict, coordinator: str) -> d
         busy = _busy_note(target_home, target_chat, name)
         _queue_wake(target_home, target_chat, line, kind="ask", ref=theirs.ref)
     else:
-        outcome, why = _first_delivery(target_home, _wake_text([line], {line}))
-        if outcome == "unsent":
+        def unsent(why: str) -> str:
+            """Both sides of an ask Hermes never took fail; the reason, and
+            whether the other side stayed open."""
             failed = f"{name} has no Bot Chat and Hermes couldn't open one ({why})"
-            try:
-                target_store.update(theirs.ref, status="failed", error=failed)
-            except Exception:  # noqa: BLE001 — said below, with the way to close both sides
-                logger.warning("conduit_push: couldn't fail an unsent ask on the other side", exc_info=True)
-                # Ours stays waiting, so work_close withdraws it and closes theirs too.
-                return {"ok": False, "ref": asked.ref, "error": "no_bot_chat",
-                        "note": f"{failed}. Nothing was sent, but {asked.ref} couldn't be closed on {name}'s side. "
-                                f'Close it with work_close {{"ref": "{asked.ref}"}} before you ask again.'}
+            left = ""
+            if not _fail_ask_side(target_store, theirs.ref, failed):
+                # Never delivered, so no turn of theirs was woken for it; an
+                # answer to it finds ours failed and goes nowhere.
+                left = f" {theirs.ref} may still show as open on {name}'s side; it was never delivered."
             # Not caught: an ask of ours left waiting would be asked again beside it.
-            store.update(asked.ref, status="failed", error=failed)
+            store.update(asked.ref, only_if=("waiting",), status="failed", error=failed)
+            return failed + "." + left
+
+        def late(outcome: str, why: str) -> None:
+            if outcome != "unsent":
+                return
+            told = unsent(why)
+            chat = _bot_chat_of(home) or coordinator
+            if chat:
+                _queue_wake(home, chat, f"- {asked.ref}: your ask “{asked.title}” never reached {name}: {told} "
+                                        "Nothing will answer it; ask again later, or do it another way.")
+
+        outcome, why = _first_delivery(target_home, _wake_text([line], {line}), late=late)
+        if outcome == "unsent":
             return {"ok": False, "ref": asked.ref, "error": "no_bot_chat",
-                    "note": f"{failed}. Nothing was sent; try again once {name}'s Hermes runs."}
+                    "note": f"{unsent(why)} Nothing was sent; try again once {name}'s Hermes runs."}
         busy = (f" {name} had no Bot Chat, so Hermes opens one with this ask." if outcome == "sent" else
                 f" {name} had no Bot Chat and Hermes didn't confirm it took this ({why}): don't ask again; "
                 "the answer comes if it did.")
@@ -2459,7 +2525,17 @@ def _tell(home: Path, store: work_store.Store, args: dict) -> dict:
         # Counted before it goes, as a note into a Bot Chat is: a send that
         # fails after Hermes took it still counts toward the hourly cap.
         row = store.outbox_add("", TELL_KIND, profile, text)
-        outcome, why = _first_delivery(target_home, _wake_text([line], set(), tells={line}))
+
+        def late(outcome: str, why: str) -> None:
+            if outcome != "unsent":
+                return
+            store.outbox_done(row, "refused")
+            chat = _bot_chat_of(home)
+            if chat:
+                _queue_wake(home, chat, f"- Your note to {name} (“{_cut(text, 60)}”) never reached it: {name} has "
+                                        f"no Bot Chat and Hermes couldn't open one ({why}). Send it again later.")
+
+        outcome, why = _first_delivery(target_home, _wake_text([line], set(), tells={line}), late=late)
         try:
             store.outbox_done(row, "refused" if outcome == "unsent" else "accepted")
         except Exception:  # noqa: BLE001 — the row already counts toward the cap
