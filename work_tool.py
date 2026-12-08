@@ -2484,6 +2484,14 @@ def _ask(home: Path, store: work_store.Store, args: dict, coordinator: str) -> d
             return failed + "." + left, _fail_ask_side(store, asked.ref, failed)
 
         def late(outcome: str, why: str) -> None:
+            if outcome == "unknown":
+                # Promised word back, and Hermes still won't say: the asker hears that much.
+                chat = _bot_chat_of(home) or coordinator
+                if chat:
+                    _queue_wake(home, chat, f"- {asked.ref}: Hermes never confirmed your ask “{asked.title}” "
+                                            f"reached {name} ({why}). If no answer comes, close it with work_close "
+                                            "and ask again.")
+                return
             if outcome != "unsent":
                 return
             told, ours = unsent(why)
@@ -2556,12 +2564,16 @@ def _tell(home: Path, store: work_store.Store, args: dict, coordinator: str = ""
                 store.outbox_done(row, "refused" if outcome == "unsent" else "accepted")
             except Exception:  # noqa: BLE001 — the row still counts; the sender must hear anyway
                 logger.debug("conduit_push: couldn't settle a late note's row", exc_info=True)
-            if outcome != "unsent":
+            if outcome == "sent":
                 return
             chat = _bot_chat_of(home) or coordinator
-            if chat:
+            if chat and outcome == "unsent":
                 _queue_wake(home, chat, f"- Your note to {name} (“{_cut(text, 60)}”) never reached it: {name} has "
                                         f"no Bot Chat and Hermes couldn't open one ({why}). Send it again later.")
+            elif chat:
+                _queue_wake(home, chat, f"- Your note to {name} (“{_cut(text, 60)}”) may not have reached it: "
+                                        f"Hermes never confirmed it ({why}). Send it again only if {name} shows "
+                                        "no sign of it.")
 
         outcome, why = _first_delivery(target_home, _wake_text([line], set(), tells={line}), late=late)
         if outcome != "pending":

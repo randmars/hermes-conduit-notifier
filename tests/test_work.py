@@ -1296,6 +1296,28 @@ def test_only_a_send_that_outlived_its_time_limit_promises_word_back(bots, herme
     assert asked["ok"] and "told here" not in asked["note"] and 'work_close' in asked["note"]
 
 
+def test_a_send_past_its_time_limit_that_ends_unknown_still_says_so(bots, hermes, no_bot_chat, monkeypatch):
+    monkeypatch.setattr(work, "FIRST_DELIVERY_S", 0.05)
+    release = threading.Event()
+
+    def send(home, owner, message, delivery_id=None, **kw):
+        release.wait(5)
+        raise OSError("reset")
+
+    monkeypatch.setattr(sys.modules["tools.bot_live_delivery"], "deliver_to_live_owner", send)
+    monkeypatch.setattr(sys.modules["tools.bot_live_delivery"], "read_delivery_result", lambda home, key: None)
+    assert "told here" in call("work_ask", {"bot": "raiden", "text": "Is the build green?"})["note"]
+    assert "told here" in call("work_tell", {"bot": "raiden", "text": "Run 3 starts now."})["note"]
+    release.set()
+    assert _until(lambda: len(work._wake_items) or len(work._wakes))
+    time.sleep(0.2)
+    work.flush_wakes()
+    text = " ".join(params["text"] for _, params, _ in hermes.named("prompt.submit"))
+    assert "never confirmed your ask" in text and "work_close" in text and "may not have reached it" in text
+    # Nothing failed: Hermes may still have it.
+    assert store_mod.Store(bots["hermes"]).get("A1").status == "waiting"
+
+
 def test_an_unsent_ask_whose_other_side_stays_locked_says_so(bots, hermes, no_bot_chat, monkeypatch):
     no_bot_chat.owner = ValueError("profile authority is not ready")
     real = store_mod.Store.update
