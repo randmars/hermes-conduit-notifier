@@ -13,6 +13,12 @@ checks it). The format is fixed, because Conduit reads it:
 - One line per change, starting with `- `. Fixes say what goes wrong without
   the update. Plain words: these show on a phone.
 
+## 0.213.7 (2026-12-08)
+
+### Fixes
+
+- A bot asking or telling another bot that had no Bot Chat yet (a new bot, or one whose chat was just replaced) was turned away with "no Bot Chat", so the message never arrived. Hermes now opens that bot's Bot Chat with the first message. It's turned away only when that bot's Hermes isn't running, and the sender is told if a message it couldn't confirm didn't arrive.
+
 ## 0.213.6 (2026-11-30)
 
 ### Fixes
