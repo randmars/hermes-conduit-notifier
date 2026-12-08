@@ -8,12 +8,13 @@ question on the same card is not a repeat, however many the card has asked.
 ``not_his_job``: the check that refuses today, a headless worker's ask that hands him a step a bot can
 do (his "Does it need Rand?" rules of 2026-12-06). Unchanged.
 
-``would_refuse``: the wider check (2026-12-07), REPORT-ONLY. It says whether the question should
+``would_refuse``: the wider check (2026-12-07). Soft since 2026-12-08 (Rand: "Ship it soft"): the tool
+sends a question back once and lets it through when sent again unchanged; report-only while the file
+``conduit/ask-guard.off`` exists. It says whether the question should
 reach him at all: it hands him a step a bot can do, it is a status note with nothing to decide, it
-asks about a chore only his hands can do, or it asks for a choice the rules already settle. Nothing
-is refused by it: the tool writes what it would have refused to a report (``report_line``), and a
-question that names anything gated is never even counted as a refusal. Switching a kind to refuse
-is a separate change, decided by Rand on the report's numbers.
+asks about a chore only his hands can do, or it asks for a choice the rules already settle. A
+question that names anything gated is never sent back. Every new question is written to a report
+(``report_line``) with no text in it.
 
 No I/O here: all are pure functions of the text, so the board job and the tool share them."""
 from __future__ import annotations
@@ -75,6 +76,20 @@ def _item_number(digits: str) -> Optional[str]:
     return number
 
 
+def _singular(word):
+    """The word and its possible singular forms: "rows" -> row, "boxes" -> box, "policies" -> policy.
+
+    Only a real plural ending is cut, so "vs" and "press" are not read as "v" and "pres"."""
+    forms = {word}
+    if word.endswith("ies") and len(word) > 4:
+        forms.add(word[:-3] + "y")
+    elif re.search(r"(?:[sxz]|ch|sh)es$", word) and len(word) > 4:
+        forms.update({word[:-2], word[:-1]})  # "boxes" -> box, "cases" -> case
+    elif word.endswith("s") and not word.endswith(("ss", "us", "is")) and len(word) > 2:
+        forms.add(word[:-1])
+    return forms
+
+
 def _found(text: str) -> list:
     """(position, item number) for every item a question, choice or answer names, in order."""
     text = _REFS.sub("", str(text or ""))
@@ -88,7 +103,7 @@ def _found(text: str) -> list:
         tail = before[-40:].lower()
         label = re.search(r"([a-z]+)[\s:(\[\-'\"]*$", tail)
         word = label.group(1) if label else ""
-        if word and (word in _NOT_ITEM_WORD or word.rstrip("s") in _NOT_ITEM_WORD or word.rstrip("es") in _NOT_ITEM_WORD
+        if word and (_singular(word) & _NOT_ITEM_WORD
                      or re.search(r"\bline[\s\-]*items?[\s:(\[\-'\"]*$", tail)):
             continue
         found.append((hit.start(), hit.group(1)))
@@ -366,6 +381,7 @@ _OPEN_ROUTE = ("Not sent: opening a PR in Rand's own repos, commenting on a card
                "artifact.")
 
 _TRIED = re.compile(r"\btried:", re.I)
+SOFT = " If this really is a question only Rand can answer, send it again unchanged and it goes through."
 # Anything that names a gated action (AGENTS.md "Hard gates": merge, deploy, send, purchase, payment, booking,
 # delete, credential change, a write to a live system) always reaches him, whatever else it says. A wrong
 # refusal of a real approval costs far more than a reflex ask that gets through (Grok review, 2026-12-07).
@@ -417,6 +433,13 @@ def _names_a_gate(text: str, picks: list) -> bool:
     in any choice. Nothing is scrubbed first: a second review showed every scrub (negations, past
     tense, parks, "background" sentences) could hide a real approval."""
     return _gated(text) or any(_gated(pick) for pick in picks)
+
+
+def names_a_gate(text: str, choices: list) -> bool:
+    """_names_a_gate on the question as would_refuse reads it (references and the "this tap does not
+    approve" disclaimer taken out first), for callers that hold the full, unshortened question."""
+    picks = [str(choice) for choice in choices or [] if str(choice).strip()]
+    return _names_a_gate(_DISCLAIM.sub("", _REFS.sub("", text or "")), picks)
 
 
 KINDS = tuple(kind for kind, _q, _p in _STEPS) + ("not a question", "chore", "nothing live", "not gated")

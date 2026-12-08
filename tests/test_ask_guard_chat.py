@@ -1,6 +1,7 @@
-"""A live chat's new question (work_tool._report_chat_ask) is reported, never refused (2026-12-08): the
-wider check writes what it would have done; answers, withdrawals and rewordings are not reported; Op
-alone may ask for the screen; its own error never fails a question."""
+"""A live chat's new question (work_tool._report_chat_ask): the wider check sends it back once, softly
+(Rand, 2026-12-08: "Ship it soft"), and the same question sent again goes through; every new question
+is reported; answers, withdrawals and rewordings are neither; Op alone may ask for the screen; the
+switch file turns it back to report-only; its own error never fails a question."""
 import json
 
 from test_turn_end_pushes import ROOT, _load
@@ -15,9 +16,13 @@ HANDED = {"text": "The forum read needs a signed-in session in Chrome on stud.",
           "choices": ["Yes, I'll sign in now", "Not now"], "recommended": "Yes, I'll sign in now"}
 
 
-def _chat(monkeypatch, tmp_path, args, profile="hank"):
+def _ask(monkeypatch, tmp_path, args, profile="hank"):
     monkeypatch.setenv("CONDUIT_NEEDS_YOU_HOME", str(tmp_path / "rand"))
-    assert work_tool._report_chat_ask(tmp_path / "profiles" / profile, args) is None  # never a refusal
+    return work_tool._report_chat_ask(tmp_path / "profiles" / profile, args)
+
+
+def _chat(monkeypatch, tmp_path, args, profile="hank"):
+    _ask(monkeypatch, tmp_path, args, profile)
     path = tmp_path / "rand" / "conduit" / "ask-guard-report.jsonl"
     lines = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
     return lines[-1] if lines else None
@@ -66,3 +71,65 @@ def test_the_report_stops_growing_at_its_cap(monkeypatch, tmp_path):
     _chat(monkeypatch, tmp_path, dict(ASK))
     path = tmp_path / "rand" / "conduit" / "ask-guard-report.jsonl"
     assert len(path.read_text().splitlines()) == 1
+
+
+def test_a_question_the_check_would_refuse_is_sent_back_once(monkeypatch, tmp_path):
+    first = _ask(monkeypatch, tmp_path, dict(HANDED))
+    assert first["error"] == "not_rands_step" and first["kind"] == "sign-in" and "send it again unchanged" in first["note"]
+    assert _ask(monkeypatch, tmp_path, dict(HANDED)) is None  # the same question again: through
+    other = dict(HANDED, text="Another read needs a signed-in session in Chrome on stud.")
+    assert _ask(monkeypatch, tmp_path, other) is not None  # a different question is checked afresh
+    assert _ask(monkeypatch, tmp_path, dict(ASK)) is None
+    path = tmp_path / "rand" / "conduit" / "ask-guard-report.jsonl"
+    sent = [json.loads(line)["sent_back"] for line in path.read_text().splitlines()]
+    assert sent == [True, False, True, False]
+
+
+def test_a_gated_question_is_never_sent_back(monkeypatch, tmp_path):
+    gated = {"text": "The forum read needs a session. Then merge PR 42 at abc1234?",
+             "choices": ["Yes, I'll sign in and merge", "Not now"], "recommended": "Yes, I'll sign in and merge"}
+    assert _ask(monkeypatch, tmp_path, gated) is None
+
+
+def test_the_switch_file_turns_it_back_to_report_only(monkeypatch, tmp_path):
+    (tmp_path / "rand" / "conduit").mkdir(parents=True)
+    (tmp_path / "rand" / "conduit" / "ask-guard.off").write_text("")
+    assert _ask(monkeypatch, tmp_path, dict(HANDED)) is None
+    assert _chat(monkeypatch, tmp_path, dict(HANDED))["would_refuse"] == "sign-in"
+    (tmp_path / "rand" / "conduit" / "ask-guard.off").unlink()
+    assert _ask(monkeypatch, tmp_path, dict(HANDED)) is not None
+
+
+def test_a_record_that_cannot_be_kept_lets_the_question_through(monkeypatch, tmp_path):
+    (tmp_path / "rand" / "conduit").mkdir(parents=True)
+    (tmp_path / "rand" / "conduit" / "ask-guard-refused.json").mkdir()  # cannot be replaced by a file
+    assert _ask(monkeypatch, tmp_path, dict(HANDED)) is None
+
+
+def test_a_gate_word_past_the_shortening_still_counts(monkeypatch, tmp_path):
+    ask = dict(HANDED, choices=["Yes, I will sign in on Stud Chrome in my own browser session and then merge PR 42",
+                                "Not now"], recommended="")
+    assert _ask(monkeypatch, tmp_path, ask) is None
+
+
+def test_a_broken_record_lets_the_question_through(monkeypatch, tmp_path):
+    path = tmp_path / "rand" / "conduit" / "ask-guard-refused.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{")
+    assert _ask(monkeypatch, tmp_path, dict(HANDED)) is None  # the check's own error never sends back
+    assert json.loads(path.read_text())  # and a good record is kept from then on
+    assert _ask(monkeypatch, tmp_path, dict(HANDED)) is None
+
+
+def test_two_askers_at_once_both_keep_their_resend(monkeypatch, tmp_path):
+    import threading
+
+    monkeypatch.setenv("CONDUIT_NEEDS_YOU_HOME", str(tmp_path / "rand"))
+    shown = ["Yes, I'll sign in now", "Not now"]
+    first = []
+    threads = [threading.Thread(target=lambda n=n: first.append(work_tool._refused_before(f"chat:p{n}", "q", shown)))
+               for n in range(12)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert first == [False] * 12
+    assert all(work_tool._refused_before(f"chat:p{n}", "q", shown) for n in range(12))

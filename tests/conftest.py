@@ -21,6 +21,10 @@ import pytest
 # change what later tests read. Set before anything imports Hermes.
 os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="conduit-tests-hermes-")
 atexit.register(shutil.rmtree, os.environ["HERMES_HOME"], True)
+# Nor the real home the ask check and the worker's Needs you store use
+# (work_tool._guard_home): a test that does not set its own wrote its lines
+# into ~/.hermes/conduit/ask-guard-report.jsonl.
+os.environ["CONDUIT_NEEDS_YOU_HOME"] = os.path.join(os.environ["HERMES_HOME"], "needs-you-home")
 for _name in ("hermes_constants", "tools.clarify_tool", "hermes_cli.urllib_security"):
     if _name not in sys.modules:
         try:
