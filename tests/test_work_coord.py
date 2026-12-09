@@ -1262,9 +1262,11 @@ def test_a_voice_request_is_told_which_workstream_waits_on_the_user(on, hermes, 
     assert work.spoken_wait_note(BOT_CHAT, SPOKEN) is None, "nothing waits on the user yet"
     work.needs_you("20261031_work_1", "osascript program cannot be reviewed")
     note = work.spoken_wait_note(BOT_CHAT, SPOKEN)
-    assert "- W1 “Add the account” (last changed " in note, "a title's line break doesn't break the list"
+    assert "- W1 “Add the account” — osascript program cannot be reviewed (last changed " in note, (
+        "a title's line break doesn't break the list; the wait's description is named")
     assert "that is the ask" in note and "pass a bare answer on to no workstream" in note
     assert "ask them which" in note and "never answer an approval" in note and "work_read" in note
+    assert "each one still open" in note and "pass a bare answer on to no workstream" in note
     # Typed turns, a workstream's own turn and another chat's get none.
     assert work.spoken_wait_note(BOT_CHAT, "I pressed Y.") is None
     assert work.spoken_wait_note(BOT_CHAT, None) is None
@@ -1334,5 +1336,7 @@ def test_the_turn_hook_gives_a_voice_request_the_note_and_survives_its_failure(o
         raise RuntimeError("store unreadable")
 
     monkeypatch.setattr(plugin.work_tool, "spoken_wait_note", broken)
-    assert plugin._spoken_wait_note(BOT_CHAT, SPOKEN) is None
-    plugin._pre_llm_call(session_id=BOT_CHAT, turn_id="v3", user_message=SPOKEN, platform="tui")
+    # Fail closed: a broken note still withholds bare go-aheads on a voice turn.
+    assert plugin._spoken_wait_note(BOT_CHAT, SPOKEN) == work.SPOKEN_WAIT_FALLBACK
+    told = plugin._pre_llm_call(session_id=BOT_CHAT, turn_id="v3", user_message=SPOKEN, platform="tui")
+    assert work.SPOKEN_WAIT_FALLBACK in (told or {}).get("context", "")

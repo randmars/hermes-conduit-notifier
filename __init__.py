@@ -1794,6 +1794,10 @@ def _spoken_wait_note(session_id: str, user_message: Any) -> str | None:
         return work_tool.spoken_wait_note(session_id, user_message)
     except Exception:  # noqa: BLE001 — a hook must never break the turn
         logger.debug("conduit_push: spoken wait note failed", exc_info=True)
+        # Fail closed on bare go-aheads when the voice marker is present.
+        if (isinstance(user_message, str)
+                and work_tool.SPOKEN_REQUEST_WORDS in user_message):
+            return work_tool.SPOKEN_WAIT_FALLBACK
         return None
 
 

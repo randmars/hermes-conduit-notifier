@@ -5705,8 +5705,11 @@ def needs_you(session_id: Any, description: Any = None, *, question: bool = Fals
     home, work = _workstream(session_id)
     if work is None or home is None or work.status not in ("starting", "running"):
         return
-    work_store.Store(home).update(work.ref, status="needs_you", only_if=("starting", "running"))
     what = _cut(description, 160) if isinstance(description, str) and description.strip() else "an approval"
+    # Keep what it waits on on the row so a voice-request note can name it; needs_you
+    # is not a reported status, so this does not surface as a finished result.
+    work_store.Store(home).update(work.ref, status="needs_you", last_result=what,
+                                  only_if=("starting", "running"))
     if work.coordinator or _in_room(work):
         # Its link, so a user on Hermes Desktop, where workstreams aren't
         # listed, can open it and answer there (Eric 2026-11-03).
@@ -6702,16 +6705,28 @@ SPOKEN_WAIT_NOTE = (
     "naming what (\"approve\", \"I said approve already\", \"yes\", \"I pressed Y\", \"done\"), they may be "
     "answering one of these waits, or a question this turn's other notes list, and not giving a go-ahead for work "
     "the request names: start none of that work on a bare answer, and pass a bare answer on to no workstream. "
-    "Check with work_read whether a wait above was answered. If one still waits, tell the user in a line which, "
-    "and that they answer it in its chat or on its card in Conduit; if you can't tell what their answer was for, "
-    "ask them which. You never answer an approval for them.")
+    "Check with work_read whether any wait above was answered. If any still wait, tell the user in a line each one "
+    "still open (from the list, and that more remain if the list says so), and that they answer each in its chat "
+    "or on its card in Conduit; if you can't tell what their answer was for, ask them which. You never answer an "
+    "approval for them.")
+# When waits exist but every row is unreadable, still withhold bare go-aheads.
+SPOKEN_WAIT_FALLBACK = (
+    "A voice model wrote this turn's request, and one or more workstreams appear to wait on the user, but their "
+    "details could not be read. Go by the user's own words under the request. On a bare answer (\"approve\", "
+    "\"yes\", \"I pressed Y\", \"done\") start none of the work the request names, and pass that answer on to no "
+    "workstream; tell the user a wait may still be open and to check Conduit or the workstream's chat. You never "
+    "answer an approval for them.")
 
 
 def _spoken_wait_line(work: Any) -> Optional[str]:
     """One waiting workstream's line; None for a row that can't be read, so the rest still show."""
     try:
         title = _cut(" ".join(str(work.title or "").split()), 80)
-        return f"- {work.ref} “{title}” (last changed {_ago(work.updated_at)})"
+        what = _cut(" ".join(str(work.last_result or "").split()), 80)
+        age = _ago(work.updated_at)
+        if what:
+            return f"- {work.ref} “{title}” — {what} (last changed {age})"
+        return f"- {work.ref} “{title}” (last changed {age})"
     except Exception:  # noqa: BLE001 — one bad row doesn't hide the others
         return None
 
@@ -6726,12 +6741,15 @@ def spoken_wait_note(session_id: Any, user_message: Any) -> Optional[str]:
     home = _home()
     if home is None or policy(home) == "off" or not work_store.exists(home) or not is_bot_chat(session_id, home):
         return None
-    waiting = [work for work in work_store.Store(home).list(active_only=True, limit=-1, by_change=True)
-               if work.kind == "workstream" and work.status == "needs_you"]
+    try:
+        waiting = [work for work in work_store.Store(home).list(active_only=True, limit=-1, by_change=True)
+                   if work.kind == "workstream" and work.status == "needs_you"]
+    except Exception:  # noqa: BLE001 — still withhold bare answers when the store fails open
+        return SPOKEN_WAIT_FALLBACK
     lines = [line for line in map(_spoken_wait_line, waiting) if line]
     if not lines:
-        return None
-    more = len(lines) - SPOKEN_WAIT_ITEMS
+        return SPOKEN_WAIT_FALLBACK if waiting else None
+    more = len(waiting) - SPOKEN_WAIT_ITEMS
     lines = lines[:SPOKEN_WAIT_ITEMS] + ([f"- and {more} more waiting (work_list shows them)"] if more > 0 else [])
     return SPOKEN_WAIT_NOTE.format(lines="\n".join(lines))
 
