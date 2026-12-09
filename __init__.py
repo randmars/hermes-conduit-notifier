@@ -1703,6 +1703,8 @@ def _pre_llm_call(**kwargs: Any) -> dict[str, str] | None:
         None if child else _work_digest(session_id),
         # Another chat's own questions that still wait on the user (work_tool).
         None if child else _asked_note(session_id, turn_surface.turn_entry(session_id) == "spoken"),
+        # A voice model's request while a workstream waits on the user: whose answer their words are (work_tool).
+        None if child else _spoken_wait_note(session_id, kwargs.get("user_message")),
         # Reactions the user added to messages since (reactions), once.
         None if child else reactions.note(session_id),
         # Checklist cards the user ticked in Conduit since (checklist_store), once.
@@ -1784,6 +1786,14 @@ def _asked_note(session_id: str, spoken: bool) -> str | None:
         return work_tool.asked_note(session_id, spoken)
     except Exception:  # noqa: BLE001 — a hook must never break the turn
         logger.debug("conduit_push: asked note failed", exc_info=True)
+        return None
+
+
+def _spoken_wait_note(session_id: str, user_message: Any) -> str | None:
+    try:
+        return work_tool.spoken_wait_note(session_id, user_message)
+    except Exception:  # noqa: BLE001 — a hook must never break the turn
+        logger.debug("conduit_push: spoken wait note failed", exc_info=True)
         return None
 
 

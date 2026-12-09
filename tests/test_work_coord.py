@@ -1238,3 +1238,57 @@ def test_the_asked_note_reads_the_registry_only_when_it_changes(on, hermes, home
     assert reads["n"] == after + 3
     work.stop()
     assert not coord._open_kept
+
+
+SPOKEN = ("The user pressed Y on the sign-in prompt. Verify the result.\n\n"
+          "[The user's own words on the call since their last request, as transcribed. The request above is the "
+          "voice model's wording of them: where it adds steps, details or a go-ahead the user didn't say, go by "
+          "the user's words.]\nI pressed Y.")
+
+
+def test_a_voice_request_is_told_which_workstream_waits_on_the_user(on, hermes, monkeypatch):
+    """A voice model writes the request and doesn't know a workstream waits on
+    the user: the Bot Chat's turn is told, so "I pressed Y" is read as that
+    wait's answer and not as a go-ahead for what the request names
+    (2026-12-08)."""
+    monkeypatch.setattr(work, "WAKE_BATCH_S", 3600.0)
+    monkeypatch.setattr(work, "_home", lambda: on.home)
+    start(title="Add the account")
+    assert work.spoken_wait_note(BOT_CHAT, SPOKEN) is None, "nothing waits on the user yet"
+    work.needs_you("20261031_work_1", "osascript program cannot be reviewed")
+    note = work.spoken_wait_note(BOT_CHAT, SPOKEN)
+    assert "W1 “Add the account”" in note and "work_read" in note
+    assert "not as a go-ahead" in note and "start no other work" in note
+    # Typed turns, a workstream's own turn and another chat's get none.
+    assert work.spoken_wait_note(BOT_CHAT, "I pressed Y.") is None
+    assert work.spoken_wait_note(BOT_CHAT, None) is None
+    assert work.spoken_wait_note("20261031_work_1", SPOKEN) is None
+    assert work.spoken_wait_note(OTHER_CHAT, SPOKEN) is None
+    # Once it runs again, nothing waits.
+    on.update("W1", status="running")
+    assert work.spoken_wait_note(BOT_CHAT, SPOKEN) is None
+
+
+def test_a_voice_request_note_lists_a_few_waits_and_counts_the_rest(on, hermes, monkeypatch):
+    monkeypatch.setattr(work, "WAKE_BATCH_S", 3600.0)
+    monkeypatch.setattr(work, "_home", lambda: on.home)
+    on.set_max_running(8)
+    for number in range(work.SPOKEN_WAIT_ITEMS + 2):
+        start(title=f"Job {number}", instructions=f"Do distinct job number {number}.")
+    for row in on.list(active_only=True, limit=-1):
+        on.update(row.ref, status="needs_you")
+    note = work.spoken_wait_note(BOT_CHAT, SPOKEN)
+    assert note.count("\n- W") == work.SPOKEN_WAIT_ITEMS and "- and 2 more (work_list)" in note
+
+
+def test_the_turn_hook_carries_the_voice_request_note_and_survives_its_failure(on, hermes, monkeypatch):
+    from test_work import plugin
+
+    monkeypatch.setattr(plugin.work_tool, "spoken_wait_note", lambda session_id, message: "WAITS")
+    assert plugin._spoken_wait_note(BOT_CHAT, SPOKEN) == "WAITS"
+
+    def broken(session_id, message):
+        raise RuntimeError("store unreadable")
+
+    monkeypatch.setattr(plugin.work_tool, "spoken_wait_note", broken)
+    assert plugin._spoken_wait_note(BOT_CHAT, SPOKEN) is None

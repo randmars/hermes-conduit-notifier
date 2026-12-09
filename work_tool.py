@@ -6684,6 +6684,45 @@ def asked_note(session_id: Any, spoken: bool = False) -> Optional[str]:
     return work_coord.asked_here_note(rows, _ago)
 
 
+# What Conduit puts between a live voice model's request and the user's own
+# words on the call (the apps' ``VoiceRequestWords`` marker): its start, which
+# both apps send word for word.
+SPOKEN_REQUEST_WORDS = "[The user's own words on the call since their last request"
+# A voice model writes the request and doesn't know a workstream is waiting on
+# the user: "I said approve already" and "I pressed Y" reached a Bot Chat as
+# a go-ahead for other work and as a click on a prompt that wasn't on screen,
+# while the workstream's approval waited until it ran out (2026-12-08).
+SPOKEN_WAIT_ITEMS = 4
+SPOKEN_WAIT_NOTE = (
+    "A voice model wrote this turn's request, and it isn't told what your workstreams wait on. Waiting on the user "
+    "right now:\n{lines}\nRead the user's own words under the request before the request itself. Where they answer "
+    "something without naming it (\"approve\", \"I said approve already\", \"yes\", \"I pressed Y\", "
+    "\"done\"), take them as their answer to that wait, not as a go-ahead for anything else the request names, and "
+    "start no other work on them. You can't answer an approval for them: check with work_read whether their answer "
+    "reached it, and if it still waits say so in a line, with where they answer it (its chat or its card in "
+    "Conduit). A question it asked you pass on with work_send, in their words.")
+
+
+def spoken_wait_note(session_id: Any, user_message: Any) -> Optional[str]:
+    """The note for a Bot Chat turn whose request a live voice model wrote
+    while one of the bot's workstreams waits on the user: whose answer the
+    user's own words most likely are. None for any other turn."""
+    if not isinstance(user_message, str) or SPOKEN_REQUEST_WORDS not in user_message:
+        return None
+    home = _home()
+    if home is None or policy(home) == "off" or not work_store.exists(home) or not is_bot_chat(session_id, home):
+        return None
+    waiting = [work for work in work_store.Store(home).list(active_only=True, limit=-1, calls=False)
+               if work.kind == "workstream" and work.status == "needs_you"]
+    if not waiting:
+        return None
+    lines = [f"- {work.ref} “{_cut(work.title, 80)}” (it asked {_ago(work.updated_at)})"
+             for work in waiting[:SPOKEN_WAIT_ITEMS]]
+    if len(waiting) > SPOKEN_WAIT_ITEMS:
+        lines.append(f"- and {len(waiting) - SPOKEN_WAIT_ITEMS} more (work_list)")
+    return SPOKEN_WAIT_NOTE.format(lines="\n".join(lines))
+
+
 def _chat_title(session_id: str) -> str:
     try:
         from . import session_titles
