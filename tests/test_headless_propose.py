@@ -153,3 +153,35 @@ def test_a_gate_word_past_the_shortening_still_counts(monkeypatch, tmp_path):
 
 def test_a_rewording_is_not_sent_back_on_the_worker_path(monkeypatch, tmp_path):
     assert _run(monkeypatch, tmp_path, dict(HANDED, replaces="P3")).get("error") != "not_rands_step"
+
+
+# Rand, 2026-12-09 (agent-owned questions): an ordinary worker question goes to the asking bot's own store;
+# a gated one stays with the Chief of Staff (default).
+def _route(monkeypatch, tmp_path, args, profile="contextforge"):
+    import pwd as _pwd
+
+    real = tmp_path / "realhome"
+    (real / ".hermes" / "profiles" / profile).mkdir(parents=True)
+    monkeypatch.delenv("CONDUIT_NEEDS_YOU_HOME", raising=False)
+    monkeypatch.setattr(_pwd, "getpwuid", lambda uid: type("P", (), {"pw_dir": str(real)})())
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_abc12345")
+    monkeypatch.setattr(work_tool, "_home", lambda: tmp_path / "iso" / "profiles" / profile)
+    monkeypatch.setattr(work_broker, "unavailable_reason", lambda: work_broker.UNAVAILABLE_NO_API)
+    return real, work_tool._handle("work_propose", args, "s1")
+
+
+def test_ordinary_worker_ask_goes_to_its_own_store(monkeypatch, tmp_path):
+    real, out = _route(monkeypatch, tmp_path, dict(ASK))
+    assert out["ok"] and out["store"] == "contextforge", out
+    assert work_store.path_for(real / ".hermes" / "profiles" / "contextforge").is_file()
+    assert not work_store.path_for(real / ".hermes").is_file()
+    assert "--profile contextforge" in out["note"]
+
+
+def test_gated_worker_ask_stays_with_the_chief_of_staff(monkeypatch, tmp_path):
+    gated = {"text": "OK to have Op create a new API key in 1Password and register it on the gateway?",
+             "choices": ["Yes, create the key", "Not now"], "recommended": "Yes, create the key"}
+    real, out = _route(monkeypatch, tmp_path, gated)
+    assert out["ok"] and out["store"] == "default", out
+    assert work_store.path_for(real / ".hermes").is_file()
+    assert not work_store.path_for(real / ".hermes" / "profiles" / "contextforge").is_file()
