@@ -902,15 +902,22 @@ def _arguments(args: Any) -> dict:
 _NO_APPROVE = re.compile(r"\(?\s*this tap does not approve[^)]*\)?:?\s*", re.I)
 
 
-def _needs_you_home() -> Path:
-    """Rand's own Needs-you store: the default profile under the real home,
-    not a headless worker's isolated HOME."""
+def _needs_you_home(who: str = "", gated: bool = True) -> Path:
+    """The Needs-you store a headless worker's question goes to, under the real
+    home, not the worker's isolated HOME. Rand, 2026-12-09 (agent-owned
+    questions): an ordinary question goes to the asking bot's own store, so he
+    can answer it in that bot's chat; a question that names a gated action goes
+    to the Chief of Staff's (default) store, which shows Approval cards."""
     override = os.environ.get("CONDUIT_NEEDS_YOU_HOME", "").strip()
     if override:
         return Path(override)
     import pwd
 
-    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes"
+    root = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes"
+    if gated or not who or who in ("default", "bot") or not re.fullmatch(r"[a-z][a-z0-9-]{0,40}", who):
+        return root
+    own = root / "profiles" / who
+    return own if own.is_dir() else root
 
 
 def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
@@ -935,7 +942,8 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
         return {"ok": False, "error": "missing",
                 "note": "Give 2-4 choices, recommended first: his tap on one is the approval for exactly that action."}
     who = (work_broker.profile_of(home) if home is not None else "") or os.environ.get("HERMES_PROFILE", "") or "bot"
-    target = _needs_you_home()
+    target = _needs_you_home(who, _gate_named(args))
+    store_name = work_broker.profile_of(target) if target.name != ".hermes" else "default"
     fallback = (f"Couldn't write to Rand's Needs you store. Block the card as needs_input with reason "
                 f"'Ask Rand: {text} ' followed by the choices as (a) ... (b) ...; the CoS bridge posts it.")
     try:
@@ -991,10 +999,11 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
     except Exception:  # noqa: BLE001 — the worker gets the fallback, never a crash
         logger.warning("conduit_push: headless work_propose couldn't write Needs you", exc_info=True)
         return {"ok": False, "error": "unavailable", "note": fallback}
-    return {"ok": True, "id": pid, "status": "open",
-            "note": f"On Rand's Needs you as {pid}, tied to {task}. Now block this card as needs_input naming {pid}. "
-                    f"When he taps, the CoS bridge comments his answer here and unblocks the card; that comment "
-                    f"is his answer at source (`needs-you-receipt {pid}`). Don't ask again."}
+    return {"ok": True, "id": pid, "status": "open", "store": store_name,
+            "note": f"On Rand's Needs you as {pid} in the {store_name} store, tied to {task}. Now block this card as "
+                    f"needs_input naming {pid} ({store_name}). When he taps, the CoS bridge comments his answer here and "
+                    f"unblocks the card; that comment is his answer at source "
+                    f"(`needs-you-receipt {pid} --profile {store_name}`). Don't ask again."}
 
 
 def _as_shown(choices: Optional[list], recommended: str) -> list:
