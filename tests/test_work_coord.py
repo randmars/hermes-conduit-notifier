@@ -1238,3 +1238,105 @@ def test_the_asked_note_reads_the_registry_only_when_it_changes(on, hermes, home
     assert reads["n"] == after + 3
     work.stop()
     assert not coord._open_kept
+
+
+SPOKEN = ("The user pressed Y on the sign-in prompt. Verify the result.\n\n"
+          "[The user's own words on the call since their last request, as transcribed. The request above is the "
+          "voice model's wording of them: where it adds steps, details or a go-ahead the user didn't say, go by "
+          "the user's words.]\nI pressed Y.")
+
+
+def _voice(monkeypatch, on):
+    monkeypatch.setattr(work, "WAKE_BATCH_S", 3600.0)
+    monkeypatch.setattr(work, "_home", lambda: on.home)
+
+
+def test_a_voice_request_is_told_which_workstream_waits_on_the_user(on, hermes, monkeypatch):
+    """A voice model writes the request and doesn't know a workstream waits on
+    the user: the Bot Chat's turn is told which, so "I pressed Y" isn't taken
+    as a go-ahead for what the request names (2026-12-08). The note settles
+    nothing itself: words that name their task are still the ask, a bare
+    answer is passed on to no workstream, and no approval is answered."""
+    _voice(monkeypatch, on)
+    start(title="Add the\naccount")
+    assert work.spoken_wait_note(BOT_CHAT, SPOKEN) is None, "nothing waits on the user yet"
+    work.needs_you("20261031_work_1", "osascript program cannot be reviewed")
+    note = work.spoken_wait_note(BOT_CHAT, SPOKEN)
+    assert "- W1 “Add the account” — osascript program cannot be reviewed (last changed " in note, (
+        "a title's line break doesn't break the list; the wait's description is named")
+    assert "that is the ask" in note and "pass a bare answer on to no workstream" in note
+    assert "ask them which" in note and "never answer an approval" in note and "work_read" in note
+    assert "each one still open" in note and "pass a bare answer on to no workstream" in note
+    # Typed turns, a workstream's own turn and another chat's get none.
+    assert work.spoken_wait_note(BOT_CHAT, "I pressed Y.") is None
+    assert work.spoken_wait_note(BOT_CHAT, None) is None
+    assert work.spoken_wait_note("20261031_work_1", SPOKEN) is None
+    assert work.spoken_wait_note(OTHER_CHAT, SPOKEN) is None
+    # Once it runs again, nothing waits.
+    on.update("W1", status="running")
+    assert work.spoken_wait_note(BOT_CHAT, SPOKEN) is None
+
+
+def test_a_voice_request_note_names_the_waits_that_changed_last_and_counts_the_rest(on, hermes, monkeypatch):
+    """The one that just asked is named even when newer workstreams wait too."""
+    _voice(monkeypatch, on)
+    on.set_max_running(8)
+    count = work.SPOKEN_WAIT_ITEMS + 2
+    for number in range(count):
+        start(title=f"Job {number}", instructions=f"Do distinct job number {number}.")
+    rows = on.list(active_only=True, limit=-1)
+    assert len(rows) == count
+    oldest = min(rows, key=lambda row: row.created_at)
+    now = time.time()
+    with sqlite3.connect(on.path) as db:
+        db.execute("UPDATE work SET status = 'needs_you', updated_at = ?", (now - 600,))
+        db.execute("UPDATE work SET updated_at = ? WHERE ref = ?", (now, oldest.ref))
+    note = work.spoken_wait_note(BOT_CHAT, SPOKEN)
+    listed = [line for line in note.splitlines() if line.startswith("- W")]
+    assert len(listed) == work.SPOKEN_WAIT_ITEMS and listed[0].startswith(f"- {oldest.ref} ")
+    assert "- and 2 more waiting (work_list shows them)" in note
+
+
+def test_a_voice_request_note_keeps_the_other_waits_when_one_row_cant_be_read(on, hermes, monkeypatch):
+    _voice(monkeypatch, on)
+    on.set_max_running(8)
+    start(title="First", instructions="Do the first thing.")
+    start(title="Second", instructions="Do the second, different thing.")
+    with sqlite3.connect(on.path) as db:
+        db.execute("UPDATE work SET status = 'needs_you'")
+    real = work._ago
+
+    def ago(when):
+        if ago.fail:
+            ago.fail = False
+            raise ValueError("bad time")
+        return real(when)
+
+    ago.fail = True
+    monkeypatch.setattr(work, "_ago", ago)
+    note = work.spoken_wait_note(BOT_CHAT, SPOKEN)
+    assert len([line for line in note.splitlines() if line.startswith("- W")]) == 1
+
+
+def test_the_turn_hook_gives_a_voice_request_the_note_and_survives_its_failure(on, hermes, monkeypatch):
+    """Through the hook itself: the note is in the turn's context for a voice
+    request with a wait, absent for a typed turn, and a failure costs only the note."""
+    from test_work import plugin
+
+    _voice(monkeypatch, on)
+    monkeypatch.setattr(work, "_bot_chat_of", lambda home: BOT_CHAT)
+    start(title="Add the account")
+    work.needs_you("20261031_work_1", "a command")
+    told = plugin._pre_llm_call(session_id=BOT_CHAT, turn_id="v1", user_message=SPOKEN, platform="tui")
+    assert "W1 “Add the account”" in told["context"] and "pass a bare answer on to no workstream" in told["context"]
+    typed = plugin._pre_llm_call(session_id=BOT_CHAT, turn_id="v2", user_message="I pressed Y.", platform="tui")
+    assert "pass a bare answer on to no workstream" not in ((typed or {}).get("context") or "")
+
+    def broken(session_id, message):
+        raise RuntimeError("store unreadable")
+
+    monkeypatch.setattr(plugin.work_tool, "spoken_wait_note", broken)
+    # Fail closed: a broken note still withholds bare go-aheads on a voice turn.
+    assert plugin._spoken_wait_note(BOT_CHAT, SPOKEN) == work.SPOKEN_WAIT_FALLBACK
+    told = plugin._pre_llm_call(session_id=BOT_CHAT, turn_id="v3", user_message=SPOKEN, platform="tui")
+    assert work.SPOKEN_WAIT_FALLBACK in (told or {}).get("context", "")

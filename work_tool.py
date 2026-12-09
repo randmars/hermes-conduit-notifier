@@ -5705,8 +5705,11 @@ def needs_you(session_id: Any, description: Any = None, *, question: bool = Fals
     home, work = _workstream(session_id)
     if work is None or home is None or work.status not in ("starting", "running"):
         return
-    work_store.Store(home).update(work.ref, status="needs_you", only_if=("starting", "running"))
     what = _cut(description, 160) if isinstance(description, str) and description.strip() else "an approval"
+    # Keep what it waits on on the row so a voice-request note can name it; needs_you
+    # is not a reported status, so this does not surface as a finished result.
+    work_store.Store(home).update(work.ref, status="needs_you", last_result=what,
+                                  only_if=("starting", "running"))
     if work.coordinator or _in_room(work):
         # Its link, so a user on Hermes Desktop, where workstreams aren't
         # listed, can open it and answer there (Eric 2026-11-03).
@@ -6682,6 +6685,73 @@ def asked_note(session_id: Any, spoken: bool = False) -> Optional[str]:
     if not rows or is_bot_chat(chat, home):
         return None
     return work_coord.asked_here_note(rows, _ago)
+
+
+# What Conduit puts between a live voice model's request and the user's own
+# words on the call (the apps' ``VoiceRequestWords`` marker): its start, which
+# both apps send word for word.
+SPOKEN_REQUEST_WORDS = "[The user's own words on the call since their last request"
+# A voice model writes the request and doesn't know a workstream is waiting on
+# the user: "I said approve already" and "I pressed Y" reached a Bot Chat as
+# a go-ahead for other work and as a click on a prompt that wasn't on screen,
+# while the workstream's approval waited until it ran out (2026-12-08).
+SPOKEN_WAIT_ITEMS = 4
+# It names what waits and settles nothing: which wait a bare answer is for is
+# the user's to say, and words that name their own task are still an ask.
+SPOKEN_WAIT_NOTE = (
+    "A voice model wrote this turn's request, and it isn't told what your workstreams wait on. Waiting on the user "
+    "right now, last changed first:\n{lines}\nGo by the user's own words under the request. Where they say what "
+    "they want (\"yes, book the Friday flight\"), that is the ask, as on any turn. Where they only answer, without "
+    "naming what (\"approve\", \"I said approve already\", \"yes\", \"I pressed Y\", \"done\"), they may be "
+    "answering one of these waits, or a question this turn's other notes list, and not giving a go-ahead for work "
+    "the request names: start none of that work on a bare answer, and pass a bare answer on to no workstream. "
+    "Check with work_read whether any wait above was answered. If any still wait, tell the user in a line each one "
+    "still open (from the list, and that more remain if the list says so), and that they answer each in its chat "
+    "or on its card in Conduit; if you can't tell what their answer was for, ask them which. You never answer an "
+    "approval for them.")
+# When waits exist but every row is unreadable, still withhold bare go-aheads.
+SPOKEN_WAIT_FALLBACK = (
+    "A voice model wrote this turn's request, and one or more workstreams appear to wait on the user, but their "
+    "details could not be read. Go by the user's own words under the request. On a bare answer (\"approve\", "
+    "\"yes\", \"I pressed Y\", \"done\") start none of the work the request names, and pass that answer on to no "
+    "workstream; tell the user a wait may still be open and to check Conduit or the workstream's chat. You never "
+    "answer an approval for them.")
+
+
+def _spoken_wait_line(work: Any) -> Optional[str]:
+    """One waiting workstream's line; None for a row that can't be read, so the rest still show."""
+    try:
+        title = _cut(" ".join(str(work.title or "").split()), 80)
+        what = _cut(" ".join(str(work.last_result or "").split()), 80)
+        age = _ago(work.updated_at)
+        if what:
+            return f"- {work.ref} “{title}” — {what} (last changed {age})"
+        return f"- {work.ref} “{title}” (last changed {age})"
+    except Exception:  # noqa: BLE001 — one bad row doesn't hide the others
+        return None
+
+
+def spoken_wait_note(session_id: Any, user_message: Any) -> Optional[str]:
+    """The note for a Bot Chat turn whose request a live voice model wrote
+    while the bot's workstreams wait on the user: which ones, so a bare
+    answer isn't taken as a go-ahead for other work. A call's own jobs
+    count: the call is where the user answers. None for any other turn."""
+    if not isinstance(user_message, str) or SPOKEN_REQUEST_WORDS not in user_message:
+        return None
+    home = _home()
+    if home is None or policy(home) == "off" or not work_store.exists(home) or not is_bot_chat(session_id, home):
+        return None
+    try:
+        waiting = [work for work in work_store.Store(home).list(active_only=True, limit=-1, by_change=True)
+                   if work.kind == "workstream" and work.status == "needs_you"]
+    except Exception:  # noqa: BLE001 — still withhold bare answers when the store fails open
+        return SPOKEN_WAIT_FALLBACK
+    lines = [line for line in map(_spoken_wait_line, waiting) if line]
+    if not lines:
+        return SPOKEN_WAIT_FALLBACK if waiting else None
+    more = len(waiting) - SPOKEN_WAIT_ITEMS
+    lines = lines[:SPOKEN_WAIT_ITEMS] + ([f"- and {more} more waiting (work_list shows them)"] if more > 0 else [])
+    return SPOKEN_WAIT_NOTE.format(lines="\n".join(lines))
 
 
 def _chat_title(session_id: str) -> str:
