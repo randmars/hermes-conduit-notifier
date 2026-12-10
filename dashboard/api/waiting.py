@@ -102,6 +102,16 @@ def _locate_question_chats(home: Path, cards: list) -> list:
     return cards
 
 
+def _recover_questions(home: Path) -> None:
+    """A question whose process died while this one lives (a gateway, a
+    chat's helper) goes back on the list the next time it's read."""
+    try:
+        work_tool = core._plugin_package_module("work_tool")
+        (work_tool.copy_for(home) or work_tool).recover_questions(home)
+    except Exception:  # noqa: BLE001 — the list still shows what waits
+        pass
+
+
 def waiting_list() -> Dict[str, Any]:
     home = core._calls_home()
     ages = {"approval": watch_local_live._hermes_approval_timeout() + WAITING_GRACE_S}
@@ -109,6 +119,7 @@ def waiting_list() -> Dict[str, Any]:
     if clarify is not None:
         ages["question"] = clarify + WAITING_GRACE_S
     store = hermes_calls._calls_store().CallStore(home)
+    _recover_questions(home)
     sessions, questions = _work_waits(home)
     listed: Dict[str, Any] = {"waiting": store.waiting_list(max_age=ages, leave_out=sessions)}
     if questions:

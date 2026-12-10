@@ -706,6 +706,7 @@ def register(ctx: Any, *, is_child: Callable[[Any], bool]) -> None:
             logger.warning("conduit_push: could not register %s", name, exc_info=True)
     work_watch.register(ctx, tell=_watch_tell, ago=_ago, watched=_watched)
     start_recovery(_pinned_home)
+    recover_questions(_pinned_home)
 
 
 # Each profile's loaded copy of this module, by its home, kept outside any
@@ -4083,6 +4084,13 @@ def _watch_tui_stopper() -> bool:
         stopping._conduit_watch = True  # type: ignore[attr-defined]
         setattr(module, _SHUTDOWN_HOOK, stopping)
     return watched
+
+
+def recover_questions(home: Any) -> None:
+    """Questions whose Hermes process is gone, put back on the user's list (clarify_journal)."""
+    from . import clarify_journal
+
+    clarify_journal.recover_soon(home)
 
 
 def start_recovery(home: Optional[Path] = None) -> None:

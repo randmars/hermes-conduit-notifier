@@ -35,7 +35,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable
 
-from . import calls, calls_store, client, room_rules, turn_surface
+from . import calls, calls_store, clarify_journal, client, room_rules, turn_surface
 from .session_titles import bot_name, title as chat_title, titled
 from .events import (
     card_choice_labels,
@@ -96,7 +96,26 @@ def _shown_profile() -> str:
 
 
 def middleware(is_child_session: Callable[[str], bool] | None = None, **kwargs: Any) -> Any:
-    """``tool_execution`` middleware entry point.
+    """``tool_execution`` middleware entry point: the question is kept while
+    it waits (clarify_journal), so a restart can't lose it or its answer."""
+    if str(kwargs.get("tool_name") or "") != "clarify":
+        return kwargs["next_call"](kwargs.get("args") or {})
+    session_id = _text(kwargs.get("session_id"))
+    request_id = f"{REQUEST_ID_PREFIX}{uuid.uuid4().hex[:12]}"
+    kept = ""
+    if not (is_child_session and is_child_session(session_id)):
+        kept = clarify_journal.asked(session_id, normalize_clarify_questions(dict(kwargs.get("args") or {})),
+                                     request_id=request_id, tool_call_id=kwargs.get("tool_call_id"))
+    result = None
+    try:
+        result = _ask(is_child_session, request_id, **kwargs)
+        return result
+    finally:
+        clarify_journal.ended(kept, result)
+
+
+def _ask(is_child_session: Callable[[str], bool] | None, request_id: str, **kwargs: Any) -> Any:
+    """Asks on the phone's card and Hermes' own prompt at once.
 
     ``is_child_session`` mirrors the hook path's subagent exclusion so a
     delegated child session's clarify keeps the original path only.
@@ -127,7 +146,6 @@ def middleware(is_child_session: Callable[[str], bool] | None = None, **kwargs: 
         return kwargs["next_call"](args)
     question = batch[0]["question"]
     labels = list(batch[0]["choices"])
-    request_id = f"{REQUEST_ID_PREFIX}{uuid.uuid4().hex[:12]}"
 
     # The pushed decision's wire shape mirrors the ORIGINAL invocation, not
     # the normalized list: a legacy scalar call pushes the scalar decision
@@ -229,6 +247,34 @@ KEPT_NOTICE = ("[the user didn't answer in time, so {what} on their Needs you li
                "withdraw it with work_propose withdraw.]")
 
 
+def kept_choices(entry: dict[str, Any]) -> list[str]:
+    """A question's options as a kept question has them; none when it's answered in words."""
+    from . import work_coord
+
+    choices = [str(choice) for choice in entry.get("choices") or []]
+    pick = not entry.get("multi_select") and work_coord.CHOICES_MIN <= len(choices) <= work_coord.CHOICES_MAX
+    return [work_coord._short(choice, work_coord.CHOICE_CHARS) for choice in choices] if pick else []
+
+
+def keep_questions(store: Any, chat: str, entries: list[dict[str, Any]], source_id: str) -> list[str]:
+    """Each question kept on the user's Needs you list, for ``chat``: the new ones' ids."""
+    from . import work_coord
+
+    ids = []
+    waiting = [row for row in work_coord.open_questions(store) if (row.get("chat") or "") == chat]
+    for entry in entries:
+        text = work_coord._short(entry["question"], work_coord.PROPOSAL_CHARS)
+        # Asked again after an earlier one ran out, or past the chat's cap:
+        # the question already waiting stands for it.
+        if len(waiting) >= work_coord.MAX_OPEN_QUESTIONS_PER_CHAT or any(
+                work_coord._same_words(row["text"], text) for row in waiting):
+            continue
+        ids.append(store.proposal_add([], text, chat=chat, choices=kept_choices(entry), source="clarify",
+                                      source_id=source_id))
+        waiting.append({"text": text})
+    return ids
+
+
 def keep_unanswered(result: Any, *, session_id: str, batch: list[dict[str, Any]], request_id: str) -> Any:
     """``result`` with each question it left unanswered kept as a question
     that waits on the user, when the clarify ran out (``timed_out``) in a
@@ -266,23 +312,7 @@ def keep_unanswered(result: Any, *, session_id: str, batch: list[dict[str, Any]]
         # work_propose stores them, so they're on its board and it can
         # withdraw or reword them.
         chat = "" if session_id == work_tool._bot_chat_of(home) else session_id
-        ids = []
-        waiting = [row for row in work_coord.open_questions(store) if (row.get("chat") or "") == chat]
-        for entry in unanswered:
-            text = work_coord._short(entry["question"], work_coord.PROPOSAL_CHARS)
-            # Asked again after an earlier one ran out, or past the chat's cap:
-            # the question already waiting stands for it.
-            if len(waiting) >= work_coord.MAX_OPEN_QUESTIONS_PER_CHAT or any(
-                    work_coord._same_words(row["text"], text) for row in waiting):
-                continue
-            choices = [str(choice) for choice in entry.get("choices") or []]
-            pick = (not entry.get("multi_select")
-                    and work_coord.CHOICES_MIN <= len(choices) <= work_coord.CHOICES_MAX)
-            ids.append(store.proposal_add(
-                [], text, chat=chat,
-                choices=[work_coord._short(choice, work_coord.CHOICE_CHARS) for choice in choices] if pick else [],
-                source="clarify", source_id=request_id))
-            waiting.append({"text": text})
+        ids = keep_questions(store, chat, unanswered, request_id)
     except Exception:  # noqa: BLE001 — the timed-out result still stands
         logger.warning("conduit_push: couldn't keep an unanswered question", exc_info=True)
         return result

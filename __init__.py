@@ -16,7 +16,7 @@ from typing import Any, Iterator
 
 from hermes_constants import get_hermes_home
 
-from . import (bot_chat_adopt, bot_chat_desktop, call_tool, call_watches, calls, chat_done_tool, chat_mute, chat_on_screen, clarify_loop, client, compaction_skip, conduit_first, cron_bot_chat, cron_recovery_scope, cron_runs,
+from . import (bot_chat_adopt, bot_chat_desktop, call_tool, call_watches, calls, chat_done_tool, chat_mute, chat_on_screen, clarify_journal, clarify_loop, client, compaction_skip, conduit_first, cron_bot_chat, cron_recovery_scope, cron_runs,
                desktop_selected, forks, health_tool, helper_holds, inbox_tool, leaked_calls, link_ask_tool, link_asks, live_activity, live_steps,
                location_tool, maps_tool, memory_scan, notify_tool, pc_control_tool, phone_tool, present_tool, profile_copies, pulse,
                quiet_turns, reactions, reply_sources, reply_speed, review_notices,
@@ -1188,6 +1188,7 @@ def _on_session_end(**kwargs: Any) -> None:
         return
     if _is_child(session_id):
         return
+    _quietly(clarify_journal.saved, session_id)
     if _session_closed_after_turn(session_id, kwargs):
         return
     _note_turn_ended(session_id)

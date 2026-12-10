@@ -1,0 +1,225 @@
+"""A question Hermes waits on outlives the process that asked it (clarify_journal)."""
+import json
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+import textwrap
+import time
+
+import pytest
+
+from test_turn_end_pushes import ROOT, _load
+from test_work import BOT_CHAT, OTHER_CHAT, batched, hermes, home, on, store_mod, work  # noqa: F401
+
+coord = work.work_coord
+loop = sys.modules.get("conduit_push.clarify_loop") or _load("conduit_push.clarify_loop", ROOT / "clarify_loop.py")
+journal = sys.modules.get("conduit_push.clarify_journal") or _load("conduit_push.clarify_journal",
+                                                                   ROOT / "clarify_journal.py")
+ASK = {"questions": [{"question": "Which branch should I ship?", "choices": ["main", "release (Recommended)"]}]}
+DEAD = "999999:1.000"
+
+
+@pytest.fixture
+def chat(on, home, monkeypatch):
+    monkeypatch.setattr(work, "_pinned_home", home)
+    monkeypatch.setattr(work, "WAKE_BATCH_S", 60)
+    monkeypatch.setattr(work, "_bot_chat_of", lambda home: BOT_CHAT)
+    monkeypatch.setattr(work, "_is_shutting_down", lambda: False)
+    monkeypatch.setattr(loop, "_card_asks_instead", lambda session: True)
+    monkeypatch.setattr(coord, "_chat_gone", lambda home, chat: False)
+    monkeypatch.setattr(journal, "RELAY_PAUSE_S", 0)
+    monkeypatch.setattr(loop.client, "load_state", lambda: None)  # unpaired: Hermes' own prompt only
+    monkeypatch.setattr(loop.client, "poll_decision", lambda rid: {"status": "unknown"})
+    monkeypatch.setattr(loop.client, "cancel_decision", lambda rid: True)
+    return on
+
+
+def ask(next_call, session_id=OTHER_CHAT, args=ASK, call="call_1"):
+    return loop.middleware(tool_name="clarify", session_id=session_id, args=args, tool_call_id=call,
+                           next_call=next_call)
+
+
+def answered(text="main", question="Which branch should I ship?"):
+    return json.dumps({"responses": [{"question": question, "status": "answered", "user_response": text}],
+                       "outcome": "submitted"})
+
+
+def left(store, **update):
+    """The row a process that died while it asked leaves."""
+    journal.asked(OTHER_CHAT, loop.normalize_clarify_questions(ASK), request_id="conduit-push-1", tool_call_id="call_1")
+    with sqlite3.connect(store.path) as con:
+        con.execute("UPDATE live_questions SET host = ?", (DEAD,))
+        for key, value in update.items():
+            con.execute(f"UPDATE live_questions SET {key} = ?", (value,))
+    return store.questions()[0]
+
+
+def saved_message(home, call="call_1", at=None):
+    with sqlite3.connect(home / "state.db") as con:
+        con.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, "
+                    "content TEXT, tool_call_id TEXT, timestamp REAL)")
+        con.execute("INSERT INTO messages (session_id, role, content, tool_call_id, timestamp) "
+                    "VALUES ('later', 'tool', '{}', ?, ?)", (call, at or time.time()))
+
+
+def test_it_is_written_before_it_is_shown_and_its_answer_before_the_turn_has_it(chat):
+    seen = []
+
+    def prompt(args):
+        seen.extend(chat.questions())
+        return answered()
+
+    assert json.loads(ask(prompt))["responses"][0]["user_response"] == "main"
+    assert seen[0]["session_id"] == OTHER_CHAT and seen[0]["batch"][0]["question"] == "Which branch should I ship?"
+    assert list(chat.questions()[0]["answers"].values()) == ["main"]
+    journal.saved(OTHER_CHAT)  # the turn went on
+    assert chat.questions() == [] and coord.open_questions(chat) == []
+
+
+def test_a_question_nobody_answered_is_dropped_but_not_by_a_restart(chat, monkeypatch):
+    nothing = json.dumps({"responses": [{"status": "unanswered", "user_response": None}], "outcome": "cancelled"})
+    ask(lambda args: nothing)
+    assert chat.questions() == []
+    with pytest.raises(RuntimeError):
+        ask(lambda args: (_ for _ in ()).throw(RuntimeError("no prompt")))
+    assert chat.questions() == []
+    monkeypatch.setattr(work, "_is_shutting_down", lambda: True)
+    ask(lambda args: nothing)  # Hermes cancels what waits on its way out
+    assert len(chat.questions()) == 1
+
+
+def test_a_question_whose_process_went_goes_on_the_list_once(chat, home):
+    left(chat)
+    journal.recover(home)
+    journal.recover(home)
+    rows = coord.open_questions(chat)
+    assert [(row["text"], row["chat"], row["source"]) for row in rows] == [
+        ("Which branch should I ship?", OTHER_CHAT, "clarify")]
+    assert coord.question_card(rows[0])["choices"] == ["main", "release (Recommended)"]
+    assert chat.questions() == []
+    assert work.app_act(home, rows[0]["id"], "answer", {"choice": "main"})["ok"]
+    assert "main" in batched()[0]
+
+
+def test_a_live_processs_question_is_left_alone(chat, home):
+    journal.asked(OTHER_CHAT, loop.normalize_clarify_questions(ASK))
+    journal.recover(home)
+    assert len(chat.questions()) == 1 and coord.open_questions(chat) == []
+    with sqlite3.connect(chat.path) as con:
+        con.execute("UPDATE live_questions SET host = ?", (f"{os.getppid()}:",))
+    journal.recover(home)  # another Hermes process, still up
+    assert len(chat.questions()) == 1 and coord.open_questions(chat) == []
+
+
+def test_an_answer_the_chat_never_saved_is_sent_to_it_once(chat, home):
+    row = left(chat)
+    chat.question_answered(row["id"], {row["batch"][0]["qid"]: "release"})
+    journal.recover(home)
+    journal.recover(home)
+    lines = batched()
+    assert len(lines) == 1 and "release (Recommended)" in lines[0]
+    assert coord.open_questions(chat) == [] and chat.questions() == []
+
+
+def test_an_answer_the_chat_saved_is_not_sent_again(chat, home):
+    row = left(chat)
+    chat.question_answered(row["id"], {row["batch"][0]["qid"]: "main"})
+    saved_message(home)
+    journal.recover(home)
+    assert not batched() and chat.questions() == []
+
+
+def test_a_reused_tool_call_id_from_before_the_question_is_not_its_answer(chat, home):
+    row = left(chat)
+    chat.question_answered(row["id"], {row["batch"][0]["qid"]: "main"})
+    saved_message(home, at=time.time() - 3600)
+    journal.recover(home)
+    assert len(batched()) == 1
+
+
+def test_an_old_undelivered_answer_is_not_acted_on(chat, home):
+    row = left(chat, created_at=time.time() - 2 * 86400)
+    chat.question_answered(row["id"], {row["batch"][0]["qid"]: "main"})
+    journal.recover(home)
+    assert not batched() and chat.questions() == []
+
+
+def test_an_answer_tapped_on_the_phone_after_the_crash_counts(chat, home, monkeypatch):
+    row = left(chat)
+    tries = []
+
+    def poll(request_id):
+        tries.append(request_id)
+        if len(tries) == 1:
+            raise OSError("relay away")
+        return {"status": "answered", "answers": {row["batch"][0]["qid"]: "main"}}
+
+    monkeypatch.setattr(loop.client, "poll_decision", poll)
+    journal.recover(home)
+    lines = batched()
+    assert tries == ["conduit-push-1"] * 2 and len(lines) == 1 and "main" in lines[0]
+
+
+def test_an_answer_not_sealed_by_the_phone_never_counts(chat, home, monkeypatch):
+    left(chat)
+    monkeypatch.setattr(loop.client, "poll_decision", lambda rid: {"status": "rejected", "answers": {}})
+    journal.recover(home)
+    assert not batched() and len(coord.open_questions(chat)) == 1
+
+
+def test_asked_again_in_its_chat_the_kept_one_stands_aside(chat, home):
+    left(chat)
+    journal.recover(home)
+    assert len(coord.open_questions(chat)) == 1
+    ask(lambda args: answered(), session_id="another")  # another chat's question is its own
+    assert len(coord.open_questions(chat)) == 1
+    ask(lambda args: answered())
+    assert coord.open_questions(chat) == []
+
+
+def test_a_failed_recovery_leaves_it_for_the_next_try(chat, home, monkeypatch):
+    left(chat)
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, "keep_questions", lambda *a: (_ for _ in ()).throw(OSError("disk")))
+        journal.recover(home)
+    assert coord.open_questions(chat) == [] and len(chat.questions()) == 1
+    journal.recover(home)
+    assert len(coord.open_questions(chat)) == 1
+
+
+def test_a_broken_registry_never_stops_the_question(chat, monkeypatch):
+    monkeypatch.setattr(store_mod.Store, "question_add", lambda *a, **k: (_ for _ in ()).throw(sqlite3.Error("full")))
+    assert json.loads(ask(lambda args: answered()))["outcome"] == "submitted"
+
+
+def test_a_question_survives_its_process_being_killed(chat, home, tmp_path):
+    script = tmp_path / "asker.py"
+    script.write_text(textwrap.dedent(f"""
+        import sys, time
+        sys.path.insert(0, {str(ROOT / "tests")!r})
+        import conftest
+        import test_clarify_journal as t
+        from pathlib import Path
+        home = Path({str(home)!r})
+        t.work._pinned_home = home
+        t.work._home = lambda: home
+        t.work._bot_chat_of = lambda home: t.BOT_CHAT
+        t.loop._card_asks_instead = lambda session: True
+        t.loop.client.load_state = lambda: None
+        def prompt(args):
+            print("shown", flush=True)
+            time.sleep(60)
+        t.ask(prompt)
+    """))
+    process = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert process.stdout.readline().strip() == "shown"
+        journal.recover(home)
+        assert coord.open_questions(chat) == []  # it still waits there
+    finally:
+        process.send_signal(signal.SIGKILL)
+        process.wait(10)
+    journal.recover(home)
+    assert [row["text"] for row in coord.open_questions(chat)] == ["Which branch should I ship?"]

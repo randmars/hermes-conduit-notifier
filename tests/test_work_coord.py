@@ -1248,3 +1248,9 @@ def test_a_question_with_no_options_is_refused_and_asks_for_two_to_four(on, herm
         out = raw(args)
         assert out["ok"] is False and out["error"] == "missing"
     assert raw({"choices": ["Yes", "No"], "recommended": "No"})["ok"] is True
+
+
+def test_over_long_question_is_refused_not_cut():
+    assert coord.too_long_refusal("x" * coord.PROPOSAL_CHARS) is None
+    refused = coord.too_long_refusal("word " * 400)
+    assert refused["error"] == "too_long" and "Nothing was asked" in refused["note"]

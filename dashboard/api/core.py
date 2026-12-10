@@ -209,6 +209,11 @@ async def _conduit_route_profile_no_store(request: Request, profile: Optional[st
         raise
 
 
+def _enter_profile_scope(profile: str) -> None:
+    with _profile_scope(profile):
+        pass
+
+
 async def _plugin_refused_on(profile: str) -> bool:
     """Whether ``profile`` turned this plugin off: Hermes' own gate for a
     ?profile= request, asked in that profile's scope."""
@@ -220,6 +225,9 @@ async def _plugin_refused_on(profile: str) -> bool:
             raise
         return False
     try:
+        # Off the loop first: a profile's first scope reads its secrets, for up
+        # to a minute, and every request would stop meanwhile.
+        await asyncio.to_thread(_enter_profile_scope, profile)
         # Hermes' scope is a context variable, so it holds across this await
         # for this request only; Hermes awaits the same check inside it.
         with _profile_scope(profile):
