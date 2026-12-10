@@ -756,6 +756,10 @@ def discard_wake(text: Any, at: Optional[float]) -> None:
                 del _wakes[key]
 
 
+# How the plugin's own wakes start (work_coord._WAKE_STARTS): a loop's or heartbeat's hidden turn is not one.
+WORK_UPDATE = "Work update from "
+
+
 def _isolated_hidden_turn() -> bool:
     if os.environ.get("HERMES_COMPUTE_HOST_CHILD") != "1":
         return False
@@ -783,7 +787,7 @@ def start_turn(session_id: Any, user_message: Any = None, clock: Callable[[], fl
         sent = times.pop(0) if times else None
         if times:
             _wakes[key] = times
-        if sent is None and _isolated_hidden_turn():
+        if sent is None and key and key.startswith(WORK_UPDATE) and _isolated_hidden_turn():
             sent = now  # sent from the process that started this one, which holds the mark
         if sent is not None:
             _woken[session_id] = True
