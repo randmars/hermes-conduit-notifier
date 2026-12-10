@@ -52,17 +52,17 @@ def _clarify_timeout() -> Optional[float]:
     return value if value > 0 else None
 
 
-def _work_waits(home: Path) -> tuple[list, list]:
+def _work_waits(home: Path) -> tuple[list, list, list]:
     """Workstream session ids and persistent question cards from one snapshot.
 
     A deleted chat may withdraw a question; validate it after the registry
     transaction closes, before placing cards on Needs you.
     """
-    sessions = []
+    sessions, interrupted = [], []
     try:
         work_store = core._plugin_package_module("work_store")
         if not work_store.exists(home):
-            return [], []
+            return [], [], []
         work_coord = core._plugin_package_module("work_coord")
         store = work_store.Store(home)
         with store.read_snapshot() as snapshot:
@@ -70,13 +70,18 @@ def _work_waits(home: Path) -> tuple[list, list]:
                 sessions = snapshot.session_ids()
             except sqlite3.Error:
                 pass  # An unreadable registry must not hide a current wait.
+            try:
+                work_tool = core._plugin_package_module("work_tool")
+                interrupted = work_tool.interrupted_waits(home, _snapshot=snapshot)
+            except Exception:  # noqa: BLE001 — other waits remain available
+                pass
             rows, closed = work_coord.open_question_data(snapshot)
             titles = snapshot.titles([ref for row in rows for ref in work_store.proposal_refs(row)])
         cards = [work_coord.question_card(row, titles)
                  for row in work_coord.current_questions(store, rows, closed)]
     except Exception:  # noqa: BLE001 — the waits still list
-        return sessions, []
-    return sessions, _locate_question_chats(home, cards)
+        return sessions, [], interrupted
+    return sessions, _locate_question_chats(home, cards), interrupted
 
 
 def _locate_question_chats(home: Path, cards: list) -> list:
@@ -109,8 +114,9 @@ def waiting_list() -> Dict[str, Any]:
     if clarify is not None:
         ages["question"] = clarify + WAITING_GRACE_S
     store = hermes_calls._calls_store().CallStore(home)
-    sessions, questions = _work_waits(home)
-    listed: Dict[str, Any] = {"waiting": store.waiting_list(max_age=ages, leave_out=sessions)}
+    sessions, questions, interrupted = _work_waits(home)
+    waits = store.waiting_list(max_age=ages, leave_out=sessions)
+    listed: Dict[str, Any] = {"waiting": sorted(waits + interrupted, key=lambda entry: entry["at"], reverse=True)}
     if questions:
         listed["questions"] = questions
     # The relay gateway this profile pairs through: a question's card drawn
