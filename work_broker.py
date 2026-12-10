@@ -130,10 +130,22 @@ def on_authority(api: Any) -> bool:
     return getattr(api, "serves_authority", False) is True
 
 
+def in_isolated_turn() -> bool:
+    """Whether this is a child Hermes runs one chat's turns in
+    (``dashboard.turn_isolation``): its session registry holds that chat only,
+    and it ends when the chat goes quiet."""
+    return os.environ.get("HERMES_COMPUTE_HOST_CHILD") == "1"
+
+
 def server() -> Any:
     """Hermes' session API when this process hosts the chats, else None: the
     gateway's session authority where its listener runs here, else the
     dashboard's TUI gateway module."""
+    if in_isolated_turn():
+        # The chats are the parent's: a session opened here would end with this child, unseen.
+        calls = sys.modules.get("tui_gateway.compute_host_calls")
+        parent = getattr(calls, "parent_server", None)
+        return parent() if callable(parent) else None
     authority = _authority_api()
     if authority is not None:
         return authority

@@ -23,7 +23,7 @@ from . import (bot_chat_adopt, bot_chat_desktop, call_tool, call_watches, calls,
                room_asks, room_chats, room_cleanup, room_cutoff, room_free_busy, room_identity, room_invites,
                room_memory, room_planner, room_posts, room_rules, room_tool,
                push_place, room_wakeups, screen_lock, session_titles, settings_tool, show_tool, turn_surface, voice_archive,
-               work_cards, work_tool)
+               work_cards, work_broker, work_tool)
 from .session_titles import bot_name as _bot_name, title as _session_title, titled as _titled
 from .client import enqueue
 from .present_store import PresentStore
@@ -99,7 +99,8 @@ def register(ctx: Any) -> None:
     _profile = ctx.profile_name
     # Every profile that turns the plugin on runs this copy from its next
     # load (profile_copies, hermes-conduit#1538).
-    _point_profiles_here()
+    if not work_broker.in_isolated_turn():
+        _point_profiles_here()
     # Background work belongs to this load: unloading the plugin (disable,
     # reload) stops it. A Hermes without on_unload keeps it until exit.
     client.start()
@@ -177,7 +178,8 @@ def register(ctx: Any) -> None:
     ctx.register_hook("subagent_start", _subagent_start)
     ctx.register_hook("subagent_stop", _subagent_stop)
     # A call held over a restart goes out when its hold runs out (#449).
-    calls.resume(_profile)
+    if not work_broker.in_isolated_turn():
+        calls.resume(_profile)
     # Hermes asks for calls itself (#449): the tool and its skill. An answered
     # approval stops its alert call; a Hermes without the hook leaves that to
     # the turn's end.
@@ -1188,7 +1190,11 @@ def _on_session_end(**kwargs: Any) -> None:
         return
     if _is_child(session_id):
         return
-    _quietly(clarify_journal.saved, session_id)
+    if kwargs.get("reason") == "compute_host_lost":
+        # The child that ran it died: its open question goes back on the list, answers and all.
+        _quietly(work_tool.recover_questions, work_tool._home())
+    else:
+        _quietly(clarify_journal.saved, session_id)
     if _session_closed_after_turn(session_id, kwargs):
         return
     _note_turn_ended(session_id)

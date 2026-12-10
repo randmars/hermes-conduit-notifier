@@ -231,6 +231,8 @@ def register(ctx: Any) -> None:
         _memory_task = True
     except Exception:  # noqa: BLE001 — an older Hermes: memory uses the main model
         logger.debug("conduit_push: Pulse: no auxiliary task for memory", exc_info=True)
+    if os.environ.get("HERMES_COMPUTE_HOST_CHILD") == "1":
+        return  # the process that started this one sends Pulse's turns
     if _thread is not None and _thread.is_alive() and not _stop.is_set():
         return  # loaded again without an unload: the running loop serves the new context
     _started_at = time.time()

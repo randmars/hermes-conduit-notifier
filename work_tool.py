@@ -705,6 +705,8 @@ def register(ctx: Any, *, is_child: Callable[[Any], bool]) -> None:
         except Exception:  # noqa: BLE001
             logger.warning("conduit_push: could not register %s", name, exc_info=True)
     work_watch.register(ctx, tell=_watch_tell, ago=_ago, watched=_watched)
+    if work_broker.in_isolated_turn():
+        return  # the process that started this one recovers, and outlives it
     start_recovery(_pinned_home)
     recover_questions(_pinned_home)
 

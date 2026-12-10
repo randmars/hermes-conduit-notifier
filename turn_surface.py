@@ -76,6 +76,7 @@ its file, the plugin imports it.
 
 from __future__ import annotations
 
+import os
 import hashlib
 import json
 import re
@@ -534,7 +535,8 @@ def take(session: Any, message: Any, clock: Callable[[], float] = time.monotonic
 
 
 def _fresh(value: Any, now: float, fresh_s: float = FRESH_S) -> bool:
-    if not (isinstance(value, tuple) and len(value) == 4 and value[0] in SURFACES):
+    # A list once it went to an isolated turn's process (Hermes' JSON pipe).
+    if not (isinstance(value, (tuple, list)) and len(value) == 4 and value[0] in SURFACES):
         return False
     at = value[2]
     return isinstance(at, float) and 0 <= now - at <= fresh_s
@@ -754,6 +756,13 @@ def discard_wake(text: Any, at: Optional[float]) -> None:
                 del _wakes[key]
 
 
+def _isolated_hidden_turn() -> bool:
+    if os.environ.get("HERMES_COMPUTE_HOST_CHILD") != "1":
+        return False
+    session = current_session()
+    return isinstance(session, dict) and session.get("_host_display_kind") == "hidden"
+
+
 def start_turn(session_id: Any, user_message: Any = None, clock: Callable[[], float] = time.monotonic) -> None:
     """A turn of ``session_id`` starts: what an earlier turn's message was
     sent as no longer counts. ``user_message`` says whether it's one of the
@@ -774,6 +783,8 @@ def start_turn(session_id: Any, user_message: Any = None, clock: Callable[[], fl
         sent = times.pop(0) if times else None
         if times:
             _wakes[key] = times
+        if sent is None and _isolated_hidden_turn():
+            sent = now  # sent from the process that started this one, which holds the mark
         if sent is not None:
             _woken[session_id] = True
             while len(_woken) > MAX_TURN_ENTRIES:
