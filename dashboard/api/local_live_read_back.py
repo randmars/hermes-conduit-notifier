@@ -12,7 +12,7 @@ from collections import deque
 import contextlib
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
-from . import core, local_live, local_live_agent, watch_local_live
+from . import core, hermes_calls, local_live, local_live_agent, watch_local_live
 
 logger = core.logger
 
@@ -79,6 +79,10 @@ LOCAL_LIVE_READ_BACK_CANCEL_TIMEOUT_S = 2.0
 # Speech heard before the reply says anything holds its first sentence until
 # the words are transcribed, at most this long.
 LOCAL_LIVE_READ_BACK_HOLD_S = 10.0
+# A call from Hermes whose app never sends the readiness check (the opening)
+# is opened by the relay with the call's reason after this long.
+LOCAL_LIVE_READ_BACK_OPENING_S = 4.0
+LOCAL_LIVE_READ_BACK_OPENING_RING_S = 120.0
 # A sentence whose spoken transcript matches it this little was answered by a
 # server with a model of its own; sentences shorter than this many words (or
 # with digits, which a server may say in words) don't count, and it takes
@@ -393,6 +397,11 @@ class _LocalLiveReadBack:
         # for their words (or for nothing to come of them).
         self.held = False
         self.hold_timer: Optional[asyncio.TimerHandle] = None
+        # The opening fallback's timer; None once armed, cancelled or spent.
+        self.opening_timer: Optional[asyncio.TimerHandle] = None
+        self.opening_armed = False
+        # A turn of the call has begun: it has its own opening.
+        self.turns_started = False
         # The call ended here (the server isn't reading back): nothing more
         # of the server's goes on.
         self.ended = False
@@ -412,6 +421,7 @@ class _LocalLiveReadBack:
 
     def close(self) -> None:
         self.closed = True
+        self._cancel_opening()
         self._release()
         if isinstance(self.turn, _ReadBackFrontTurn):
             # The fast model stops with the call.
@@ -466,6 +476,7 @@ class _LocalLiveReadBack:
             else:
                 words = self.typed or ""
             self.typed = None
+            self._cancel_opening()
             await self._start(words[:local_live.LOCAL_LIVE_MAX_TURN_CHARS])
             return True
         if kind == "response.cancel":
@@ -734,6 +745,8 @@ class _LocalLiveReadBack:
     # Turns.
 
     async def _start(self, words: str) -> None:
+        self.turns_started = True
+        self._cancel_opening()
         """A new turn for ``words``: the reply before it stops being spoken
         (the call's start_turn lets its turn go)."""
         # _stop bumps the generation before its first await, so this start
@@ -985,6 +998,51 @@ class _LocalLiveReadBack:
         if self.setup is not None:
             changed = self.setup.update(changed)
         await self._send_server(json.dumps(changed))
+        self._arm_opening()
+
+    def _arm_opening(self) -> None:
+        """Once per call: if the app sends no readiness check (the call's
+        opening) soon after the session is set up, the relay opens the call
+        itself with the reason Hermes rang for."""
+        if self.opening_armed or self.closed or not self.on:
+            return
+        self.opening_armed = True
+
+        def fire() -> None:
+            self.opening_timer = None
+            if not self.closed:
+                local_live._local_live_spawn(self._open_call())
+
+        self.opening_timer = asyncio.get_running_loop().call_later(LOCAL_LIVE_READ_BACK_OPENING_S, fire)
+
+    def _cancel_opening(self) -> None:
+        self.opening_armed = True
+        if self.opening_timer is not None:
+            self.opening_timer.cancel()
+            self.opening_timer = None
+
+    def _ring_reason(self) -> str:
+        """The reason of the call Hermes just placed, if one is recent."""
+        try:
+            rings = hermes_calls._calls_store().CallStore(core._calls_home()).rings()
+        except Exception:  # noqa: BLE001 — no opening is better than a broken call
+            return ""
+        now = rings.get("now") or time.time()
+        for ring in reversed(rings.get("rings") or []):
+            if ring.get("state") in ("ringing", "answered") and now - ring.get("at", 0) < LOCAL_LIVE_READ_BACK_OPENING_RING_S:
+                return " ".join(str(ring.get("reason") or "").split())
+        return ""
+
+    async def _open_call(self) -> None:
+        if self.closed or self.reply_open or self.speaking is not None or self.turns_started:
+            return
+        reason = self._ring_reason()
+        if not reason:
+            return
+        self.reply_open = True
+        self.turn_over = True
+        self.sentences.append(reason[:LOCAL_LIVE_READ_BACK_MAX_SENTENCE_CHARS])
+        await self._pump()
 
     async def _send_server(self, text: str) -> None:
         if self.to_server is not None and not self.closed:
