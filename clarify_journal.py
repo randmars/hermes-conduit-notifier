@@ -373,7 +373,7 @@ def _keep(work_tool: Any, home: Path, store: Any, row: dict, answers: dict[str, 
             made = store.proposal_add([], work_coord._short(entry["question"], work_coord.PROPOSAL_CHARS),
                                       chat=chat, choices=choices, source=SOURCE, source_id=source_id)
         picked = next((choice for choice in _choices_of(store, made)
-                       if _plain(choice) in (_plain(said), _plain(work_coord._short(said, work_coord.CHOICE_CHARS)))), "")
+                       if _plain(choice) == _plain(said)), "")  # a choice cut to fit never matches: its own words go
         done = work_coord.answer_tapped(store, made, "answered", coordinator, picked or said[:work_coord.REPLY_TEXT_CHARS],
                                         as_text=not picked, after=LATE.format(minutes=max(1, int((time.time() - row["created_at"]) // 60))))
         if done.get("line"):

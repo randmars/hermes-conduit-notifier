@@ -298,6 +298,19 @@ def test_a_recovered_answer_says_it_is_late(chat, home):
     assert "if you already acted" in batched()[0]
 
 
+def test_a_long_choices_ending_is_never_cut_from_the_answer(chat, home):
+    same = "Merge PR 3051 into main once every required check is green and "
+    batch = loop.normalize_clarify_questions({"questions": [
+        {"question": "How should I ship it?", "choices": [same + "then deploy", same + "do NOT deploy"]}]})
+    journal.asked(OTHER_CHAT, batch, tool_call_id="call_1")
+    all_lost(chat)
+    row = chat.questions()[0]
+    chat.question_answered(row["id"], {batch[0]["qid"]: same + "do NOT deploy"}, batch)
+    journal.recover(home)
+    line = batched()[0]
+    assert "do NOT deploy" in line and "not an approval" in line
+
+
 def test_a_workers_long_question_is_refused_not_cut(on, home, monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_1")
     out = work._headless_propose({"text": "word " * 400, "choices": ["a", "b"]}, home)
