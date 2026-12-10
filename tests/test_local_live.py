@@ -2709,3 +2709,72 @@ def test_a_speak_sockets_item_too_deep_to_parse_notes_no_words_and_goes_on():
             "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Read  this"}]}}
     assert asyncio.run(call.intercept(json.dumps(item))) is False
     assert list(call.to_read) == ["Read this"]
+
+
+def test_read_back_opens_call_with_ring_reason_when_app_sends_no_check(monkeypatch):
+    """The app never sent the readiness check: the relay speaks the ring's reason itself."""
+    import asyncio
+    rb = api.local_live_read_back
+    monkeypatch.setattr(rb, "LOCAL_LIVE_READ_BACK_OPENING_S", 0.05)
+
+    class Call:
+        agent = None
+        profile = "default"
+
+    sent = []
+
+    async def to_phone(text):
+        pass
+
+    async def fail(text):
+        pass
+
+    async def run():
+        relay = rb._LocalLiveReadBack(Call(), to_phone, fail, drive=None)
+        relay.on = True
+
+        async def to_server(text):
+            sent.append(text)
+
+        relay.attach(to_server)
+        monkeypatch.setattr(relay, "_ring_reason", lambda: "The test call is here.")
+        await relay._send_update(LIVE_UPDATE)
+        await asyncio.sleep(0.3)
+        relay.close()
+
+    asyncio.run(run())
+    creates = [json.loads(t) for t in sent if '"response.create"' in t]
+    assert len(creates) == 1
+    assert creates[0]["response"]["input"][0]["content"][0]["text"] == "The test call is here."
+
+
+def test_read_back_no_opening_when_readiness_check_arrives(monkeypatch):
+    import asyncio
+    rb = api.local_live_read_back
+    monkeypatch.setattr(rb, "LOCAL_LIVE_READ_BACK_OPENING_S", 0.05)
+
+    class Call:
+        agent = None
+        profile = "default"
+
+    async def noop(text):
+        pass
+
+    async def run():
+        relay = rb._LocalLiveReadBack(Call(), noop, noop, drive=None)
+        relay.on = True
+        sent = []
+
+        async def to_server(text):
+            sent.append(text)
+
+        relay.attach(to_server)
+        monkeypatch.setattr(relay, "_ring_reason", lambda: "Should not be said.")
+        await relay._send_update(LIVE_UPDATE)
+        relay._cancel_opening()
+        await asyncio.sleep(0.2)
+        relay.close()
+        return sent
+
+    sent = asyncio.run(run())
+    assert not [t for t in sent if "Should not be said" in t]
