@@ -64,6 +64,7 @@ def _work_waits(home: Path) -> tuple[list, list]:
         if not work_store.exists(home):
             return [], []
         work_coord = core._plugin_package_module("work_coord")
+        clarify_journal = core._plugin_package_module("clarify_journal")
         store = work_store.Store(home)
         with store.read_snapshot() as snapshot:
             try:
@@ -73,7 +74,7 @@ def _work_waits(home: Path) -> tuple[list, list]:
             rows, closed = work_coord.open_question_data(snapshot)
             titles = snapshot.titles([ref for row in rows for ref in work_store.proposal_refs(row)])
         cards = [work_coord.question_card(row, titles)
-                 for row in work_coord.current_questions(store, rows, closed)]
+                 for row in clarify_journal.asked_again(home, work_coord.current_questions(store, rows, closed))]
     except Exception:  # noqa: BLE001 — the waits still list
         return sessions, []
     return sessions, _locate_question_chats(home, cards)

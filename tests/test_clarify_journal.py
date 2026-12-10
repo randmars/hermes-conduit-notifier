@@ -244,6 +244,20 @@ def test_one_its_chat_already_asks_again_is_not_kept_beside_it(chat, home):
     assert seen == [[]]
 
 
+def test_while_its_chat_asks_again_the_kept_one_is_not_shown_too(chat, home):
+    left(chat)
+    journal.recover(home)
+    seen = []
+
+    def prompt(args):
+        seen.append(journal.asked_again(home, coord.open_questions(chat)))
+        return json.dumps({"responses": [{"status": "unanswered"}], "outcome": "cancelled"})
+
+    ask(prompt, call="call_2")
+    assert seen == [[]]
+    assert len(journal.asked_again(home, coord.open_questions(chat))) == 1
+
+
 def test_the_chats_new_wait_outlives_the_old_ones_recovery(chat, home):
     store = loop.calls._store(home)
     store.note_waiting(OTHER_CHAT, "question", request_id="conduit-push-2", questions=loop.normalize_clarify_questions(ASK))

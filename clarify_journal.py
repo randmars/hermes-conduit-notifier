@@ -187,6 +187,23 @@ def _in_messages(home: Path, row: dict) -> bool:
         db.close()
 
 
+def asked_again(home: Any, rows: list[dict]) -> list[dict]:
+    """``rows`` without a question kept from before a restart that its chat now
+    asks again on a card of its own: the user sees it once."""
+    if not any(str(row.get("source_id") or "").startswith("q-") for row in rows):
+        return rows
+    try:
+        from . import work_coord, work_store, work_tool
+
+        live = [(_chat(work_tool, home, row["session_id"]), entry["question"])
+                for row in work_store.Store(home).questions() if not row["answers"] and _alive(row["host"])
+                for entry in row["batch"]]
+        return [row for row in rows if not (str(row.get("source_id") or "").startswith("q-") and any(
+            chat == (row.get("chat") or "") and work_coord._same_words(text, row["text"]) for chat, text in live))]
+    except Exception:  # noqa: BLE001
+        return rows
+
+
 # Recovery -------------------------------------------------------------------------
 
 def recover_soon(home: Any) -> None:
