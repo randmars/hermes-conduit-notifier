@@ -1037,11 +1037,12 @@ class Store:
 
     # A question a chat's turn is waiting on (clarify_journal), by the process that asked it
 
-    def question_add(self, item: str, *, session_id: str, request_id: str, tool_call_id: str, batch: list) -> None:
+    def question_add(self, item: str, *, session_id: str, request_id: str, tool_call_id: str, batch: list,
+                     host: str) -> None:
         with self._db() as con:
             con.execute("INSERT INTO live_questions (id, session_id, request_id, tool_call_id, batch, host, created_at) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?)", (item, session_id, request_id, tool_call_id,
-                                                         json.dumps(batch, ensure_ascii=False), host_stamp(), time.time()))
+                                                         json.dumps(batch, ensure_ascii=False), host, time.time()))
 
     def questions(self, *, session_id: str = "") -> list[dict]:
         if not self.path.is_file():
@@ -1055,10 +1056,11 @@ class Store:
     def question(self, item: str) -> Optional[dict]:
         return next((row for row in self.questions() if row["id"] == item), None)
 
-    def question_answered(self, item: str, answers: dict) -> None:
+    def question_answered(self, item: str, answers: dict, batch: list) -> None:
+        """Its answers, and the questions it still stands for (``batch``)."""
         with self._db() as con:
-            con.execute("UPDATE live_questions SET answers = ? WHERE id = ?",
-                        (json.dumps(answers, ensure_ascii=False), item))
+            con.execute("UPDATE live_questions SET answers = ?, batch = ? WHERE id = ?",
+                        (json.dumps(answers, ensure_ascii=False), json.dumps(batch, ensure_ascii=False), item))
 
     def question_claim(self, item: str, host: str, taker: str) -> bool:
         """The question passes from the process ``host`` to ``taker``: False when another took it."""

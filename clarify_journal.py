@@ -21,12 +21,13 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 logger = logging.getLogger("hermes.plugins.conduit_push")
 
@@ -36,6 +37,9 @@ RELAY_TRIES = 3
 # An answer no process delivered is sent to its chat for this long.
 ANSWER_KEEP_S = 24 * 3600.0
 RELAY_PAUSE_S = 2.0
+
+LATE = (" You asked {minutes} min ago and Hermes restarted before this chat saved the answer: if you already acted "
+        "on it, don't again.")
 
 _recovering: set[str] = set()
 _recovering_lock = threading.Lock()
@@ -62,32 +66,20 @@ def _chat(work_tool: Any, home: Path, session_id: str) -> str:
 def asked(session_id: str, batch: list[dict[str, Any]], *, request_id: str = "", tool_call_id: Any = "") -> str:
     """Keeps a question about to be shown; its id, or "" when it isn't kept."""
     try:
-        from . import clarify_loop, work_coord
+        from . import clarify_loop
 
         if not session_id or not batch or not clarify_loop._card_asks_instead(session_id):
             return ""
         found = _store(session_id)
         if found is None:
             return ""
-        work_tool, home, store = found
+        _work_tool, _home, store = found
         item = f"q-{uuid.uuid4().hex[:16]}"
         store.question_add(item, session_id=session_id, request_id=request_id,
-                           tool_call_id=tool_call_id if isinstance(tool_call_id, str) else "", batch=batch)
+                           tool_call_id=tool_call_id if isinstance(tool_call_id, str) else "", batch=batch, host=_host())
     except Exception:  # noqa: BLE001
         logger.warning("conduit_push: couldn't keep a question before asking it", exc_info=True)
         return ""
-    try:
-        # A turn a restart cut off asks its question again: the one kept from
-        # before stands aside for the card now on screen.
-        chat = _chat(work_tool, home, session_id)
-        again = [row["id"] for row in store.proposals_open()
-                 if row.get("source") == SOURCE and (row.get("chat") or "") == chat
-                 and str(row.get("source_id") or "").startswith("q-")
-                 and any(work_coord._same_words(row["text"], entry["question"]) for entry in batch)]
-        if again:
-            store.proposals_withdraw(again)
-    except Exception:  # noqa: BLE001
-        logger.debug("conduit_push: couldn't look for the same question kept before", exc_info=True)
     return item
 
 
@@ -98,6 +90,8 @@ def ended(item: str, result: Any = None) -> None:
     if not item:
         return
     try:
+        from . import work_coord
+
         found = _store()
         if found is None:
             return
@@ -106,10 +100,22 @@ def ended(item: str, result: Any = None) -> None:
         if row is None:
             return
         answers = _answers(result, row["batch"])
+        stopping = work_tool._is_shutting_down()
+        answered = [entry for entry in row["batch"] if entry["qid"] in answers]
         if answers:
-            store.question_answered(item, answers)
-        elif not work_tool._is_shutting_down():
+            # Left blank by the user, the rest is done with; cut off by the restart, it isn't.
+            store.question_answered(item, answers, row["batch"] if stopping else answered)
+        elif not stopping:
             store.question_drop(item)
+        if answered:
+            # A turn a restart cut off asks again: what was kept from before is answered now too.
+            chat = _chat(work_tool, home, row["session_id"])
+            again = [kept["id"] for kept in store.proposals_open()
+                     if kept.get("source") == SOURCE and (kept.get("chat") or "") == chat
+                     and str(kept.get("source_id") or "").startswith("q-")
+                     and any(work_coord._same_words(kept["text"], entry["question"]) for entry in answered)]
+            if again:
+                store.proposals_withdraw(again)
     except Exception:  # noqa: BLE001
         logger.warning("conduit_push: couldn't keep a question's answer", exc_info=True)
 
@@ -126,7 +132,7 @@ def saved(session_id: str) -> None:
         store = work_store.Store(home)
         stopping = work_tool._is_shutting_down()
         for row in store.questions(session_id=session_id):
-            if row["answers"] and (not stopping or _in_messages(home, row)):
+            if row["answers"] and (not stopping or (_in_messages(home, row) and _all_answered(row))):
                 store.question_drop(row["id"])
     except Exception:  # noqa: BLE001
         logger.debug("conduit_push: couldn't settle a question's answer", exc_info=True)
@@ -162,21 +168,23 @@ def _words(value: Any) -> str:
     return str(value).strip() if value not in (None, False) else ""
 
 
+def _all_answered(row: dict) -> bool:
+    return all(entry["qid"] in row["answers"] for entry in row["batch"])
+
+
 def _in_messages(home: Path, row: dict) -> bool:
-    """Whether the chat's saved messages hold the question's result."""
+    """Whether the chat's saved messages hold the question's result. Raises
+    when they can't be read: an answer is never sent again on a guess."""
     path = Path(home) / "state.db"
     if not row["tool_call_id"] or not path.exists():
         return False
+    db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1.0)
     try:
-        db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1.0)
-        try:
-            # Whatever chat it's in now: a long turn's compaction gives the chat a new session.
-            return db.execute("SELECT 1 FROM messages WHERE tool_call_id = ? AND role = 'tool' AND timestamp >= ? LIMIT 1",
-                              (row["tool_call_id"], row["created_at"] - 5.0)).fetchone() is not None
-        finally:
-            db.close()
-    except sqlite3.Error:
-        return False
+        # Whatever chat it's in now: a long turn's compaction gives the chat a new session.
+        return db.execute("SELECT 1 FROM messages WHERE tool_call_id = ? AND role = 'tool' AND timestamp >= ? LIMIT 1",
+                          (row["tool_call_id"], row["created_at"] - 5.0)).fetchone() is not None
+    finally:
+        db.close()
 
 
 # Recovery -------------------------------------------------------------------------
@@ -191,14 +199,38 @@ def recover_soon(home: Any) -> None:
         logger.debug("conduit_push: couldn't look for lost questions", exc_info=True)
 
 
+# A question's host is "pid:when": that process asked it, or took it over, then.
+# Not work_store.host_stamp, whose start time moves when the clock is set.
+CLOCK_SLACK_S = 5.0
+
+
+def _host() -> str:
+    return f"{os.getpid()}:{time.time():.3f}"
+
+
+def _alive(host: str) -> bool:
+    """Whether the process that held a question then still runs: one that
+    started later only has its pid. A doubt counts as running."""
+    pid_text, _, at = str(host).partition(":")
+    try:
+        import psutil
+    except ImportError:
+        return True
+    try:
+        process = psutil.Process(int(pid_text))
+        return process.status() != psutil.STATUS_ZOMBIE and process.create_time() <= float(at) + CLOCK_SLACK_S
+    except (psutil.NoSuchProcess, ValueError):
+        return False
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def _lost(home: Any) -> list[dict]:
-    from . import work_store, work_tool
+    from . import work_store
 
     if home is None or not work_store.exists(home):
         return []
-    own = work_store.host_stamp()
-    return [row for row in work_store.Store(home).questions()
-            if row["host"] != own and not work_tool._hosted_elsewhere(row["host"])]
+    return [row for row in work_store.Store(home).questions() if not _alive(row["host"])]
 
 
 def recover(home: Any) -> None:
@@ -220,58 +252,91 @@ def recover(home: Any) -> None:
             _recovering.discard(key)
 
 
+class _RelayAway(Exception):
+    """The relay can't say yet whether the phone answered."""
+
+
+# How long recovery waits for an unreachable relay before the question goes on the list anyway.
+RELAY_WAIT_S = 600.0
+_relay_away_since: dict[str, float] = {}
+
+
 def _recover_one(home: Any, row: dict) -> None:
     found = _store(home=home)
     if found is None:
         return
     work_tool, home, store = found
-    from . import work_store
-
     # One process recovers it; one that dies at it leaves it for the next.
-    if not store.question_claim(row["id"], row["host"], work_store.host_stamp()):
+    host = _host()
+    if not store.question_claim(row["id"], row["host"], host):
         return
     try:
-        if row["answers"] and (not row["tool_call_id"] or time.time() - row["created_at"] > ANSWER_KEEP_S
-                               or _in_messages(home, row)):
-            store.question_drop(row["id"])  # the chat has it, or it's too old to act on unasked
-            return
         answers = dict(row["answers"])
-        if not answers:
-            answers = _late_answers(home, row)
-            if answers:
-                store.question_answered(row["id"], answers)
-        _keep(work_tool, home, store, row, answers)
+        asked = row["batch"]
+        if answers and (time.time() - row["created_at"] > ANSWER_KEEP_S or _in_messages(home, row)):
+            # The chat has those, or they're too old to act on unasked.
+            asked = [entry for entry in asked if entry["qid"] not in answers]
+            answers = {}
+        elif not answers:
+            def keep(late: dict[str, str]) -> None:
+                store.question_answered(row["id"], late, row["batch"])
+
+            answers = _late_answers(home, store, row, keep)
+        _keep(work_tool, home, store, {**row, "batch": asked}, answers)
         store.question_drop(row["id"])
+        _relay_away_since.pop(row["id"], None)
+    except _RelayAway:
+        store.question_claim(row["id"], host, row["host"])  # looked at again the next time the list is read
     except BaseException:
-        store.question_claim(row["id"], work_store.host_stamp(), row["host"])
+        store.question_claim(row["id"], host, row["host"])
         raise
 
 
-def _late_answers(home: Path, row: dict) -> dict[str, str]:
+def _late_answers(home: Path, store: Any, row: dict, keep: Any) -> dict[str, str]:
     """What the user answered after the question's process went: on the phone's
-    card (the relay holds it), or on a call. The card is released, so a later
-    tap is told it didn't count rather than lost."""
-    from . import calls, clarify_loop, client
+    card (the relay holds it), or on a call; given to ``keep`` as soon as it's
+    known. The card is released, so a later tap is told it didn't count rather
+    than lost."""
+    from . import calls, client
 
     request_id = row["request_id"]
-    taken: dict[str, Any] = {}
-    if request_id:
-        taken = calls.taken_answers(request_id) or {}
-        for attempt in range(0 if taken else RELAY_TRIES):
+    if not request_id:
+        return {}
+    answers = _readable(row, calls.taken_answers(request_id) or {})
+    paired = bool(client.paired_devices())
+    reached = False
+    if answers:
+        keep(answers)
+    elif paired:
+        for attempt in range(RELAY_TRIES):
             try:
                 status = client.poll_decision(request_id)
             except Exception:  # noqa: BLE001
                 if attempt + 1 < RELAY_TRIES:
                     time.sleep(RELAY_PAUSE_S)
                 continue
+            reached = True
             if isinstance(status, dict) and status.get("status") in ("answered", "pending"):
                 many = status.get("answers")
-                taken = many if isinstance(many, dict) else (
-                    {row["batch"][0]["qid"]: status["answer"]} if status.get("answer") else {})
+                answers = _readable(row, many if isinstance(many, dict) else (
+                    {row["batch"][0]["qid"]: status["answer"]} if status.get("answer") else {}))
+                if answers:
+                    keep(answers)
             break
+        if not reached and time.monotonic() - _relay_away_since.setdefault(row["id"], time.monotonic()) < RELAY_WAIT_S:
+            raise _RelayAway()
+    if paired:
         client.cancel_decision(request_id)
-        calls._store(home).forget_waiting(row["session_id"], "question")
-        calls.cancel_alerts(row["session_id"], "question")
+    calls._store(home).forget_question(request_id)
+    if not any(other["session_id"] == row["session_id"] and _alive(other["host"])
+               for other in store.questions() if other["id"] != row["id"]):
+        calls._store(home).cancel_alerts(row["session_id"], "question")
+    return answers
+
+
+def _readable(row: dict, taken: dict[str, Any]) -> dict[str, str]:
+    from . import clarify_loop
+
     out = {}
     for entry in row["batch"]:
         if entry["qid"] in taken:
@@ -286,7 +351,12 @@ def _keep(work_tool: Any, home: Path, store: Any, row: dict, answers: dict[str, 
     from . import clarify_loop, work_coord
 
     chat = _chat(work_tool, home, row["session_id"])
-    unanswered = [entry for entry in row["batch"] if entry["qid"] not in answers]
+    # One its chat has already asked again is on screen there.
+    again = [entry["question"] for other in store.questions()
+             if other["id"] != row["id"] and other["session_id"] == row["session_id"] and _alive(other["host"])
+             for entry in other["batch"]]
+    unanswered = [entry for entry in row["batch"] if entry["qid"] not in answers
+                  and not any(work_coord._same_words(entry["question"], text) for text in again)]
     if unanswered:
         clarify_loop.keep_questions(store, chat, unanswered, row["id"])
     coordinator = chat or work_tool._bot_chat_of(home)
@@ -303,9 +373,9 @@ def _keep(work_tool: Any, home: Path, store: Any, row: dict, answers: dict[str, 
             made = store.proposal_add([], work_coord._short(entry["question"], work_coord.PROPOSAL_CHARS),
                                       chat=chat, choices=choices, source=SOURCE, source_id=source_id)
         picked = next((choice for choice in _choices_of(store, made)
-                       if _plain(choice) == _plain(said)), "")
+                       if _plain(choice) in (_plain(said), _plain(work_coord._short(said, work_coord.CHOICE_CHARS)))), "")
         done = work_coord.answer_tapped(store, made, "answered", coordinator, picked or said[:work_coord.REPLY_TEXT_CHARS],
-                                        as_text=not picked)
+                                        as_text=not picked, after=LATE.format(minutes=max(1, int((time.time() - row["created_at"]) // 60))))
         if done.get("line"):
             work_tool._queue_wake(home, coordinator, done["line"], kind="answer", item=done.get("outbox") or "")
 

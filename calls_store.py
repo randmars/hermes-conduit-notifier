@@ -605,6 +605,13 @@ class CallStore:
             state["waiting"] = kept
             return removed
 
+    def forget_question(self, request_id: str) -> None:
+        """The question ``request_id`` waits no more; its chat's other waits stay."""
+        if not self.path.exists():
+            return
+        with self._locked() as state:
+            state["waiting"] = [item for item in state["waiting"] if item.get("request_id") != request_id]
+
     def keep_waiting_card(self, request_id: Any, decision: Any) -> bool:
         """The relay holds the question ``request_id`` and takes answers for
         it: its wait now carries the card (``decision``, as the push carried

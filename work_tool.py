@@ -933,7 +933,11 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
     if str(args.get("id") or "").strip():
         return {"ok": False, "error": "headless",
                 "note": "Check an answer with `needs-you-receipt <P#>` or `needs-you-receipt --task " + task + "`."}
-    text = work_coord._short(_NO_APPROVE.sub("", str(args.get("text") or "")), work_coord.PROPOSAL_CHARS)
+    words = _NO_APPROVE.sub("", str(args.get("text") or ""))
+    refused = work_coord.too_long_refusal(words)
+    if refused is not None:
+        return refused
+    text = work_coord._short(words, work_coord.PROPOSAL_CHARS)
     if not text:
         return {"ok": False, "error": "missing", "note": "Say what you ask in text: the exact action his tap approves."}
     choices, recommended, refused = work_coord._choices(args)

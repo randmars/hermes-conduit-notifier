@@ -1143,7 +1143,7 @@ def is_question(ref: Any) -> bool:
 
 
 def answer_tapped(store: work_store.Store, item: str, answer: str, coordinator: str = "",
-                  choice: str = "", note: str = "", *, as_text: bool = False, ingress: Any = None) -> dict:
+                  choice: str = "", note: str = "", *, as_text: bool = False, ingress: Any = None, after: str = "") -> dict:
     """The user's own answer to an open question, tapped on its card in
     Conduit: kept as theirs with no Bot Chat turn to record it. ``answer``
     is approved or declined, or "answered" with the ``choice`` they picked.
@@ -1153,7 +1153,8 @@ def answer_tapped(store: work_store.Store, item: str, answer: str, coordinator: 
     restart between the two doesn't lose it. A Bot Chat's no to a question
     it waited on is only kept on its board, as before: nothing was done to
     undo. ``note``: what the user added in their own words, when they
-    answered by voice or in another chat, told with the answer."""
+    answered by voice or in another chat, told with the answer. ``after`` ends
+    the line: the plugin's own words about it."""
     row = store.proposal(item)
     if row is None or row["status"] != "open":
         return {"ok": False, "id": item, "error": "not_now",
@@ -1201,7 +1202,7 @@ def answer_tapped(store: work_store.Store, item: str, answer: str, coordinator: 
                                                                              choice=choice, text=text)
         else:
             said = (ANSWER_LINE if answer == "approved" else ANSWER_DECLINED).format(id=item, about=about, text=text)
-        return said + (ANSWER_WORDS.format(note=note) if note else "")
+        return said + (ANSWER_WORDS.format(note=note) if note else "") + after
 
     told = bool(coordinator) and (answer not in ("declined", "dismissed") or bool(row.get("chat"))
                                   or bool(row.get("going_ahead")))

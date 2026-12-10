@@ -33,6 +33,8 @@ def chat(on, home, monkeypatch):
     monkeypatch.setattr(loop.client, "load_state", lambda: None)  # unpaired: Hermes' own prompt only
     monkeypatch.setattr(loop.client, "poll_decision", lambda rid: {"status": "unknown"})
     monkeypatch.setattr(loop.client, "cancel_decision", lambda rid: True)
+    monkeypatch.setattr(loop.client, "paired_devices", lambda: [(None, {})])
+    monkeypatch.setattr(journal, "_relay_away_since", {})
     return on
 
 
@@ -108,14 +110,14 @@ def test_a_live_processs_question_is_left_alone(chat, home):
     journal.recover(home)
     assert len(chat.questions()) == 1 and coord.open_questions(chat) == []
     with sqlite3.connect(chat.path) as con:
-        con.execute("UPDATE live_questions SET host = ?", (f"{os.getppid()}:",))
+        con.execute("UPDATE live_questions SET host = ?", (f"{os.getppid()}:{time.time()}",))
     journal.recover(home)  # another Hermes process, still up
     assert len(chat.questions()) == 1 and coord.open_questions(chat) == []
 
 
 def test_an_answer_the_chat_never_saved_is_sent_to_it_once(chat, home):
     row = left(chat)
-    chat.question_answered(row["id"], {row["batch"][0]["qid"]: "release"})
+    chat.question_answered(row["id"], {row["batch"][0]["qid"]: "release"}, row["batch"])
     journal.recover(home)
     journal.recover(home)
     lines = batched()
@@ -125,7 +127,7 @@ def test_an_answer_the_chat_never_saved_is_sent_to_it_once(chat, home):
 
 def test_an_answer_the_chat_saved_is_not_sent_again(chat, home):
     row = left(chat)
-    chat.question_answered(row["id"], {row["batch"][0]["qid"]: "main"})
+    chat.question_answered(row["id"], {row["batch"][0]["qid"]: "main"}, row["batch"])
     saved_message(home)
     journal.recover(home)
     assert not batched() and chat.questions() == []
@@ -133,7 +135,7 @@ def test_an_answer_the_chat_saved_is_not_sent_again(chat, home):
 
 def test_a_reused_tool_call_id_from_before_the_question_is_not_its_answer(chat, home):
     row = left(chat)
-    chat.question_answered(row["id"], {row["batch"][0]["qid"]: "main"})
+    chat.question_answered(row["id"], {row["batch"][0]["qid"]: "main"}, row["batch"])
     saved_message(home, at=time.time() - 3600)
     journal.recover(home)
     assert len(batched()) == 1
@@ -141,7 +143,7 @@ def test_a_reused_tool_call_id_from_before_the_question_is_not_its_answer(chat, 
 
 def test_an_old_undelivered_answer_is_not_acted_on(chat, home):
     row = left(chat, created_at=time.time() - 2 * 86400)
-    chat.question_answered(row["id"], {row["batch"][0]["qid"]: "main"})
+    chat.question_answered(row["id"], {row["batch"][0]["qid"]: "main"}, row["batch"])
     journal.recover(home)
     assert not batched() and chat.questions() == []
 
@@ -187,6 +189,119 @@ def test_a_failed_recovery_leaves_it_for_the_next_try(chat, home, monkeypatch):
     assert coord.open_questions(chat) == [] and len(chat.questions()) == 1
     journal.recover(home)
     assert len(coord.open_questions(chat)) == 1
+
+
+TWO = {"questions": [{"question": "Which branch should I ship?", "choices": ["main", "release"]},
+                     {"question": "Who gets the report email?", "choices": ["Ana", "Bo"]}]}
+
+
+def half():
+    return json.dumps({"responses": [{"status": "answered", "user_response": "main"},
+                                     {"status": "unanswered", "user_response": None}], "outcome": "cancelled"})
+
+
+def all_lost(store):
+    with sqlite3.connect(store.path) as con:
+        con.execute("UPDATE live_questions SET host = ?", (DEAD,))
+
+
+def test_a_batch_a_restart_cut_off_half_answered_keeps_the_rest(chat, home, monkeypatch):
+    monkeypatch.setattr(work, "_is_shutting_down", lambda: True)
+    ask(lambda args: half(), args=TWO)
+    saved_message(home)
+    journal.saved(OTHER_CHAT)
+    all_lost(chat)
+    journal.recover(home)
+    assert [row["text"] for row in coord.open_questions(chat)] == ["Who gets the report email?"]
+    assert not batched()  # the chat saved the one it got
+
+
+def test_a_batch_the_user_half_answered_is_not_asked_again(chat, home):
+    ask(lambda args: half(), args=TWO)
+    all_lost(chat)
+    journal.recover(home)
+    assert coord.open_questions(chat) == [] and len(batched()) == 1
+
+
+def test_asked_again_and_not_answered_the_kept_one_stays(chat, home):
+    left(chat)
+    journal.recover(home)
+    with pytest.raises(RuntimeError):
+        ask(lambda args: (_ for _ in ()).throw(RuntimeError("no prompt")))
+    assert len(coord.open_questions(chat)) == 1
+
+
+def test_one_its_chat_already_asks_again_is_not_kept_beside_it(chat, home):
+    left(chat)
+    seen = []
+
+    def prompt(args):
+        journal.recover(home)
+        seen.append(coord.open_questions(chat))
+        return answered()
+
+    ask(prompt, call="call_2")
+    assert seen == [[]]
+
+
+def test_the_chats_new_wait_outlives_the_old_ones_recovery(chat, home):
+    store = loop.calls._store(home)
+    store.note_waiting(OTHER_CHAT, "question", request_id="conduit-push-2", questions=loop.normalize_clarify_questions(ASK))
+    left(chat)
+    journal.recover(home)
+    assert len(store.waiting_list()) == 1
+
+
+def test_messages_that_cannot_be_read_send_no_answer_twice(chat, home):
+    row = left(chat)
+    chat.question_answered(row["id"], {row["batch"][0]["qid"]: "main"}, row["batch"])
+    saved_message(home)
+    with sqlite3.connect(home / "state.db", isolation_level=None) as con:
+        con.execute("PRAGMA locking_mode=EXCLUSIVE")
+        con.execute("BEGIN EXCLUSIVE")
+        journal.recover(home)
+        con.execute("ROLLBACK")
+    con.close()
+    assert not batched() and len(chat.questions()) == 1
+    journal.recover(home)
+    assert not batched() and chat.questions() == []
+
+
+def test_with_the_relay_away_it_waits_a_while_for_the_phones_answer(chat, home, monkeypatch):
+    left(chat)
+
+    def away(request_id):
+        raise OSError("relay away")
+
+    monkeypatch.setattr(loop.client, "poll_decision", away)
+    journal.recover(home)
+    assert len(chat.questions()) == 1 and coord.open_questions(chat) == []
+    monkeypatch.setattr(journal, "RELAY_WAIT_S", 0)
+    journal.recover(home)
+    assert chat.questions() == [] and len(coord.open_questions(chat)) == 1
+
+
+def test_a_clock_that_is_set_does_not_lose_a_live_question(chat, home, monkeypatch):
+    import psutil
+
+    journal.asked(OTHER_CHAT, loop.normalize_clarify_questions(ASK))
+    real = psutil.Process.create_time
+    monkeypatch.setattr(psutil.Process, "create_time", lambda self: real(self) + 2)
+    journal.recover(home)
+    assert len(chat.questions()) == 1 and coord.open_questions(chat) == []
+
+
+def test_a_recovered_answer_says_it_is_late(chat, home):
+    row = left(chat)
+    chat.question_answered(row["id"], {row["batch"][0]["qid"]: "main"}, row["batch"])
+    journal.recover(home)
+    assert "if you already acted" in batched()[0]
+
+
+def test_a_workers_long_question_is_refused_not_cut(on, home, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_1")
+    out = work._headless_propose({"text": "word " * 400, "choices": ["a", "b"]}, home)
+    assert out["error"] == "too_long"
 
 
 def test_a_broken_registry_never_stops_the_question(chat, monkeypatch):
