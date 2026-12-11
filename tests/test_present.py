@@ -462,6 +462,54 @@ def test_expiry_defers_until_bot_chat_rotates_then_retries_once(tool_home, pushe
     assert _exchange(store)["prompts"] == []
 
 
+@pytest.mark.parametrize("replacement", [False, True])
+def test_pending_panel_uses_current_route_without_changing_issuance(tool_home, pushes, monkeypatch, replacement):
+    import sqlite3
+
+    path = tool_home / "state.db"
+    clock = Clock()
+    store = PresentStore(tool_home, clock=clock)
+    monkeypatch.setattr(tool, "_store", lambda: store)
+    _exchange(store)
+    original = _call({**CONFIRM, "ttl_minutes": 1})
+    assert original["status"] == "waiting"
+    if replacement:
+        clock.now += 60
+        [previous] = _exchange(store)["prompts"]
+        assert previous["id"] == store.get(original["id"])["replacement_id"]
+    else:
+        previous = {"id": original["id"], "expires_at": original["expires_at"]}
+    with sqlite3.connect(path) as state:
+        state.execute("update sessions set title = NULL where id = 's1'")
+    assert _exchange(store)["prompts"] == []
+    with sqlite3.connect(path) as state:
+        state.execute("insert into sessions values ('s2', 'Bot Chat', 1)")
+    [shown] = _exchange(store)["prompts"]
+    assert shown["id"] == previous["id"]
+    assert shown["expires_at"] == previous["expires_at"]
+    assert shown["session_id"] == "s2"
+    saved = next(p for p in json.loads(store.path.read_text())["prompts"] if p["id"] == shown["id"])
+    assert saved["session_id"] == "s1"
+    assert shown["preview"] == saved["preview"]
+
+
+def test_cancelling_a_distinct_identical_panel_does_not_cancel_the_retry(tool_home, pushes, monkeypatch):
+    clock = Clock()
+    store = PresentStore(tool_home, clock=clock)
+    monkeypatch.setattr(tool, "_store", lambda: store)
+    _exchange(store)
+    original = _call({**CONFIRM, "ttl_minutes": 1})
+    other = _call({**CONFIRM, "ttl_minutes": 1})
+    assert original["id"] != other["id"]
+    assert store.cancel(other["id"])["status"] == "cancelled"
+    clock.now += 60
+    [shown] = _exchange(store)["prompts"]
+    assert shown["id"] == store.get(original["id"])["replacement_id"]
+    assert shown["id"] not in (original["id"], other["id"])
+    assert store.get(other["id"])["status"] == "cancelled"
+    assert _exchange(store)["prompts"] == [shown]
+
+
 @pytest.mark.parametrize("outcome", ["declined", "edit", "cancelled", "confirmed"])
 def test_only_expiry_reissues_a_canonical_panel(tmp_path, outcome):
     now = [1000]

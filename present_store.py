@@ -237,9 +237,18 @@ class PresentStore:
             _trim_devices(state)
             for result in results:
                 _take_result(state, installation, device["features"], result, now)
-            _retry_expired(state, now, self.path.parent)
+            # Resolve once per exchange for both retry and delivery. The route
+            # is presentation metadata; never rewrite a panel's issuance session.
+            canonical = ""
+            if any(_is_canonical_prompt(p) and p["status"] in ("waiting", "expired")
+                   for p in state["prompts"]):
+                from .work_tool import _bot_chat_of
+
+                canonical = _session_key(_bot_chat_of(self.path.parent))
+            _retry_expired(state, now, canonical)
             # The newest, within a cap only a hand-edited store can exceed.
             shown = [prompt for prompt in state["prompts"] if prompt["status"] == "waiting"
+                     and (canonical or not _is_canonical_prompt(prompt))
                      and (not prompt.get("maps") or NAVIGATE_FEATURE in device["features"])
                      and (not prompt.get("room") or ROOM_ASK_FEATURE in device["features"])
                      and (not prompt.get("room", {}).get("work") or ROOM_WORK_FEATURE in device["features"])
@@ -249,7 +258,8 @@ class PresentStore:
             # the phone.
             kept = {prompt["id"] for prompt in [prompt for prompt in shown if not _elsewhere(prompt)][-MAX_WAITING:]
                     + [prompt for prompt in shown if _elsewhere(prompt)][-MAX_ROOM_ASKS_SHOWN:]}
-            waiting = [_public(prompt) for prompt in shown if prompt["id"] in kept]
+            waiting = [dict(_public(prompt), session_id=canonical) if _is_canonical_prompt(prompt)
+                       else _public(prompt) for prompt in shown if prompt["id"] in kept]
             # Expired cards leave the file; the rest go only to a phone that
             # shows them.
             state["cards"] = [card for card in state["cards"] if now < card["expires_at"]]
@@ -875,13 +885,17 @@ def _shown(prompt: dict[str, Any]) -> dict[str, Any]:
     return shown
 
 
-def _retry_expired(state: dict[str, Any], now: float, home: Path) -> None:
+def _is_canonical_prompt(prompt: dict[str, Any]) -> bool:
+    return bool(prompt.get("retry_once") or prompt.get("replaces_id"))
+
+
+def _retry_expired(state: dict[str, Any], now: float, session: str) -> None:
     """Retry once in this profile's current Bot Chat, never in a retired segment."""
     prompts = state["prompts"]
     recent = [at for at in state["asked"] if now - at < HOUR_S]
     waiting = sum(p["status"] == "waiting" and not _elsewhere(p) for p in prompts)
     scope = ("title", "preview", "action_label", "spoken_yes")
-    session = None
+
     for original in reversed(prompts[:]):
         if waiting >= MAX_WAITING or len(recent) >= PER_HOUR:
             break
@@ -891,20 +905,14 @@ def _retry_expired(state: dict[str, Any], now: float, home: Path) -> None:
         if not 0 <= now - original["expires_at"] < ttl:
             original.pop("retry_once")
             continue  # don't resurrect stale approvals after a long offline spell
-        if session is None:
-            from .work_tool import _bot_chat_of
-
-            session = _session_key(_bot_chat_of(home))
         if not session:
             continue  # no verified route; leave the retry pending within its window
         original.pop("retry_once")
-        if any(p is not original and p["created_at"] >= original["created_at"]
-               and p["session_id"] in (original["session_id"], session)
-               and all(p[k] == original[k] for k in scope) for p in prompts):
-            continue  # already replaced or answered by a later matching ask
+        if original.get("replacement_id"):
+            continue  # only this exact request's linked successor consumes its retry
         retry = {k: original[k] for k in scope}
         retry.update(id=secrets.token_urlsafe(12), session_id=session, status="waiting", reported=False,
-                     created_at=int(now), expires_at=int(now) + ttl)
+                     created_at=int(now), expires_at=int(now) + ttl, replaces_id=original["id"])
         original["replacement_id"] = retry["id"]
         prompts.append(retry)
         recent.append(now)
@@ -1049,6 +1057,10 @@ def _prompt(raw: Any, now: float) -> dict[str, Any] | None:
     replacement = raw.get("replacement_id")
     if isinstance(replacement, str) and _PROMPT_ID.fullmatch(replacement):
         prompt["replacement_id"] = replacement
+    replaces = raw.get("replaces_id")
+    if (isinstance(replaces, str) and _PROMPT_ID.fullmatch(replaces) and prompt["session_id"]
+            and not (_elsewhere(prompt) or prompt.get("maps"))):
+        prompt["replaces_id"] = replaces
     edit_text = _text(raw.get("edit_text"), MAX_EDIT_TEXT_CHARS)
     if edit_text:
         prompt["edit_text"] = edit_text
