@@ -991,7 +991,13 @@ def _trim_prompts(state: dict[str, Any], now: float) -> None:
     extra = len(prompts) - MAX_PROMPTS
     if extra <= 0:
         return
+    # A live retry still needs its original ID for status and withdrawal.
+    # Retain the exact linked row, even if the original expiry was reported;
+    # once the retry is terminal, both rows return to ordinary history.
+    live_retries = {p["id"]: p["replaces_id"] for p in prompts
+                    if p["status"] == "waiting" and p.get("replaces_id")}
     done = [prompt for prompt in prompts if prompt["status"] != "waiting" and not _retry_reserved(prompt, now)
+            and live_retries.get(prompt.get("replacement_id")) != prompt["id"]
             and not (_elsewhere(prompt) and not prompt["reported"])]
     finished = [prompt["id"] for prompt in sorted(done, key=lambda prompt: not prompt["reported"])][:extra]
     state["prompts"] = [prompt for prompt in prompts if prompt["id"] not in finished]

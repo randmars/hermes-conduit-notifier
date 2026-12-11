@@ -64,6 +64,37 @@ def _confirm(store, **overrides):
     return store.confirm(fields.pop("title"), fields.pop("preview"), fields.pop("action_label"), **fields)
 
 
+@pytest.mark.parametrize("check", ["status", "cancel"])
+def test_original_id_addresses_live_retry_after_history_rotation(tmp_path, store, clock, check):
+    _exchange(store)
+    original = _confirm(store, ttl_minutes=24 * 60)
+    clock.now = original["expires_at"]
+    retry, = _exchange(store)["prompts"]
+    assert store.status(original["id"])[0]["replacement_id"] == retry["id"]
+
+    # At normal limits, cycle enough unrelated finished prompts to evict
+    # reported history. Keep a same-preview live neighbor as an ID control.
+    for _ in range(3):
+        for _ in range(store_module.PER_HOUR):
+            other = _confirm(store)
+            assert store.cancel(other["id"])["status"] == "cancelled"
+        clock.now += store_module.HOUR_S
+    neighbor = _confirm(store)
+    reopened = PresentStore(tmp_path, clock=clock)
+    assert {p["id"] for p in _exchange(reopened)["prompts"]} == {retry["id"], neighbor["id"]}
+    assert len(json.loads(reopened.path.read_text())["prompts"]) <= store_module.MAX_PROMPTS
+
+    if check == "status":
+        root, = reopened.status(original["id"])
+        assert root["status"] == "expired" and root["replacement_id"] == retry["id"]
+    else:
+        withdrawn = reopened.cancel(original["id"])
+        assert withdrawn and withdrawn["id"] == retry["id"] and withdrawn["status"] == "cancelled"
+        prompts = _exchange(reopened, results=[{"id": retry["id"], "outcome": "confirmed"}])["prompts"]
+        assert [p["id"] for p in prompts] == [neighbor["id"]]
+        assert reopened.get(retry["id"])["status"] == "cancelled"
+
+
 class Clock:
     def __init__(self):
         self.now = 1_000_000.0
