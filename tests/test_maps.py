@@ -755,7 +755,7 @@ def test_the_phone_reports_navigate_opened_by_itself(home):
     present.exchange({"installation_id": "phone-installation-1", "features": ["maps-navigate"],
                       "results": [{"id": other["id"], "outcome": "declined", "via": "auto"}]})
     assert present.status(other["id"])[0]["status"] == "waiting", "auto is only ever a yes"
-    plain = present.confirm("Send to Mei?", "Hi", "Send")
+    plain = present.confirm("Send to Mei?", "Hi", "Send", session_id="bot-chat", retry_once=True)
     present.exchange({"installation_id": "phone-installation-1",
                       "results": [{"id": plain["id"], "outcome": "confirmed", "via": "auto"}]})
     assert present.status(plain["id"])[0]["status"] == "waiting", "auto answers only a Go prompt"
@@ -779,5 +779,6 @@ def test_a_malformed_maps_target_is_refused_and_dropped_from_disk(home):
     state["prompts"][0]["maps"] = {"to": 7}
     present.path.write_text(json.dumps(state))
     waiting = present.exchange({"installation_id": "phone-installation-1"})["prompts"]
-    assert waiting[0]["id"] == prompt["id"] and "maps" not in waiting[0]
+    assert waiting == [], "a malformed Maps action must not become a plain confirmation"
+    assert present.get(prompt["id"])["status"] == "cancelled"
     assert present.has_feature("maps-navigate") is False, "the exchange without features replaced the old one"

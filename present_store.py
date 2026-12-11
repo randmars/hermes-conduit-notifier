@@ -235,6 +235,13 @@ class PresentStore:
                 device["seen_at"] = known["seen_at"]
             state["devices"][installation] = device
             _trim_devices(state)
+            # A pre-upgrade plain confirmation has no verified issuance
+            # route. Retire it before accepting any cached answer; never turn
+            # it into a new request. Maps and delegated asks have other routes.
+            for prompt in state["prompts"]:
+                if (prompt["status"] == "waiting" and not _is_canonical_prompt(prompt)
+                        and not (prompt.get("maps") or _elsewhere(prompt))):
+                    prompt.update(status="cancelled", finished_at=int(now))
             for result in results:
                 _take_result(state, installation, device["features"], result, now)
             # Resolve once per exchange for both retry and delivery. The route
@@ -341,6 +348,8 @@ class PresentStore:
                 or not 1 <= ttl_minutes <= MAX_TTL_MINUTES:
             raise PresentError("invalid", f"ttl_minutes is 1 to {MAX_TTL_MINUTES}.")
         session = _session_key(session_id)
+        if retry_once and not session:
+            raise PresentError("needs_visible_chat", "An approval needs a valid Bot Chat session.")
         navigate = None
         if maps is not None:
             navigate = _maps(maps)
@@ -396,8 +405,9 @@ class PresentStore:
                     raise PresentError("rate_limited", "Too many confirm prompts this hour. Ask the user in chat "
                                                        "instead.")
             # A room's asks have their own caps, so they never crowd out the owner's own prompts.
-            if room is None and link is None and pc is None and sum(prompt["status"] == "waiting" and not _elsewhere(prompt)
-                                                     for prompt in state["prompts"]) >= MAX_WAITING:
+            if room is None and link is None and pc is None and sum(
+                    not _elsewhere(p) and (p["status"] == "waiting" or _retry_reserved(p, now))
+                    for p in state["prompts"]) >= MAX_WAITING:
                 raise PresentError("too_many", "Too many prompts are still waiting. Cancel ones you no longer need.")
             created = int(now)
             prompt = {
@@ -417,7 +427,7 @@ class PresentStore:
             if pc is not None:
                 prompt["pc"] = pc
             state["prompts"].append(prompt)
-            _trim_prompts(state)
+            _trim_prompts(state, now)
             if room is not None:
                 state["room_asked"][room["id"]] = (recent + [now])[-ROOM_ASKS_PER_HOUR:]
             elif link is None and pc is None:
@@ -889,36 +899,37 @@ def _is_canonical_prompt(prompt: dict[str, Any]) -> bool:
     return bool(prompt.get("retry_once") or prompt.get("replaces_id"))
 
 
+def _retry_reserved(prompt: dict[str, Any], now: float) -> bool:
+    return (prompt["status"] == "expired" and prompt.get("retry_once") is True
+            and not prompt.get("replacement_id")
+            and 0 <= now - prompt["expires_at"] < prompt["expires_at"] - prompt["created_at"])
+
+
 def _retry_expired(state: dict[str, Any], now: float, session: str) -> None:
     """Retry once in this profile's current Bot Chat, never in a retired segment."""
     prompts = state["prompts"]
-    recent = [at for at in state["asked"] if now - at < HOUR_S]
     waiting = sum(p["status"] == "waiting" and not _elsewhere(p) for p in prompts)
     scope = ("title", "preview", "action_label", "spoken_yes")
 
     for original in reversed(prompts[:]):
-        if waiting >= MAX_WAITING or len(recent) >= PER_HOUR:
-            break
         if original["status"] != "expired" or not original.get("retry_once"):
             continue
-        ttl = original["expires_at"] - original["created_at"]
-        if not 0 <= now - original["expires_at"] < ttl:
+        if not _retry_reserved(original, now):
             original.pop("retry_once")
-            continue  # don't resurrect stale approvals after a long offline spell
-        if not session:
-            continue  # no verified route; leave the retry pending within its window
+            continue  # already retried, or too stale to re-raise
+        if not session or waiting >= MAX_WAITING:
+            continue  # no verified route or pre-upgrade over-cap state
+        # Swap the accepted request's reserved slot, not a new admission.
+        # New requests remain hourly-limited; each can spend this slot once.
         original.pop("retry_once")
-        if original.get("replacement_id"):
-            continue  # only this exact request's linked successor consumes its retry
+        ttl = original["expires_at"] - original["created_at"]
         retry = {k: original[k] for k in scope}
         retry.update(id=secrets.token_urlsafe(12), session_id=session, status="waiting", reported=False,
                      created_at=int(now), expires_at=int(now) + ttl, replaces_id=original["id"])
         original["replacement_id"] = retry["id"]
         prompts.append(retry)
-        recent.append(now)
         waiting += 1
-    state["asked"] = recent
-    _trim_prompts(state)
+    _trim_prompts(state, now)
 
 
 def _take_result(state: dict[str, Any], installation: str, features: list[str], result: Any, now: float) -> None:
@@ -972,7 +983,7 @@ def _trim_devices(state: dict[str, Any]) -> None:
         del devices[installation]
 
 
-def _trim_prompts(state: dict[str, Any]) -> None:
+def _trim_prompts(state: dict[str, Any], now: float) -> None:
     """Keeps the newest prompts; finished ones go first, those already reported before the rest, never a waiting
     one or a room's answer its agent hasn't heard (it lasts its week, as one of the newest unheard: _trim_unheard)."""
     _trim_unheard(state)
@@ -980,7 +991,7 @@ def _trim_prompts(state: dict[str, Any]) -> None:
     extra = len(prompts) - MAX_PROMPTS
     if extra <= 0:
         return
-    done = [prompt for prompt in prompts if prompt["status"] != "waiting"
+    done = [prompt for prompt in prompts if prompt["status"] != "waiting" and not _retry_reserved(prompt, now)
             and not (_elsewhere(prompt) and not prompt["reported"])]
     finished = [prompt["id"] for prompt in sorted(done, key=lambda prompt: not prompt["reported"])][:extra]
     state["prompts"] = [prompt for prompt in prompts if prompt["id"] not in finished]
@@ -1104,7 +1115,7 @@ def _normalized(raw: Any, now: float) -> dict[str, Any]:
         if prompt is not None and prompt["id"] not in seen_ids:
             seen_ids.add(prompt["id"])
             state["prompts"].append(prompt)
-    _trim_prompts(state)
+    _trim_prompts(state, now)
     asked = raw.get("asked")
     if isinstance(asked, list):
         state["asked"] = [at for at in asked if isinstance(at, (int, float)) and not isinstance(at, bool)

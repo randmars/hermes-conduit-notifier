@@ -114,23 +114,24 @@ def test_the_call_store_refuses_a_key_it_cannot_carry(tmp_path):
 
 
 @pytest.mark.parametrize("key", GATEWAY_KEYS, ids=GATEWAY_KEY_NAMES)
-def test_a_confirmation_and_a_card_keep_the_session_key_whole(tmp_path, key):
+def test_a_confirmation_keeps_the_issuance_session_key_whole(tmp_path, key):
     store = present_store.PresentStore(tmp_path, clock=Clock())
     store.exchange({"installation_id": "phone-installation-1", "device": "iPhone", "app_version": "2.0", "results": []})
-    store.confirm("Send to Mei?", "Running late", "Send", spoken_yes=["send it"], session_id=key)
-    [shown] = store.exchange({"installation_id": "phone-installation-1", "device": "iPhone", "app_version": "2.0",
-                              "results": []})["prompts"]
-    assert shown["session_id"] == key
+    store.confirm("Send to Mei?", "Running late", "Send", spoken_yes=["send it"], session_id=key, retry_once=True)
+    [kept] = store._load()["prompts"]
+    assert kept["session_id"] == key
 
 
-def test_a_confirmation_drops_a_session_key_it_cannot_carry(tmp_path):
+def test_a_confirmation_refuses_a_session_key_it_cannot_carry(tmp_path):
     store = present_store.PresentStore(tmp_path, clock=Clock())
     store.exchange({"installation_id": "phone-installation-1", "device": "iPhone", "app_version": "2.0", "results": []})
     for key in NOT_KEYS:
-        store.confirm("Send to Mei?", "Running late", "Send", spoken_yes=["send it"], session_id=key)
+        with pytest.raises(present_store.PresentError, match="valid Bot Chat session"):
+            store.confirm("Send to Mei?", "Running late", "Send", spoken_yes=["send it"], session_id=key,
+                          retry_once=True)
     prompts = store.exchange({"installation_id": "phone-installation-1", "device": "iPhone", "app_version": "2.0",
                               "results": []})["prompts"]
-    assert prompts and all(prompt["session_id"] == "" for prompt in prompts)
+    assert prompts == []
 
 
 @pytest.mark.parametrize("key", GATEWAY_KEYS, ids=GATEWAY_KEY_NAMES)
