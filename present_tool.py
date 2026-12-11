@@ -24,7 +24,7 @@ from .events import push_event
 from .present_store import (DEFAULT_TTL_MINUTES, MAX_ACTION_LABEL_CHARS, MAX_PREVIEW_CHARS, MAX_SPOKEN_YES,
                             MAX_SPOKEN_YES_CHARS, MAX_TITLE_CHARS, MAX_TTL_MINUTES, PresentError, PresentStore,
                             first_line)
-from .present_store import _text as clean_text
+from .present_store import _session_key, _text as clean_text
 
 logger = logging.getLogger("hermes.plugins.conduit_push")
 
@@ -155,15 +155,13 @@ def _handle(args: dict[str, Any], session_id: Any, is_child: Callable[[Any], boo
         from . import work_tool
 
         home = get_hermes_home()
-        canonical = work_tool._bot_chat_of(home)
+        canonical = _session_key(work_tool._bot_chat_of(home))
         _, work, unknown = work_tool._lookup(session, home)
-        if (not session or work is not None or unknown or work_tool._in_fork()
-                or (canonical and profile == "default" and session != canonical)):
+        if not canonical or session != canonical or work is not None or unknown or work_tool._in_fork():
             return {"ok": False, "error": "needs_visible_chat",
                     "note": "No approval was shown. Return the exact preview to the user's live Bot Chat. "
                             "Do not raise it from a background session or substitute a preference question."}
-        return _confirm(store, args, session, profile, sleep, monotonic,
-                        canonical=bool(canonical and session == canonical))
+        return _confirm(store, args, session, profile, sleep, monotonic)
     if action == "status":
         prompt_id = args.get("id")
         if prompt_id not in (None, "") and not isinstance(prompt_id, str):
@@ -187,8 +185,7 @@ def _handle(args: dict[str, Any], session_id: Any, is_child: Callable[[Any], boo
 
 
 def _confirm(store: PresentStore, args: dict[str, Any], session: str, profile: str,
-             sleep: Callable[[float], None], monotonic: Callable[[], float], *,
-             canonical: bool = False) -> dict[str, Any]:
+             sleep: Callable[[float], None], monotonic: Callable[[], float]) -> dict[str, Any]:
     wait = args.get("wait_seconds", 0)
     if wait is None:
         wait = 0
@@ -197,7 +194,7 @@ def _confirm(store: PresentStore, args: dict[str, Any], session: str, profile: s
     try:
         prompt = store.confirm(args.get("title"), args.get("preview"), args.get("action_label"),
                                spoken_yes=args.get("spoken_yes"), session_id=session,
-                               ttl_minutes=args.get("ttl_minutes"), retry_once=canonical)
+                               ttl_minutes=args.get("ttl_minutes"), retry_once=True)
     except PresentError as error:
         return {"ok": False, "error": error.code, "note": str(error)}
     # Answers the agent hasn't seen yet ride along, taken only once this

@@ -315,6 +315,11 @@ def test_the_wake_body_is_the_first_non_empty_preview_line():
 
 @pytest.fixture()
 def tool_home(tmp_path, monkeypatch):
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / "state.db") as state:
+        state.execute("create table sessions (id text, title text, hidden integer)")
+        state.execute("insert into sessions values ('s1', 'Bot Chat', 1)")
     monkeypatch.setattr(tool, "get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr(tool.client, "load_state", lambda: {"credential": "c"})
     return tmp_path
@@ -387,8 +392,7 @@ def test_unanswered_canonical_panel_reappears_in_same_chat_only_once(tool_home, 
     import sqlite3
 
     with sqlite3.connect(tool_home / "state.db") as state:
-        state.execute("create table sessions (id text, title text, hidden integer)")
-        state.execute("insert into sessions values ('cos', 'Bot Chat', 1)")
+        state.execute("update sessions set id = 'cos'")
     now = [1000]
     store = PresentStore(tool_home, clock=lambda: now[0])
     monkeypatch.setattr(tool, "_store", lambda: store)
@@ -409,6 +413,55 @@ def test_unanswered_canonical_panel_reappears_in_same_chat_only_once(tool_home, 
     assert _exchange(store)["prompts"] == []
 
 
+@pytest.mark.parametrize("route", ["missing", "unreadable"])
+@pytest.mark.parametrize("profile", ["default", "work"])
+def test_panel_requires_verified_bot_chat(tool_home, pushes, route, profile):
+    if route == "unreadable":
+        (tool_home / "state.db").write_text("not a SQLite database")
+    else:
+        import sqlite3
+
+        with sqlite3.connect(tool_home / "state.db") as state:
+            state.execute("update sessions set title = NULL")
+    store = PresentStore(tool_home)
+    _exchange(store)
+    assert _call(CONFIRM, profile=profile, session_id="unregistered-background").get("error") == "needs_visible_chat"
+    assert _exchange(store)["prompts"] == []
+    assert pushes == []
+
+
+def test_expiry_defers_until_bot_chat_rotates_then_retries_once(tool_home, pushes, monkeypatch):
+    import sqlite3
+
+    path = tool_home / "state.db"
+    with sqlite3.connect(path) as state:
+        state.execute("update sessions set id = 'old'")
+    clock = Clock()
+    store = PresentStore(tool_home, clock=clock)
+    monkeypatch.setattr(tool, "_store", lambda: store)
+    _exchange(store)
+    original = _call({**CONFIRM, "ttl_minutes": 1}, session_id="old")
+    [shown] = _exchange(store)["prompts"]
+    assert shown["id"] == original["id"] and shown["session_id"] == "old"
+    with sqlite3.connect(path) as state:
+        state.execute("update sessions set title = NULL where id = 'old'")
+    clock.now += 60
+    old_answer = {"id": original["id"], "outcome": "confirmed"}
+    assert _exchange(store, results=[old_answer])["prompts"] == []
+    assert store.get(original["id"])["status"] == "expired"
+    with sqlite3.connect(path) as state:
+        state.execute("insert into sessions values ('new', 'Bot Chat', 1)")
+    clock.now += 1
+    [retry] = _exchange(store, results=[old_answer])["prompts"]
+    assert retry["session_id"] == "new" and retry["id"] != original["id"]
+    for key in ("title", "preview", "action_label", "spoken_yes"):
+        assert retry[key] == shown[key]
+    assert store.get(original["id"])["replacement_id"] == retry["id"]
+    assert _exchange(store)["prompts"] == [retry]
+    clock.now += 60
+    assert _exchange(store)["prompts"] == []
+
+
 @pytest.mark.parametrize("outcome", ["declined", "edit", "cancelled", "confirmed"])
 def test_only_expiry_reissues_a_canonical_panel(tmp_path, outcome):
     now = [1000]
@@ -425,9 +478,9 @@ def test_only_expiry_reissues_a_canonical_panel(tmp_path, outcome):
 
 
 @pytest.mark.parametrize("retried", [False, True])
-def test_withdrawing_expired_original_stops_its_retry(tmp_path, retried):
+def test_withdrawing_expired_original_stops_its_retry(tool_home, retried):
     now = [1000]
-    store = PresentStore(tmp_path, clock=lambda: now[0])
+    store = PresentStore(tool_home, clock=lambda: now[0])
     _exchange(store)
     original = _confirm(store, ttl_minutes=1, retry_once=True)
     now[0] += 60

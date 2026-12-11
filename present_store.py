@@ -237,7 +237,7 @@ class PresentStore:
             _trim_devices(state)
             for result in results:
                 _take_result(state, installation, device["features"], result, now)
-            _retry_expired(state, now)
+            _retry_expired(state, now, self.path.parent)
             # The newest, within a cap only a hand-edited store can exceed.
             shown = [prompt for prompt in state["prompts"] if prompt["status"] == "waiting"
                      and (not prompt.get("maps") or NAVIGATE_FEATURE in device["features"])
@@ -875,26 +875,35 @@ def _shown(prompt: dict[str, Any]) -> dict[str, Any]:
     return shown
 
 
-def _retry_expired(state: dict[str, Any], now: float) -> None:
-    """The next device exchange can show a fresh copy once, never renew the old ID."""
+def _retry_expired(state: dict[str, Any], now: float, home: Path) -> None:
+    """Retry once in this profile's current Bot Chat, never in a retired segment."""
     prompts = state["prompts"]
     recent = [at for at in state["asked"] if now - at < HOUR_S]
     waiting = sum(p["status"] == "waiting" and not _elsewhere(p) for p in prompts)
-    scope = ("session_id", "title", "preview", "action_label", "spoken_yes")
+    scope = ("title", "preview", "action_label", "spoken_yes")
+    session = None
     for original in reversed(prompts[:]):
         if waiting >= MAX_WAITING or len(recent) >= PER_HOUR:
             break
         if original["status"] != "expired" or not original.get("retry_once"):
             continue
-        original.pop("retry_once")
         ttl = original["expires_at"] - original["created_at"]
         if not 0 <= now - original["expires_at"] < ttl:
+            original.pop("retry_once")
             continue  # don't resurrect stale approvals after a long offline spell
+        if session is None:
+            from .work_tool import _bot_chat_of
+
+            session = _session_key(_bot_chat_of(home))
+        if not session:
+            continue  # no verified route; leave the retry pending within its window
+        original.pop("retry_once")
         if any(p is not original and p["created_at"] >= original["created_at"]
+               and p["session_id"] in (original["session_id"], session)
                and all(p[k] == original[k] for k in scope) for p in prompts):
             continue  # already replaced or answered by a later matching ask
         retry = {k: original[k] for k in scope}
-        retry.update(id=secrets.token_urlsafe(12), status="waiting", reported=False,
+        retry.update(id=secrets.token_urlsafe(12), session_id=session, status="waiting", reported=False,
                      created_at=int(now), expires_at=int(now) + ttl)
         original["replacement_id"] = retry["id"]
         prompts.append(retry)
