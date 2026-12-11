@@ -2709,3 +2709,11 @@ def test_a_speak_sockets_item_too_deep_to_parse_notes_no_words_and_goes_on():
             "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Read  this"}]}}
     assert asyncio.run(call.intercept(json.dumps(item))) is False
     assert list(call.to_read) == ["Read this"]
+
+
+def test_status_reports_the_server_default(client, hermes):
+    assert client.get(f"{BASE}/local-live/status").json()["default"] is False
+    hermes.config["voice"]["local_live"] = {"default": "true"}
+    assert client.get(f"{BASE}/local-live/status").json()["default"] is False
+    hermes.config["voice"]["local_live"] = {"default": True}
+    assert client.get(f"{BASE}/local-live/status").json()["default"] is True

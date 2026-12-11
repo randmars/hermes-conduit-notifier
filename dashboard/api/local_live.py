@@ -739,6 +739,8 @@ def local_live_status(
         "model_name": LOCAL_LIVE_MODEL_ID,
         "api_key": local_live_key(profile) if auth_ready else None,
         "speech_server": server,
+        # voice.local_live.default: true: a client with no choice of its own starts in Local Live.
+        "default": local_live_agent.local_live_default(),
         # Agent mode's fast model; without one, Hermes answers each turn.
         "front_model": local_live_agent.local_live_front_model_status(),
         "in_call": (_local_live_active_call(profile or "") is not None) if in_call is None else in_call,

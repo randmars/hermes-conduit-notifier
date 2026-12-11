@@ -93,6 +93,17 @@ def _local_live_front_model_settings() -> Dict[str, Any]:
     return front if isinstance(front, dict) else {}
 
 
+def local_live_default() -> bool:
+    """``voice.local_live.default`` (profile-scoped); only a real ``true`` turns it on."""
+    try:
+        from hermes_cli.config import load_config
+        voice = load_config().get("voice")
+    except Exception:
+        return False
+    local = voice.get("local_live") if isinstance(voice, dict) else None
+    return isinstance(local, dict) and local.get("default") is True
+
+
 def local_live_front_model_url(raw: Any) -> str:
     """The configured base URL as its chat-completions address.
 
