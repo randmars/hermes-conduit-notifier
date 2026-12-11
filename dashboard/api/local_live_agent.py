@@ -94,14 +94,26 @@ def _local_live_front_model_settings() -> Dict[str, Any]:
 
 
 def local_live_default() -> bool:
-    """``voice.local_live.default`` (profile-scoped); only a real ``true`` turns it on."""
-    try:
+    """Read the effective profile override, then inherit the host's default."""
+    from . import core
+
+    def setting():
         from hermes_cli.config import load_config
         voice = load_config().get("voice")
+        local = voice.get("local_live") if isinstance(voice, dict) else None
+        return local["default"] is True if isinstance(local, dict) and "default" in local else None
+
+    try:
+        configured = setting()
+        if configured is not None:
+            return configured
+        # Use Hermes' named scope, not a process-wide HERMES_HOME change.
+        # Only this non-secret preference is inherited; keys and speech
+        # settings continue to come exclusively from the requested profile.
+        with core._profile_scope("default"):
+            return setting() is True
     except Exception:
         return False
-    local = voice.get("local_live") if isinstance(voice, dict) else None
-    return isinstance(local, dict) and local.get("default") is True
 
 
 def local_live_front_model_url(raw: Any) -> str:

@@ -1184,11 +1184,17 @@ fixed line, so the server's warmup request succeeds.
 
 | Method | Path | Returns |
 |--------|------|---------|
-| GET | `/api/plugins/conduit_push/local-live/status` | `{ok, available, reason, model_path, model_name, api_key, speech_server, in_call, last_request_at, answers_alone}` |
+| GET | `/api/plugins/conduit_push/local-live/status` | `{ok, available, reason, model_path, model_name, api_key, speech_server, default, in_call, last_request_at, answers_alone}` |
 | POST | `/api/plugins/conduit_push/local-live/key` | `{ok, api_key}`: a new key |
 | WebSocket | `/api/plugins/conduit_push/local-live/socket` | the speech server relay, plus turn frames |
 | POST | `/api/plugins/conduit_push/local-live/v1/chat/completions` | OpenAI chat completions (streaming or not), key auth |
 | GET | `/api/plugins/conduit_push/local-live/v1/models` | `{object: "list", data: [{id: "conduit"}]}`, key auth |
+
+Set `voice.local_live.default: true` in the default Hermes profile's
+`config.yaml` to recommend Local Live to clients that have no saved mode.
+Other profiles inherit it unless they set their own `voice.local_live.default`.
+This does not enable or configure the speech server, or override a saved
+choice in a supported client. Older clients ignore the `default` field.
 
 Turn frames on the socket, beside the relayed realtime events:
 

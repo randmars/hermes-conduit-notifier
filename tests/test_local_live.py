@@ -54,7 +54,8 @@ def hermes(monkeypatch, tmp_path):
     constants = types.ModuleType("hermes_constants")
     constants.get_hermes_home = home
     config = types.ModuleType("hermes_cli.config")
-    config.load_config = lambda: state.config
+    state.profile_configs = {}
+    config.load_config = lambda: state.profile_configs.get(state.profile, state.config)
     config.get_env_value = lambda key: None
     profiles = types.ModuleType("hermes_cli.web_server_profiles")
     profiles._config_profile_scope = scope
@@ -2716,4 +2717,11 @@ def test_status_reports_the_server_default(client, hermes):
     hermes.config["voice"]["local_live"] = {"default": "true"}
     assert client.get(f"{BASE}/local-live/status").json()["default"] is False
     hermes.config["voice"]["local_live"] = {"default": True}
+    assert client.get(f"{BASE}/local-live/status").json()["default"] is True
+
+    hermes.profile_configs["bot"] = {"voice": {}}
+    bot = f"{BASE}/local-live/status?profile=bot"
+    assert client.get(bot).json()["default"] is True
+    hermes.profile_configs["bot"]["voice"]["local_live"] = {"default": False}
+    assert client.get(bot).json()["default"] is False
     assert client.get(f"{BASE}/local-live/status").json()["default"] is True
