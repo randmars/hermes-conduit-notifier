@@ -2464,7 +2464,7 @@ def test_the_coordinator_draws_its_own_cards(on, home, hermes):
         rules = work.digest(BOT_CHAT)
         assert work.SHOW_RULE in rules and rules.index("conduit_show") < rules.index("If the work tools aren't listed")
     work.app_set_settings(home, {"policy": "strict"})
-    assert work.tool_block(BOT_CHAT, "conduit_present", {})["action"] == "block"  # only drawing, nothing more
+    assert work.tool_block(BOT_CHAT, "conduit_present", {"action": "confirm"}) is None
 
 
 def test_a_bridged_call_is_checked_by_what_it_calls(on, hermes):

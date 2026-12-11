@@ -47,7 +47,8 @@ SCHEMA: dict[str, Any] = {
         "live call (\"send it\"): give spoken_yes phrases that fit. Set wait_seconds to wait for the answer "
         "(up to 120); otherwise check later with status. Only \"confirmed\" means go ahead, and only with what "
         "the preview showed. \"declined\" means don't. \"waiting\" or \"expired\" is never a yes: don't act, and "
-        "ask again or ask in chat if it still matters. On \"edit\" the user will send the corrected request "
+        "check replacement_id before asking again. Present from the user's visible chat, not a workstream. "
+        "On \"edit\" the user will send the corrected request "
         "themselves as a new message: don't act on the original and don't ask again, wait for it. cancel takes "
         "back a prompt you no longer need."
     ),
@@ -151,7 +152,18 @@ def _handle(args: dict[str, Any], session_id: Any, is_child: Callable[[Any], boo
     action = args.get("action")
     store = _store()
     if action == "confirm":
-        return _confirm(store, args, session, profile, sleep, monotonic)
+        from . import work_tool
+
+        home = get_hermes_home()
+        canonical = work_tool._bot_chat_of(home)
+        _, work, unknown = work_tool._lookup(session, home)
+        if (not session or work is not None or unknown or work_tool._in_fork()
+                or (canonical and profile == "default" and session != canonical)):
+            return {"ok": False, "error": "needs_visible_chat",
+                    "note": "No approval was shown. Return the exact preview to the user's live Bot Chat. "
+                            "Do not raise it from a background session or substitute a preference question."}
+        return _confirm(store, args, session, profile, sleep, monotonic,
+                        canonical=bool(canonical and session == canonical))
     if action == "status":
         prompt_id = args.get("id")
         if prompt_id not in (None, "") and not isinstance(prompt_id, str):
@@ -175,7 +187,8 @@ def _handle(args: dict[str, Any], session_id: Any, is_child: Callable[[Any], boo
 
 
 def _confirm(store: PresentStore, args: dict[str, Any], session: str, profile: str,
-             sleep: Callable[[float], None], monotonic: Callable[[], float]) -> dict[str, Any]:
+             sleep: Callable[[float], None], monotonic: Callable[[], float], *,
+             canonical: bool = False) -> dict[str, Any]:
     wait = args.get("wait_seconds", 0)
     if wait is None:
         wait = 0
@@ -184,7 +197,7 @@ def _confirm(store: PresentStore, args: dict[str, Any], session: str, profile: s
     try:
         prompt = store.confirm(args.get("title"), args.get("preview"), args.get("action_label"),
                                spoken_yes=args.get("spoken_yes"), session_id=session,
-                               ttl_minutes=args.get("ttl_minutes"))
+                               ttl_minutes=args.get("ttl_minutes"), retry_once=canonical)
     except PresentError as error:
         return {"ok": False, "error": error.code, "note": str(error)}
     # Answers the agent hasn't seen yet ride along, taken only once this

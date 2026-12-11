@@ -371,6 +371,72 @@ def test_a_push_failure_never_fails_the_tool(tool_home, monkeypatch):
     assert _call(CONFIRM)["status"] == "waiting"
 
 
+def test_background_workstream_cannot_create_an_approval_panel(tool_home, pushes, monkeypatch):
+    from conduit_push import work_tool
+
+    monkeypatch.setattr(work_tool, "_lookup", lambda session, home: (home, object(), False))
+    store = PresentStore(tool_home)
+    _exchange(store)
+    answer = _call(CONFIRM, session_id="background-workstream")
+    assert answer.get("error") == "needs_visible_chat"
+    assert _exchange(store)["prompts"] == []
+    assert pushes == []
+
+
+def test_unanswered_canonical_panel_reappears_in_same_chat_only_once(tool_home, pushes, monkeypatch):
+    import sqlite3
+
+    with sqlite3.connect(tool_home / "state.db") as state:
+        state.execute("create table sessions (id text, title text, hidden integer)")
+        state.execute("insert into sessions values ('cos', 'Bot Chat', 1)")
+    now = [1000]
+    store = PresentStore(tool_home, clock=lambda: now[0])
+    monkeypatch.setattr(tool, "_store", lambda: store)
+    _exchange(store)
+    first = _call({**CONFIRM, "ttl_minutes": 1}, session_id="cos")
+    assert first["status"] == "waiting"
+    assert _call({**CONFIRM, "session_id": "cos"}, session_id="other")["error"] == "needs_visible_chat"
+    [shown] = _exchange(store)["prompts"]
+    assert shown["session_id"] == "cos"
+    now[0] += 60
+    [retry] = _exchange(store, results=[{"id": first["id"], "outcome": "confirmed"}])["prompts"]
+    assert retry["id"] != first["id"]
+    assert {key: retry[key] for key in ("session_id", "title", "preview", "action_label")} == {
+        key: shown[key] for key in ("session_id", "title", "preview", "action_label")}
+    assert store.get(first["id"])["status"] == "expired"
+    assert _exchange(store)["prompts"] == [retry]
+    now[0] += 60
+    assert _exchange(store)["prompts"] == []
+
+
+@pytest.mark.parametrize("outcome", ["declined", "edit", "cancelled", "confirmed"])
+def test_only_expiry_reissues_a_canonical_panel(tmp_path, outcome):
+    now = [1000]
+    store = PresentStore(tmp_path, clock=lambda: now[0])
+    _exchange(store)
+    original = _confirm(store, ttl_minutes=1, retry_once=True)
+    if outcome == "cancelled":
+        store.cancel(original["id"])
+    else:
+        _exchange(store, results=[{"id": original["id"], "outcome": outcome}])
+    now[0] += 60
+    assert _exchange(store)["prompts"] == []
+    assert store.get(original["id"])["status"] == outcome
+
+
+@pytest.mark.parametrize("retried", [False, True])
+def test_withdrawing_expired_original_stops_its_retry(tmp_path, retried):
+    now = [1000]
+    store = PresentStore(tmp_path, clock=lambda: now[0])
+    _exchange(store)
+    original = _confirm(store, ttl_minutes=1, retry_once=True)
+    now[0] += 60
+    if retried:
+        assert len(_exchange(store)["prompts"]) == 1
+    store.cancel(original["id"])
+    assert _exchange(store)["prompts"] == []
+
+
 def test_confirm_refuses_bad_input_without_waking_the_phone(tool_home, pushes):
     _exchange(PresentStore(tool_home))
     assert _call({**CONFIRM, "title": "x" * 81})["error"] == "too_long"

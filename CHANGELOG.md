@@ -13,6 +13,12 @@ checks it). The format is fixed, because Conduit reads it:
 - One line per change, starting with `- `. Fixes say what goes wrong without
   the update. Plain words: these show on a phone.
 
+## 0.226.6 (2026-12-11)
+
+### Fixes
+
+- The Chief of Staff shows approvals in its Bot Chat instead of a hidden workstream. An unanswered panel gets one fresh copy on the next device check during its retry window; a late tap on the old panel does not count.
+
 ## 0.226.5 (2026-12-10)
 
 ### New and improved
