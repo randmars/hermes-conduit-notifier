@@ -651,6 +651,24 @@ def test_the_route_records_answers_and_returns_waiting_prompts(route_home):
     assert http.post(f"{BASE}/present/exchange", json=answered).status_code == 200
 
 
+def test_http_exchange_reissues_in_current_bot_chat(route_home):
+    import sqlite3
+
+    store = PresentStore(route_home, clock=lambda: time.time() - 61)
+    _exchange(store)
+    original = _confirm(store, ttl_minutes=1, retry_once=True)
+    with sqlite3.connect(route_home / "state.db") as state:
+        state.execute("create table sessions (id text, title text, hidden integer)")
+        state.execute("insert into sessions values ('current', 'Bot Chat', 1)")
+    response = _http().post(f"{BASE}/present/exchange", json={"installation_id": PHONE, "results": [
+        {"id": original["id"], "outcome": "confirmed"},
+    ]})
+    assert response.status_code == 200
+    [retry] = response.json()["prompts"]
+    assert retry["session_id"] == "current" and retry["id"] != original["id"]
+    assert PresentStore(route_home).get(original["id"])["status"] == "expired"
+
+
 def test_the_route_refuses_a_malformed_exchange(route_home):
     assert _http().post(f"{BASE}/present/exchange", json={"installation_id": "x"}).status_code == 400
     assert _http().post(f"{BASE}/present/exchange", json=[1]).status_code == 400
