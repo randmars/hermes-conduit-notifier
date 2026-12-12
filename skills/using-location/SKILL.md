@@ -66,7 +66,34 @@ two hours ago you were at Home" is fine. Without it, a fix is where they
 were when they last wrote. Say how old it is when it matters, and never
 present a guess as their current location.
 
-When sharing is paused or off, the tool says so: don't guess, ask them.
+When sharing is paused or off, **live position** (`"me"`, `now`, `locate`)
+is unavailable: don't invent where they are right now. That is not the same
+as not knowing Home/Work. Paused sharing does **not** erase a known home or
+mailing address.
+
+## Known Home / Work vs live location (pitfall)
+
+Symptom to avoid: telling the user you don't know their home address, or
+asking them for cross-streets, because Maps said location sharing is paused
+or a saved-place lookup needed the phone.
+
+Order for directions / leave-by from home (or work):
+
+1. Try `conduit_maps` with the saved place name (`"Home"`, `"home"`, `"Work"`)
+   when places are available.
+2. If that fails (paused, phone unreachable, saved place unknown on this
+   profile, or "needs iPhone"): look up the already-known street address in
+   an existing, authorized address record for the user. Do **not** ask again
+   when the address is already recorded and available for this purpose.
+3. Retry `conduit_maps` `directions` / `travel_times` with that plain street
+   address as `from` or `to` (host Apple Maps can resolve text addresses
+   without live sharing).
+4. Only if no authorized record has an address, ask once — or offer turning
+   sharing on solely for live `"me"`, not as a substitute for a known home.
+
+Keep the full street address out of group chats, Kanban cards, and casual
+logs; use it in the tool call and summarize travel time without pasting the
+address unless the user asked for it.
 
 ## Private places
 
