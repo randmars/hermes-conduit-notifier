@@ -92,6 +92,14 @@ _WAKE_STARTS = "Work update from "
 _ASK_WAKES = "ask_wakes"
 _ASK_WAKES_KEPT = 20
 _ASK_WAKE_AGE_S = 6 * 3600.0
+# The user's answer to a question this Bot Chat asked, given somewhere the
+# plugin sends no update of its own for: their own app (Desk) records it in
+# this store, then has Hermes put a note in the Bot Chat that starts with
+# these words and names the question. The note's words alone prove nothing;
+# the store's record of that answer is what counts (_carries_recorded_answer).
+_ANSWER_NOTE_HEAD = "[From Desk, Rand's own app: "
+_ANSWER_NOTE_ID = re.compile(r"\bNeeds you question (P\d+)\b")
+_ANSWER_NOTE_HEAD_CHARS = 600
 
 ASK_FIRST_START = ("The user asked to be asked first (Edit Bot > Work > Coordination: Ask), and they didn't start "
                    "this turn, so nothing was started. Tell them what you'd start and why, record it with "
@@ -216,6 +224,37 @@ def _carries_ask(store: Optional[work_store.Store], content: str) -> bool:
                for row in rows)
 
 
+def _carries_recorded_answer(store: Optional[work_store.Store], content: str) -> bool:
+    """Whether this saved message is the note that the user answered a
+    question this Bot Chat asked (given in their own app, which wrote it to
+    the store), checked against the store: the question it names is
+    answered there (a yes or a pick, not declined, dismissed or withdrawn),
+    lately, and the note holds that question and that answer whole. So the
+    turn it starts is theirs to have acted on, as a tapped answer's update
+    is, and Coordination: Ask doesn't ask them a second time to start what
+    they just said yes to (2026-12-10: P10, P12 and P13 each asked again
+    for an answer already on record). It answers no other question for
+    them (user_wrote), and changes nothing about a gated action."""
+    head = content.lstrip()
+    if store is None or not head.startswith(_ANSWER_NOTE_HEAD):
+        return False
+    named = _ANSWER_NOTE_ID.search(head[:_ANSWER_NOTE_HEAD_CHARS])
+    if named is None:
+        return False
+    try:
+        asked = store.proposal(named.group(1))
+    except (sqlite3.Error, TypeError, ValueError):
+        return False
+    if asked is None or asked.get("status") not in ("answered", "approved") or asked.get("chat"):
+        return False
+    if not (asked.get("answered_at") or 0) >= time.time() - _ASK_WAKE_AGE_S:
+        return False
+    said = " ".join(head.split())
+    question = " ".join(str(asked.get("text") or "").split())
+    answer = " ".join(str(asked.get("answer") or "").split())
+    return bool(question) and f"«{question}»" in said and (not answer or f"«{answer}»" in said)
+
+
 @bounded_read
 def _turn_prompts(home: Path, session_id: Any) -> Optional[list[tuple[str, Any]]]:
     """The prompts of the turn under way in this chat, each with its
@@ -278,13 +317,16 @@ def self_started(home: Path, session_id: Any, store: Optional[work_store.Store] 
     """Whether the Bot Chat's turn under way was started by the plugin (a
     work update: hidden, or stored without its mark), not by the user. A
     message of the user's own in the turn, typed first or sent into it,
-    makes it theirs, and an update that carries another bot's ask is that
-    bot's to have answered (``store`` knows which the plugin sent).
+    makes it theirs, an update that carries another bot's ask is that
+    bot's to have answered (``store`` knows which the plugin sent), and a
+    note of the user's own recorded answer to a question asked here is
+    theirs too (``store`` holds the answer).
     Unreadable: the user's, so their own instruction is never refused."""
     prompts = _turn_prompts(home, session_id)
     if not prompts or any(_users_own(prompt) for prompt in prompts):
         return False
-    return not any(_carries_ask(store, content) for content, _ in prompts)
+    return not any(_carries_ask(store, content) or _carries_recorded_answer(store, content)
+                   for content, _ in prompts)
 
 
 def too_long_refusal(value: Any, limit: int = PROPOSAL_CHARS) -> Optional[dict]:
