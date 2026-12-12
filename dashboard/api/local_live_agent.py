@@ -68,7 +68,11 @@ LOCAL_LIVE_FRONT_MAX_LINE_BYTES = 1024 * 1024
 LOCAL_LIVE_FRONT_UNREACHABLE_REPLY = "My quick model isn't answering right now, so this one will take me a little longer."
 LOCAL_LIVE_AGENT_SPEECH_HINT = (
     "\nEverything you write is spoken aloud by a speech server as it streams: plain spoken sentences only, "
-    "no markdown, lists, code, emoji or links. Keep replies short unless the user asks for more.")
+    "no markdown, lists, code, emoji or links. Keep replies short unless the user asks for more. "
+    "You are only the voice front for a chat that does the real work. Never invent, recall, summarize or "
+    "guess facts, status, memory or other chats. If the answer is not already in this conversation, say only "
+    "\"One moment.\" and call the tool that hands the request to the chat. Speak what the chat returns, "
+    "in at most two short sentences, and add nothing of your own.")
 _LOCAL_LIVE_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _local_live_front_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="conduit-local-live-front")
 _local_live_front_opener = urllib.request.build_opener(gemini_qwen_live._NoRedirect)
