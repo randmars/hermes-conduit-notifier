@@ -1,9 +1,10 @@
 """Two checks on a question before it reaches Rand's Needs you list (Stud branch).
 
-``repeat_of``: whether a card's new question makes him repeat himself (his rule of 2026-12-06: any
-number of questions, never the same one twice). A question is a repeat when it offers him an answer
-he already gave on that card, or asks again what he already answered there in other words. A new
-question on the same card is not a repeat, however many the card has asked.
+``repeat_of``: whether a new question makes him repeat himself (his rule of 2026-12-06: any
+number of questions, never the same one twice). History is every answered proposal from any card
+or chat in the last 30 days (not only the same card). A question is a repeat when it offers him an
+answer he already gave, or asks again what he already answered in other words, with the same
+subject/amount differ logic. A new question about different items or amounts is not a repeat.
 
 ``not_his_job``: the check that refuses today, a headless worker's ask that hands him a step a bot can
 do (his "Does it need Rand?" rules of 2026-12-06). Unchanged.
@@ -32,6 +33,10 @@ _REFS = re.compile(r"\bP\d+\b|\bt_[0-9a-f]{6,}\b")
 QUESTION_SHARE = 0.5
 ANSWER_SHARE = 0.7
 ANSWERED = ("answered", "approved", "declined")
+
+# Cross-card history window (G82): answered proposals older than this are ignored.
+REPEAT_DAYS = 30
+REPEAT_WINDOW = REPEAT_DAYS * 86400
 
 
 def words(text: str) -> set[str]:
@@ -168,17 +173,46 @@ def _differ(one: set, other: set) -> bool:
     return bool(one and other and not one & other)
 
 
-def repeat_of(text: str, choices: list, history: list[dict]):
-    """(earlier row, "answer" | "question") when this ask repeats one Rand answered on the same card,
-    else None. ``history`` is that card's earlier questions, any order; only answered ones count.
+def _row_when(row: dict) -> float:
+    """When the answer landed: answered_at, else created_at."""
+    return _when(row.get("answered_at")) or _when(row.get("created_at"))
+
+
+def in_repeat_window(row: dict, now: float | None = None, window: float = REPEAT_WINDOW) -> bool:
+    """True when an answered row is inside the cross-card lookback (default 30 days).
+
+    Timestamps below 1e9 (before 2001-09) are treated as synthetic ordering keys from
+    unit tests, not real wall times, so they stay in-window.
+    """
+    when = _row_when(row)
+    if when <= 0 or when < 1_000_000_000:
+        return True
+    stamp = float(now if now is not None else __import__("time").time())
+    return stamp - when <= window
+
+
+def recent_answered(history: list[dict], now: float | None = None, window: float = REPEAT_WINDOW) -> list[dict]:
+    """Answered rows inside the lookback, newest first. Any card or chat; no same-card filter."""
+    rows = [row for row in history
+            if row.get("status") in ANSWERED and row.get("answer") and in_repeat_window(row, now, window)]
+    return sorted(rows, key=lambda row: _row_when(row), reverse=True)
+
+
+def repeat_of(text: str, choices: list, history: list[dict], now: float | None = None,
+              window: float = REPEAT_WINDOW):
+    """(earlier row, "answer" | "question") when this ask repeats one Rand already answered,
+    else None. ``history`` is answered proposals from any card or chat (callers pass the last
+    30 days across the store); only answered ones inside ``window`` count.
+
+    Standing decisions and prior answers suppress a duplicate ask only. They are never approval
+    or execution authority. Distinct scope (items) or amount is never a repeat.
 
     "Any number of questions, never the same one twice": a question that decides other items than the
     earlier question did, or whose choices decide an item the earlier question, its choices and his answer never named,
     is about something else, so it is not a repeat of that one, however alike the rest reads. A choice about another item, or at an amount his answer did not name, is not his answer."""
     asked = words(text)
     about, from_choices = _decided(text, choices)
-    rows = sorted((row for row in history if row.get("status") in ANSWERED and row.get("answer")),
-                  key=lambda row: _when(row.get("created_at")), reverse=True)
+    rows = recent_answered(history, now=now, window=window)
     for row in rows:
         before = items(" ".join([str(row.get("text") or ""), " ".join(_as_list(row.get("choices"))), str(row["answer"])]))
         if _differ(about, subject(row.get("text"), row.get("choices"))) or (from_choices and about - before):
@@ -206,7 +240,12 @@ def refusal(row: dict, why: str) -> str:
     """What the worker is told in place of a second ask."""
     back = ("you are offering him an answer he already gave" if why == "answer"
             else "this is the question he already answered, in other words")
-    return (f"Not sent: {back}. Rand answered {row['id']} on this card: «{row.get('answer')}». He will not be "
+    where = "on this card" if row.get("source_id") or row.get("chat") else "earlier"
+    if row.get("source_id"):
+        where = f"on card {row.get('source_id')}"
+    elif row.get("chat"):
+        where = "in an earlier chat"
+    return (f"Not sent: {back}. Rand answered {row['id']} {where}: «{row.get('answer')}». He will not be "
             "asked to say it again. Act on that answer now. If you already did and the obstacle is still there, "
             "his saying it again cannot clear it: do not ask. Try another way you have (mail codes and "
             "verification links through the Google read-only tools or the google bot; a Kanban worker never "

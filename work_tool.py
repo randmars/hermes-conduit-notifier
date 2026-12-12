@@ -993,8 +993,13 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
                 if soft is not None:
                     return soft
             since = time.time() - 30 * 86400
-            history = [row for row in store.proposals_answered(since=since, limit=1000) if row.get("source_id") == task]
-            again = ask_repeat.repeat_of(text, choices, history)
+            # G82: cross-card 30d history via tracked work_propose_repeat_gate
+            try:
+                from work_propose_repeat_gate import check_repeat
+                again = check_repeat(text, choices, store.proposals_answered(since=since, limit=1000))
+            except Exception:
+                history = list(store.proposals_answered(since=since, limit=1000))
+                again = ask_repeat.repeat_of(text, choices, history)
             if again is not None:
                 return {"ok": False, "error": "already_answered", "id": again[0]["id"],
                         "note": ask_repeat.refusal(*again)}
