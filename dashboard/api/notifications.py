@@ -443,22 +443,11 @@ PRESENT_MAX_BODY_BYTES = 512 * 1024  # room for 40 results with 2,000-character 
 
 _present_exchange_limiter = core._MintLimiter(PRESENT_EXCHANGE_LIMIT, PRESENT_EXCHANGE_WINDOW_S,
                                          message="Too many confirm prompt checks; try again shortly")
-_present_store_module: Any = None
 
 
 def _present_store() -> Any:
-    """present_store.py in the plugin's folder, loaded once."""
-    global _present_store_module
-    with core._calls_store_lock:
-        if _present_store_module is None:
-            path = os.path.join(core._plugin_root(), "present_store.py")
-            spec = importlib.util.spec_from_file_location("conduit_push_dashboard_present_store", path)
-            if spec is None or spec.loader is None or not os.path.exists(path):
-                raise core.TokenError(501, "This plugin install is missing present_store.py; update the plugin")
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            _present_store_module = module
-        return _present_store_module
+    """Load with package context so expiry can resolve the current Bot Chat."""
+    return core._plugin_package_module("present_store")
 
 
 def exchange_present(body: Any) -> Dict[str, Any]:

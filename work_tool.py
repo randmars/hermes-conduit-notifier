@@ -89,7 +89,8 @@ SHOW = "conduit_show"
 # chat that called them (Eric 2026-11-08: W14's map never reached the Bot
 # Chat; notifier issue 619: a vault prompt couldn't open there). A reaction
 # lands on a message in the chat it's called from (issue 3439).
-SHOWS_OR_ASKS = frozenset({"clarify", "conduit_notify", SHOW, "conduit_maps", "browser_vault", "conduit_react"})
+SHOWS_OR_ASKS = frozenset({"clarify", "conduit_notify", SHOW, "conduit_maps", "browser_vault", "conduit_react",
+                           "conduit_present"})
 # The browser the bot shares with the user in Conduit for desktop: Hermes' own
 # tools for it, which Conduit answers only for the chat a window shows. A
 # workstream's chat is hidden, so what it opened never reached the user's

@@ -4,6 +4,7 @@ import importlib.util
 import json
 import pathlib
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -58,9 +59,40 @@ def _exchange(store, installation=PHONE, results=()):
 
 def _confirm(store, **overrides):
     fields = {"title": "Send to Mei?", "preview": PREVIEW, "action_label": "Send", "spoken_yes": ["send it"],
-              "session_id": "s1"}
+              "session_id": "s1", "retry_once": True}
     fields.update(overrides)
     return store.confirm(fields.pop("title"), fields.pop("preview"), fields.pop("action_label"), **fields)
+
+
+@pytest.mark.parametrize("check", ["status", "cancel"])
+def test_original_id_addresses_live_retry_after_history_rotation(tmp_path, store, clock, check):
+    _exchange(store)
+    original = _confirm(store, ttl_minutes=24 * 60)
+    clock.now = original["expires_at"]
+    retry, = _exchange(store)["prompts"]
+    assert store.status(original["id"])[0]["replacement_id"] == retry["id"]
+
+    # At normal limits, cycle enough unrelated finished prompts to evict
+    # reported history. Keep a same-preview live neighbor as an ID control.
+    for _ in range(3):
+        for _ in range(store_module.PER_HOUR):
+            other = _confirm(store)
+            assert store.cancel(other["id"])["status"] == "cancelled"
+        clock.now += store_module.HOUR_S
+    neighbor = _confirm(store)
+    reopened = PresentStore(tmp_path, clock=clock)
+    assert {p["id"] for p in _exchange(reopened)["prompts"]} == {retry["id"], neighbor["id"]}
+    assert len(json.loads(reopened.path.read_text())["prompts"]) <= store_module.MAX_PROMPTS
+
+    if check == "status":
+        root, = reopened.status(original["id"])
+        assert root["status"] == "expired" and root["replacement_id"] == retry["id"]
+    else:
+        withdrawn = reopened.cancel(original["id"])
+        assert withdrawn and withdrawn["id"] == retry["id"] and withdrawn["status"] == "cancelled"
+        prompts = _exchange(reopened, results=[{"id": retry["id"], "outcome": "confirmed"}])["prompts"]
+        assert [p["id"] for p in prompts] == [neighbor["id"]]
+        assert reopened.get(retry["id"])["status"] == "cancelled"
 
 
 class Clock:
@@ -78,7 +110,14 @@ def clock():
 
 @pytest.fixture()
 def store(tmp_path, clock):
+    _create_bot_chat(tmp_path, 's1')
     return PresentStore(tmp_path, clock=clock)
+
+
+def _create_bot_chat(home, session):
+    with sqlite3.connect(home / 'state.db') as db:
+        db.execute('create table sessions (id text, title text, hidden integer)')
+        db.execute("insert into sessions values (?, 'Bot Chat', 1)", (session,))
 
 
 # --- Store ---------------------------------------------------------------------
@@ -143,7 +182,7 @@ def test_a_missing_via_counts_as_a_tap(store):
 def test_a_prompt_nobody_answers_expires_and_the_phone_stops_showing_it(store, clock):
     _exchange(store)
     prompt = _confirm(store, ttl_minutes=5)
-    clock.now += 5 * 60
+    clock.now += 10 * 60  # also beyond the bounded retry window
     assert _exchange(store) == {"prompts": []}
     assert store.get(prompt["id"])["status"] == "expired"
     # A late answer doesn't revive it.
@@ -180,6 +219,54 @@ def test_prompts_per_hour_are_limited(store, clock):
     clock.now += store_module.HOUR_S
     _exchange(store)
     _confirm(store)
+
+
+def test_accepted_retry_is_reserved_but_new_requests_still_hit_hourly_quota(store, clock):
+    _exchange(store)
+    original = _confirm(store, ttl_minutes=1)
+    for _ in range(store_module.PER_HOUR - 1):
+        store.cancel(_confirm(store)['id'])
+    clock.now += 60
+    [retry] = _exchange(store)['prompts']
+    assert retry['id'] != original['id']
+    assert retry['id'] == store.get(original['id'])['replacement_id']
+    assert _exchange(store)['prompts'] == [retry]
+    with pytest.raises(PresentError) as error:
+        _confirm(store)
+    assert error.value.code == 'rate_limited'
+    clock.now += 60
+    assert _exchange(store)['prompts'] == []
+
+
+def test_upgrade_retires_legacy_approvals_before_handling_cached_answers(store, clock):
+    body = {'installation_id': PHONE, 'features': ['maps-navigate', 'room-asks', 'link-asks', 'pc-asks']}
+    store.exchange(body)
+    old = _confirm(store, session_id='hidden-background', retry_once=False, ttl_minutes=1)
+    current = _confirm(store)
+    go = store.confirm('Open Maps?', 'Paris', 'Go', maps={'to': 'Paris'})
+    room, _ = store.ask_room('Share?', 'A room answer', room_id='r1', room_name='Room', session_id='room-chat')
+    link = store.ask_link('Share?', 'A link answer', link={'id': 'l1', 'name': 'Link', 'share': True})
+    pc = store.ask_pc('Control?', 'A computer request', pc={'computer': 'pc1', 'request': 'rq1'})
+    shown = store.exchange({**body, 'results': [{'id': old['id'], 'outcome': 'confirmed'}]})['prompts']
+    assert {p['id'] for p in shown} == {p['id'] for p in (current, go, room, link, pc)}
+    assert store.get(old['id'])['status'] == 'cancelled'
+    clock.now += 60
+    assert {p['id'] for p in store.exchange(body)['prompts']} == {p['id'] for p in shown}
+    assert 'replacement_id' not in store.get(old['id'])
+
+
+def test_waiting_cap_reserves_a_slot_before_the_next_phone_poll(store, clock, monkeypatch):
+    monkeypatch.setattr(store_module, 'MAX_WAITING', 2)
+    _exchange(store)
+    original = _confirm(store, ttl_minutes=1)
+    other = _confirm(store)
+    clock.now += 60
+    with pytest.raises(PresentError) as error:
+        _confirm(store)
+    assert error.value.code == 'too_many'
+    assert {p['id'] for p in _exchange(store)['prompts']} == {
+        other['id'], store.get(original['id'])['replacement_id'],
+    }
 
 
 def test_input_is_checked_against_the_contracts_caps(store):
@@ -315,6 +402,11 @@ def test_the_wake_body_is_the_first_non_empty_preview_line():
 
 @pytest.fixture()
 def tool_home(tmp_path, monkeypatch):
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / "state.db") as state:
+        state.execute("create table sessions (id text, title text, hidden integer)")
+        state.execute("insert into sessions values ('s1', 'Bot Chat', 1)")
     monkeypatch.setattr(tool, "get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr(tool.client, "load_state", lambda: {"credential": "c"})
     return tmp_path
@@ -369,6 +461,168 @@ def test_a_push_failure_never_fails_the_tool(tool_home, monkeypatch):
         raise OSError("relay down")
     monkeypatch.setattr(tool.client, "enqueue", broken)
     assert _call(CONFIRM)["status"] == "waiting"
+
+
+def test_background_workstream_cannot_create_an_approval_panel(tool_home, pushes, monkeypatch):
+    from conduit_push import work_tool
+
+    monkeypatch.setattr(work_tool, "_lookup", lambda session, home: (home, object(), False))
+    store = PresentStore(tool_home)
+    _exchange(store)
+    answer = _call(CONFIRM, session_id="background-workstream")
+    assert answer.get("error") == "needs_visible_chat"
+    assert _exchange(store)["prompts"] == []
+    assert pushes == []
+
+
+def test_unanswered_canonical_panel_reappears_in_same_chat_only_once(tool_home, pushes, monkeypatch):
+    import sqlite3
+
+    with sqlite3.connect(tool_home / "state.db") as state:
+        state.execute("update sessions set id = 'cos'")
+    now = [1000]
+    store = PresentStore(tool_home, clock=lambda: now[0])
+    monkeypatch.setattr(tool, "_store", lambda: store)
+    _exchange(store)
+    first = _call({**CONFIRM, "ttl_minutes": 1}, session_id="cos")
+    assert first["status"] == "waiting"
+    assert _call({**CONFIRM, "session_id": "cos"}, session_id="other")["error"] == "needs_visible_chat"
+    [shown] = _exchange(store)["prompts"]
+    assert shown["session_id"] == "cos"
+    now[0] += 60
+    [retry] = _exchange(store, results=[{"id": first["id"], "outcome": "confirmed"}])["prompts"]
+    assert retry["id"] != first["id"]
+    assert {key: retry[key] for key in ("session_id", "title", "preview", "action_label")} == {
+        key: shown[key] for key in ("session_id", "title", "preview", "action_label")}
+    assert store.get(first["id"])["status"] == "expired"
+    assert _exchange(store)["prompts"] == [retry]
+    now[0] += 60
+    assert _exchange(store)["prompts"] == []
+
+
+@pytest.mark.parametrize("route", ["missing", "unreadable"])
+@pytest.mark.parametrize("profile", ["default", "work"])
+def test_panel_requires_verified_bot_chat(tool_home, pushes, route, profile):
+    if route == "unreadable":
+        (tool_home / "state.db").write_text("not a SQLite database")
+    else:
+        import sqlite3
+
+        with sqlite3.connect(tool_home / "state.db") as state:
+            state.execute("update sessions set title = NULL")
+    store = PresentStore(tool_home)
+    _exchange(store)
+    assert _call(CONFIRM, profile=profile, session_id="unregistered-background").get("error") == "needs_visible_chat"
+    assert _exchange(store)["prompts"] == []
+    assert pushes == []
+
+
+def test_expiry_defers_until_bot_chat_rotates_then_retries_once(tool_home, pushes, monkeypatch):
+    import sqlite3
+
+    path = tool_home / "state.db"
+    with sqlite3.connect(path) as state:
+        state.execute("update sessions set id = 'old'")
+    clock = Clock()
+    store = PresentStore(tool_home, clock=clock)
+    monkeypatch.setattr(tool, "_store", lambda: store)
+    _exchange(store)
+    original = _call({**CONFIRM, "ttl_minutes": 1}, session_id="old")
+    [shown] = _exchange(store)["prompts"]
+    assert shown["id"] == original["id"] and shown["session_id"] == "old"
+    with sqlite3.connect(path) as state:
+        state.execute("update sessions set title = NULL where id = 'old'")
+    clock.now += 60
+    old_answer = {"id": original["id"], "outcome": "confirmed"}
+    assert _exchange(store, results=[old_answer])["prompts"] == []
+    assert store.get(original["id"])["status"] == "expired"
+    with sqlite3.connect(path) as state:
+        state.execute("insert into sessions values ('new', 'Bot Chat', 1)")
+    clock.now += 1
+    [retry] = _exchange(store, results=[old_answer])["prompts"]
+    assert retry["session_id"] == "new" and retry["id"] != original["id"]
+    for key in ("title", "preview", "action_label", "spoken_yes"):
+        assert retry[key] == shown[key]
+    assert store.get(original["id"])["replacement_id"] == retry["id"]
+    assert _exchange(store)["prompts"] == [retry]
+    clock.now += 60
+    assert _exchange(store)["prompts"] == []
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_pending_panel_uses_current_route_without_changing_issuance(tool_home, pushes, monkeypatch, replacement):
+    import sqlite3
+
+    path = tool_home / "state.db"
+    clock = Clock()
+    store = PresentStore(tool_home, clock=clock)
+    monkeypatch.setattr(tool, "_store", lambda: store)
+    _exchange(store)
+    original = _call({**CONFIRM, "ttl_minutes": 1})
+    assert original["status"] == "waiting"
+    if replacement:
+        clock.now += 60
+        [previous] = _exchange(store)["prompts"]
+        assert previous["id"] == store.get(original["id"])["replacement_id"]
+    else:
+        previous = {"id": original["id"], "expires_at": original["expires_at"]}
+    with sqlite3.connect(path) as state:
+        state.execute("update sessions set title = NULL where id = 's1'")
+    assert _exchange(store)["prompts"] == []
+    with sqlite3.connect(path) as state:
+        state.execute("insert into sessions values ('s2', 'Bot Chat', 1)")
+    [shown] = _exchange(store)["prompts"]
+    assert shown["id"] == previous["id"]
+    assert shown["expires_at"] == previous["expires_at"]
+    assert shown["session_id"] == "s2"
+    saved = next(p for p in json.loads(store.path.read_text())["prompts"] if p["id"] == shown["id"])
+    assert saved["session_id"] == "s1"
+    assert shown["preview"] == saved["preview"]
+
+
+def test_cancelling_a_distinct_identical_panel_does_not_cancel_the_retry(tool_home, pushes, monkeypatch):
+    clock = Clock()
+    store = PresentStore(tool_home, clock=clock)
+    monkeypatch.setattr(tool, "_store", lambda: store)
+    _exchange(store)
+    original = _call({**CONFIRM, "ttl_minutes": 1})
+    other = _call({**CONFIRM, "ttl_minutes": 1})
+    assert original["id"] != other["id"]
+    assert store.cancel(other["id"])["status"] == "cancelled"
+    clock.now += 60
+    [shown] = _exchange(store)["prompts"]
+    assert shown["id"] == store.get(original["id"])["replacement_id"]
+    assert shown["id"] not in (original["id"], other["id"])
+    assert store.get(other["id"])["status"] == "cancelled"
+    assert _exchange(store)["prompts"] == [shown]
+
+
+@pytest.mark.parametrize("outcome", ["declined", "edit", "cancelled", "confirmed"])
+def test_only_expiry_reissues_a_canonical_panel(tmp_path, outcome):
+    now = [1000]
+    store = PresentStore(tmp_path, clock=lambda: now[0])
+    _exchange(store)
+    original = _confirm(store, ttl_minutes=1, retry_once=True)
+    if outcome == "cancelled":
+        store.cancel(original["id"])
+    else:
+        _exchange(store, results=[{"id": original["id"], "outcome": outcome}])
+    now[0] += 60
+    assert _exchange(store)["prompts"] == []
+    assert store.get(original["id"])["status"] == outcome
+
+
+@pytest.mark.parametrize("retried", [False, True])
+def test_withdrawing_expired_original_stops_its_retry(tool_home, retried):
+    now = [1000]
+    store = PresentStore(tool_home, clock=lambda: now[0])
+    _exchange(store)
+    original = _confirm(store, ttl_minutes=1, retry_once=True)
+    now[0] += 60
+    if retried:
+        assert len(_exchange(store)["prompts"]) == 1
+    store.cancel(original["id"])
+    assert _exchange(store)["prompts"] == []
 
 
 def test_confirm_refuses_bad_input_without_waking_the_phone(tool_home, pushes):
@@ -514,6 +768,7 @@ def _http():
 
 
 def test_the_route_records_answers_and_returns_waiting_prompts(route_home):
+    _create_bot_chat(route_home, 's1')
     http = _http()
     body = {"installation_id": PHONE, "device": "iPhone", "app_version": "2.0", "results": []}
     response = http.post(f"{BASE}/present/exchange?profile=work", json=body)
@@ -530,6 +785,24 @@ def test_the_route_records_answers_and_returns_waiting_prompts(route_home):
     assert store.get(first["id"])["status"] == "confirmed"
     # Answering again is ignored, not an error.
     assert http.post(f"{BASE}/present/exchange", json=answered).status_code == 200
+
+
+def test_http_exchange_reissues_in_current_bot_chat(route_home):
+    import sqlite3
+
+    store = PresentStore(route_home, clock=lambda: time.time() - 61)
+    _exchange(store)
+    original = _confirm(store, ttl_minutes=1, retry_once=True)
+    with sqlite3.connect(route_home / "state.db") as state:
+        state.execute("create table sessions (id text, title text, hidden integer)")
+        state.execute("insert into sessions values ('current', 'Bot Chat', 1)")
+    response = _http().post(f"{BASE}/present/exchange", json={"installation_id": PHONE, "results": [
+        {"id": original["id"], "outcome": "confirmed"},
+    ]})
+    assert response.status_code == 200
+    [retry] = response.json()["prompts"]
+    assert retry["session_id"] == "current" and retry["id"] != original["id"]
+    assert PresentStore(route_home).get(original["id"])["status"] == "expired"
 
 
 def test_the_route_refuses_a_malformed_exchange(route_home):
@@ -553,11 +826,12 @@ def test_the_route_is_a_reported_capability():
     assert "present-v1" in api.capabilities.ROUTE_CAPABILITIES
 
 
-def test_a_session_id_with_control_characters_is_dropped_and_a_nested_file_reads_as_empty(store, tmp_path):
+def test_an_invalid_approval_session_is_never_shown_and_a_nested_file_reads_as_empty(store):
     _exchange(store)
-    _confirm(store, session_id="s1\n\x1b[2Jx")
-    [shown] = _exchange(store)["prompts"]
-    assert shown["session_id"] == ""
+    with pytest.raises(PresentError) as error:
+        _confirm(store, session_id="s1\n\x1b[2Jx")
+    assert error.value.code == "needs_visible_chat"
+    assert _exchange(store) == {"prompts": []}
     store.path.write_text("[" * 100_000, encoding="utf-8")
     assert _exchange(store) == {"prompts": []}
 
