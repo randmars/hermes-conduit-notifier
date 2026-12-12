@@ -185,3 +185,52 @@ def test_gated_worker_ask_stays_with_the_chief_of_staff(monkeypatch, tmp_path):
     assert out["ok"] and out["store"] == "default", out
     assert work_store.path_for(real / ".hermes").is_file()
     assert not work_store.path_for(real / ".hermes" / "profiles" / "contextforge").is_file()
+
+
+# 2026-12-11: the store is picked by what he is asked to decide, not by words in the status report.
+# Before, "sent", "installed" or "restarted" anywhere in the report put an ordinary question in the
+# Chief of Staff's store (100 of 120 worker questions there in two days were other bots').
+REPORTED = {"text": "Vault fill worked and the site sent a code to your phone; the helper was installed and restarted "
+                    "earlier, and the payment page was not opened. Which Login should Op use for the read?",
+            "choices": ["The personal Login", "The work Login"], "recommended": "The personal Login"}
+
+
+def test_a_gate_word_in_the_report_keeps_the_ask_in_its_own_store(monkeypatch, tmp_path):
+    assert work_tool._gate_named(REPORTED)  # the ask guard still reads the whole text
+    real, out = _route(monkeypatch, tmp_path, dict(REPORTED), profile="op")
+    assert out["ok"] and out["store"] == "op", out
+    assert work_store.path_for(real / ".hermes" / "profiles" / "op").is_file()
+    assert not work_store.path_for(real / ".hermes").is_file()
+
+
+def test_a_gated_choice_stays_with_the_chief_of_staff(monkeypatch, tmp_path):
+    asked = {"text": "Checks are green on PR 42 at abc1234. What next?",
+             "choices": ["Squash-merge it", "Leave it open"], "recommended": "Leave it open"}
+    real, out = _route(monkeypatch, tmp_path, asked)
+    assert out["ok"] and out["store"] == "default", out
+    assert not work_store.path_for(real / ".hermes" / "profiles" / "contextforge").is_file()
+
+
+def test_a_gated_question_with_plain_choices_stays_with_the_chief_of_staff(monkeypatch, tmp_path):
+    asked = {"text": "Build v1.2 passed every check. OK to change both admin passwords?",
+             "choices": ["Yes, both", "No, leave them"], "recommended": "Yes, both"}
+    real, out = _route(monkeypatch, tmp_path, asked)
+    assert out["ok"] and out["store"] == "default", out
+
+
+def test_a_gated_ask_with_no_question_mark_is_read_whole(monkeypatch, tmp_path):
+    asked = {"text": "The release is ready and waits on you to deploy it", "choices": ["Go", "Not now"]}
+    real, out = _route(monkeypatch, tmp_path, asked)
+    assert out["ok"] and out["store"] == "default", out
+
+
+def test_store_choice_fails_towards_the_chief_of_staff():
+    assert work_tool._gate_asked({"text": "Which Login?", "choices": ["A", "B"]}) is False
+    assert work_tool._gate_asked(None) is True
+
+
+def test_a_report_with_no_question_mark_and_full_choices_stays_in_its_own_store(monkeypatch, tmp_path):
+    asked = {"text": "The earlier notice was sent and the helper was installed. Two saved Logins could match the forum",
+             "choices": ["Use the personal Login for the read", "Use the work Login for the read"]}
+    real, out = _route(monkeypatch, tmp_path, asked, profile="op")
+    assert out["ok"] and out["store"] == "op", out

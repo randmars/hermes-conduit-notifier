@@ -907,8 +907,9 @@ def _needs_you_home(who: str = "", gated: bool = True) -> Path:
     """The Needs-you store a headless worker's question goes to, under the real
     home, not the worker's isolated HOME. Rand, 2026-12-09 (agent-owned
     questions): an ordinary question goes to the asking bot's own store, so he
-    can answer it in that bot's chat; a question that names a gated action goes
-    to the Chief of Staff's (default) store, which shows Approval cards."""
+    can answer it in that bot's chat; a question that asks him for a gated
+    action (_gate_asked) goes to the Chief of Staff's (default) store, which
+    shows Approval cards."""
     override = os.environ.get("CONDUIT_NEEDS_YOU_HOME", "").strip()
     if override:
         return Path(override)
@@ -947,7 +948,7 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
         return {"ok": False, "error": "missing",
                 "note": "Give 2-4 choices, recommended first: his tap on one is the approval for exactly that action."}
     who = (work_broker.profile_of(home) if home is not None else "") or os.environ.get("HERMES_PROFILE", "") or "bot"
-    target = _needs_you_home(who, _gate_named(args))
+    target = _needs_you_home(who, _gate_asked(args))
     store_name = work_broker.profile_of(target) if target.name != ".hermes" else "default"
     fallback = (f"Couldn't write to Rand's Needs you store. Block the card as needs_input with reason "
                 f"'Ask Rand: {text} ' followed by the choices as (a) ... (b) ...; the CoS bridge posts it.")
@@ -1060,6 +1061,21 @@ def _gate_named(args: dict) -> bool:
         picks = [str(choice) for choice in raw] if isinstance(raw, list) else [str(raw or "")]
         picks.append(str(args.get("recommended") or ""))
         return ask_repeat.names_a_gate(str(args.get("text") or ""), picks)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _gate_asked(args: dict) -> bool:
+    """True when the decision put to Rand (a choice, or the question itself) names a gated action, money
+    or an approval: that question stays with the Chief of Staff. A gate word that only appears in the
+    status report around the question does not move it out of the asking bot's own store (2026-12-11:
+    since 2026-12-09, 100 of 120 worker questions in the Chief of Staff's store were other bots', most
+    of them for a word like "sent" or "installed" in the report). True on any error."""
+    try:
+        raw = args.get("choices")
+        picks = [str(choice) for choice in raw] if isinstance(raw, list) else [str(raw or "")]
+        picks.append(str(args.get("recommended") or ""))
+        return ask_repeat.asks_for_a_gate(str(args.get("text") or ""), picks)
     except Exception:  # noqa: BLE001
         return True
 

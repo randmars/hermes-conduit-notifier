@@ -442,6 +442,25 @@ def names_a_gate(text: str, choices: list) -> bool:
     return _names_a_gate(_DISCLAIM.sub("", _REFS.sub("", text or "")), picks)
 
 
+_SENTENCES = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def asks_for_a_gate(text: str, choices: list) -> bool:
+    """True when what Rand is asked to decide names a gated action, money or an approval: any choice
+    (his tap on it is the approval), or a sentence of the question that ends in a question mark. With no
+    such sentence the text is read whole, but only when every choice is bare ("Go", "Not now", "Yes,
+    both") and so the text is all that says what a tap does. Unlike names_a_gate, the status report
+    around the question is not read: "the code was sent, the app is installed" asks him for nothing
+    gated. This picks the Needs-you store only (Rand, 2026-12-09, agent-owned questions); it relaxes
+    no check."""
+    picks = [str(choice) for choice in choices or [] if str(choice).strip()]
+    body = _DISCLAIM.sub("", _REFS.sub("", text or ""))
+    asked = [part for part in _SENTENCES.split(body) if part.rstrip().rstrip("\"'\u201d\u2019)\u00bb").endswith("?")]
+    if not asked and all(len(pick.split()) <= 3 for pick in picks):
+        asked = [body]
+    return any(_gated(pick) for pick in picks) or any(_gated(part) for part in asked)
+
+
 KINDS = tuple(kind for kind, _q, _p in _STEPS) + ("not a question", "chore", "nothing live", "not gated")
 _SENT_BACK = "Not sent (Does it need Rand?, harness/hermes/does-it-need-rand.md). "
 
