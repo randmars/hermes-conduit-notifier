@@ -604,3 +604,110 @@ def test_the_wake_shows_the_cleaned_first_line(tool_home, pushes):
 def test_ids_with_a_trailing_newline_are_refused(pattern):
     assert getattr(store_module, pattern).match("a" * 8)
     assert getattr(store_module, pattern).match("a" * 8 + "\n") is None
+
+
+# An approval nobody answered comes back once (2026-12-11: two approvals
+# expired with no Conduit open and nothing said so).
+
+
+def _approval(store, **overrides):
+    return _confirm(store, retry_once=True, **overrides)
+
+
+def test_an_unanswered_approval_comes_back_once_when_conduit_returns(store, clock):
+    _exchange(store)
+    first = _approval(store, session_id="background-run", ttl_minutes=30)
+    clock.now += 5 * 3600  # nobody opened Conduit for hours, well past the 30 minutes
+    [again] = _exchange(store)["prompts"]
+    assert again["id"] != first["id"] and again["session_id"] == "background-run"
+    assert (again["title"], again["preview"], again["action_label"]) == ("Send to Mei?", "**To:** Mei\nRunning 10 minutes late, sorry!", "Send")
+    assert again["expires_at"] - again["created_at"] == 30 * 60, "a full fresh time to answer, from now"
+    old = store.get(first["id"])
+    assert old["status"] == "expired" and old["replacement_id"] == again["id"]
+    # A tap on the old panel never counts; one on the new one does.
+    _exchange(store, results=[{"id": first["id"], "outcome": "confirmed", "via": "tap"}])
+    assert store.get(first["id"])["status"] == "expired" and store.get(again["id"])["status"] == "waiting"
+    _exchange(store, results=[{"id": again["id"], "outcome": "confirmed", "via": "tap"}])
+    assert store.get(again["id"])["status"] == "confirmed"
+
+
+def test_an_approval_comes_back_only_once(store, clock):
+    _exchange(store)
+    first = _approval(store, ttl_minutes=1)
+    clock.now += 61
+    [again] = _exchange(store)["prompts"]
+    clock.now += 61
+    assert _exchange(store)["prompts"] == []
+    assert store.get(again["id"])["status"] == "expired" and "replacement_id" not in store.get(again["id"])
+    assert sum(prompt["title"] == first["title"] for prompt in store._load()["prompts"]) == 2
+
+
+def test_an_approval_older_than_a_day_stays_expired(store, clock):
+    _exchange(store)
+    first = _approval(store, ttl_minutes=1)
+    clock.now += 60 + store_module.RETRY_WINDOW_S
+    assert _exchange(store)["prompts"] == []
+    assert "replacement_id" not in store.get(first["id"])
+    clock.now += 5
+    assert _exchange(store)["prompts"] == []
+
+
+def test_an_answered_or_withdrawn_approval_does_not_come_back(store, clock):
+    _exchange(store)
+    declined, withdrawn, late = _approval(store), _approval(store, title="Second?"), _approval(store, title="Third?")
+    _exchange(store, results=[{"id": declined["id"], "outcome": "declined", "via": "tap"}])
+    store.cancel(withdrawn["id"])
+    clock.now += 31 * 60
+    assert store.cancel(late["id"])["status"] == "expired"  # taken back after it ran out: no fresh copy either
+    assert _exchange(store)["prompts"] == []
+    assert len(store._load()["prompts"]) == 3
+
+
+def test_taking_back_the_original_takes_back_its_fresh_copy(store, clock):
+    _exchange(store)
+    first = _approval(store)
+    clock.now += 31 * 60
+    [again] = _exchange(store)["prompts"]
+    assert store.cancel(first["id"])["status"] == "cancelled"
+    assert _exchange(store)["prompts"] == [] and store.get(again["id"])["status"] == "cancelled"
+    _exchange(store, results=[{"id": again["id"], "outcome": "confirmed", "via": "tap"}])
+    assert store.get(again["id"])["status"] == "cancelled", "a late tap does not undo the withdrawal"
+
+
+def test_the_fresh_copy_survives_a_restart_and_history_trimming(store, clock, tmp_path):
+    _exchange(store)
+    first = _approval(store, ttl_minutes=24 * 60)
+    clock.now += 24 * 3600 + 1
+    [again] = _exchange(store)["prompts"]
+    assert store.status(first["id"])[0]["replacement_id"] == again["id"]  # the expiry is now reported
+    for hour in range(3):
+        clock.now += 3601
+        for _ in range(store_module.PER_HOUR):
+            store.cancel(_confirm(store, title="Other?")["id"])
+    reopened = PresentStore(tmp_path, clock=clock)
+    assert reopened.get(first["id"])["replacement_id"] == again["id"]
+    assert reopened.cancel(first["id"])["id"] == again["id"] and reopened.get(again["id"])["status"] == "cancelled"
+
+
+def test_a_maps_prompt_and_a_plain_store_prompt_do_not_come_back(store, clock):
+    _exchange(store)
+    _confirm(store, ttl_minutes=1)  # not marked: other callers keep today's behaviour
+    clock.now += 61
+    assert _exchange(store)["prompts"] == []
+
+
+def test_the_tool_marks_every_approval_to_come_back_and_says_so(tool_home, pushes, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(tool, "_store", lambda: PresentStore(tool_home, clock=clock))
+    _exchange(PresentStore(tool_home, clock=clock))
+    # From a background run with no chat of its own, as from any other.
+    prompt = json.loads(tool.handle({"action": "confirm", "title": "Merge PR 1?", "preview": "Merge it",
+                                     "action_label": "Merge"}, session_id=None))
+    assert prompt["ok"] and prompt["status"] == "waiting"
+    clock.now += 31 * 60
+    [expired] = json.loads(tool.handle({"action": "status"}, session_id="another-run"))["prompts"]
+    assert expired["status"] == "expired" and "not a yes" in expired["note"] and "once more" in expired["note"]
+    assert "comes_back" not in expired
+    [again] = _exchange(PresentStore(tool_home, clock=clock))["prompts"]
+    [old] = json.loads(tool.handle({"action": "status", "id": prompt["id"]}, session_id="another-run"))["prompts"]
+    assert old["replacement_id"] == again["id"] and "replacement_id" in old["note"]
