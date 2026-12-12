@@ -344,3 +344,20 @@ def test_op_screen_consent_in_its_own_chat_reaches_him_however_it_is_worded():
     for text in ("On Stud, open your Chrome for one tab.", "Op needs the screen once to open one tab in your Chrome on Stud."):
         assert ask_repeat.would_refuse(text, choices, "chat", "op") is None
         assert ask_repeat.would_refuse(text, choices, "worker", "op")[0] == "control"
+
+
+# ---- Hard again for the kinds the rules settle (Rand, 2026-12-12) ----
+def test_settled_kinds_are_hard_and_the_rest_stay_soft():
+    assert ask_repeat.HARD_KINDS == {"sign-in", "command", "code", "password", "control", "blocked browser"}
+    for kind in ask_repeat.HARD_KINDS:
+        assert ask_repeat.is_hard(kind, "nellie")
+        assert not ask_repeat.is_hard(kind, "op")  # an allow for a Login is Op's own question to ask
+    for kind in ("his hands", "physical step", "your step", "chore", "not a question", "nothing live", "not gated"):
+        assert not ask_repeat.is_hard(kind, "nellie")
+
+
+def test_a_hard_kind_still_passes_with_tried_or_a_gate():
+    text = "Password accepted. The site texted a code to the phone ending 00."
+    picks = ["I'll enter the SMS code on the open tab", "Park until later", "Stop"]
+    assert ask_repeat.would_refuse(text, picks)[0] == "code"
+    assert ask_repeat.would_refuse(text + " Tried: the google and beeper bots found no code; error 404.", picks) is None

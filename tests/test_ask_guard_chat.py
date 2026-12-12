@@ -14,6 +14,9 @@ ASK = {"text": "(this tap does not approve) Two saved Logins could match the for
        "choices": ["The personal Login", "The work Login"], "recommended": "The personal Login"}
 HANDED = {"text": "The forum read needs a signed-in session in Chrome on stud.",
           "choices": ["Yes, I'll sign in now", "Not now"], "recommended": "Yes, I'll sign in now"}
+# A kind that stays soft (the same question sent again unchanged goes through).
+SOFTLY = {"text": "A system prompt is waiting on Stud.",
+          "choices": ["I'll click Allow now", "Not now"], "recommended": "I'll click Allow now"}
 
 
 def _ask(monkeypatch, tmp_path, args, profile="hank"):
@@ -74,15 +77,26 @@ def test_the_report_stops_growing_at_its_cap(monkeypatch, tmp_path):
 
 
 def test_a_question_the_check_would_refuse_is_sent_back_once(monkeypatch, tmp_path):
-    first = _ask(monkeypatch, tmp_path, dict(HANDED))
-    assert first["error"] == "not_rands_step" and first["kind"] == "sign-in" and "send it again unchanged" in first["note"]
-    assert _ask(monkeypatch, tmp_path, dict(HANDED)) is None  # the same question again: through
-    other = dict(HANDED, text="Another read needs a signed-in session in Chrome on stud.")
+    first = _ask(monkeypatch, tmp_path, dict(SOFTLY))
+    assert first["error"] == "not_rands_step" and first["kind"] == "his hands" and "send it again unchanged" in first["note"]
+    assert _ask(monkeypatch, tmp_path, dict(SOFTLY)) is None  # the same question again: through
+    other = dict(SOFTLY, text="Another system prompt is waiting on Stud.")
     assert _ask(monkeypatch, tmp_path, other) is not None  # a different question is checked afresh
     assert _ask(monkeypatch, tmp_path, dict(ASK)) is None
     path = tmp_path / "rand" / "conduit" / "ask-guard-report.jsonl"
     sent = [json.loads(line)["sent_back"] for line in path.read_text().splitlines()]
     assert sent == [True, False, True, False]
+
+
+def test_a_kind_the_rules_settle_is_sent_back_every_time(monkeypatch, tmp_path):
+    for _ in range(3):  # Rand, 2026-12-12: hard again; an unchanged resend does not go through
+        back = _ask(monkeypatch, tmp_path, dict(HANDED))
+        assert back["error"] == "not_rands_step" and back["kind"] == "sign-in"
+        assert "does not go through" in back["note"] and "send it again unchanged" not in back["note"]
+    tried = dict(HANDED, text=HANDED["text"] + " Tried: Op's saved Login; the site returned error 403 twice.")
+    assert _ask(monkeypatch, tmp_path, tried) is None  # a real dead end still reaches him
+    assert _ask(monkeypatch, tmp_path, dict(HANDED), profile="op") is not None  # Op: soft, sent back once
+    assert _ask(monkeypatch, tmp_path, dict(HANDED), profile="op") is None
 
 
 def test_a_gated_question_is_never_sent_back(monkeypatch, tmp_path):
@@ -103,7 +117,7 @@ def test_the_switch_file_turns_it_back_to_report_only(monkeypatch, tmp_path):
 def test_a_record_that_cannot_be_kept_lets_the_question_through(monkeypatch, tmp_path):
     (tmp_path / "rand" / "conduit").mkdir(parents=True)
     (tmp_path / "rand" / "conduit" / "ask-guard-refused.json").mkdir()  # cannot be replaced by a file
-    assert _ask(monkeypatch, tmp_path, dict(HANDED)) is None
+    assert _ask(monkeypatch, tmp_path, dict(SOFTLY)) is None
 
 
 def test_a_gate_word_past_the_shortening_still_counts(monkeypatch, tmp_path):
@@ -116,9 +130,9 @@ def test_a_broken_record_lets_the_question_through(monkeypatch, tmp_path):
     path = tmp_path / "rand" / "conduit" / "ask-guard-refused.json"
     path.parent.mkdir(parents=True)
     path.write_text("{")
-    assert _ask(monkeypatch, tmp_path, dict(HANDED)) is None  # the check's own error never sends back
+    assert _ask(monkeypatch, tmp_path, dict(SOFTLY)) is None  # the check's own error never sends back
     assert json.loads(path.read_text())  # and a good record is kept from then on
-    assert _ask(monkeypatch, tmp_path, dict(HANDED)) is None
+    assert _ask(monkeypatch, tmp_path, dict(SOFTLY)) is None
 
 
 def test_two_askers_at_once_both_keep_their_resend(monkeypatch, tmp_path):

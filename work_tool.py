@@ -1165,7 +1165,9 @@ def _soft_check(where: str, profile: str, asker: str, text: str, shown: list,
     try:
         if str(text or "").strip() and not _ask_guard_off() and not (args is not None and _gate_named(args)):
             hit = ask_repeat.would_refuse(text, shown, where, profile)
-            if hit is not None and not _refused_before(asker, text, shown):
+            if hit is not None and ask_repeat.is_hard(hit[0], profile):
+                sent_back = {"ok": False, "error": "not_rands_step", "kind": hit[0], "note": hit[1] + ask_repeat.HARD}
+            elif hit is not None and not _refused_before(asker, text, shown):
                 sent_back = {"ok": False, "error": "not_rands_step", "kind": hit[0], "note": hit[1] + ask_repeat.SOFT}
     except Exception:  # noqa: BLE001
         logger.warning("conduit_push: the ask check failed; the question goes through", exc_info=True)

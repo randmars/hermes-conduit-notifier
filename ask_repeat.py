@@ -382,6 +382,16 @@ _OPEN_ROUTE = ("Not sent: opening a PR in Rand's own repos, commenting on a card
 
 _TRIED = re.compile(r"\btried:", re.I)
 SOFT = " If this really is a question only Rand can answer, send it again unchanged and it goes through."
+# Hard again for the kinds the rules already settle (Rand, 2026-12-12: "ok", to turning the proven
+# repeat-ask categories back into hard refusals). The same question sent again unchanged is refused
+# again. The ways through stay: "Tried:" with what failed (would_refuse), and anything that names a
+# gated action. Op keeps the soft rule: an allow for a Login is Op's own question to ask.
+HARD_KINDS = frozenset({"sign-in", "command", "code", "password", "control", "blocked browser"})
+HARD = " The rules settle this one, so sending it again unchanged does not go through."
+
+
+def is_hard(kind: str, profile: str = "") -> bool:
+    return kind in HARD_KINDS and profile != "op"
 # Anything that names a gated action (AGENTS.md "Hard gates": merge, deploy, send, purchase, payment, booking,
 # delete, credential change, a write to a live system) always reaches him, whatever else it says. A wrong
 # refusal of a real approval costs far more than a reflex ask that gets through (Grok review, 2026-12-07).
