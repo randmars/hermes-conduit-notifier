@@ -633,11 +633,40 @@ def test_an_answer_for_work_a_restart_left_waiting_goes_to_the_bot_chat(bots, he
     assert store_mod.Store(bots["hermes"]).get("W1").status == "interrupted"
 
 
-def test_a_workstream_asking_another_bot_is_told_to_ask_its_coordinator(bots, hermes, monkeypatch):
+def test_a_workstream_asking_another_bot_pins_the_answer_to_that_workstream(bots, hermes, monkeypatch):
+    """G11: workstreams may work_ask; the answer is pinned to the workstream session."""
     start()
-    refused = call("work_ask", {"bot": "Nahida", "text": "One haiku?"}, session_id="20261031_work_1")
-    assert refused["error"] == "not_bot_chat" and "your coordinator asks it for you" in refused["note"]
+    asked = call("work_ask", {"bot": "Nahida", "text": "One haiku?"}, session_id="20261031_work_1")
+    assert asked["ok"] and asked["ref"] == "A1"
+    out = store_mod.Store(bots["hermes"]).get("A1")
+    assert out.reply_to == {"to": "coordinator", "session": "20261031_work_1"}
     assert "Only you can ask" in work.SCHEMAS["work_ask"]["description"]
+    # The workstream is mid-turn after start; free it so the answer wake can land.
+    monkeypatch.setattr(work, "_coordinator_busy", lambda home, chat: False)
+    hermes.calls.clear()
+    as_bot(monkeypatch, bots, "nahida")
+    answered = call("work_reply", {"ref": "A1", "text": "Leaves fall softly."}, session_id=NAHIDA_CHAT)
+    assert answered["ok"] and "asking session" in answered["note"]
+    work.flush_wakes()
+    assert any(p.get("session_id") == "rt-20261031_work_1" and "answered your ask" in p.get("text", "")
+               for _, p, _ in hermes.named("prompt.submit"))
+
+
+def test_a_named_session_may_ask_tell_and_send(bots, hermes, monkeypatch):
+    """G11: ordinary named sessions (not Bot Chat) may ask, tell and send; replies pin back."""
+    start()
+    asked = call("work_ask", {"bot": "Nahida", "text": "Status?"}, session_id=OTHER_CHAT)
+    assert asked["ok"] and store_mod.Store(bots["hermes"]).get("A1").reply_to == {
+        "to": "coordinator", "session": OTHER_CHAT}
+    told = call("work_tell", {"bot": "Nahida", "text": "Built."}, session_id=OTHER_CHAT)
+    assert told["ok"]
+    # work_start still Bot Chat only from a named ordinary session.
+    assert call("work_start", {"title": "x", "instructions": "y"}, session_id=OTHER_CHAT)["error"] == "not_bot_chat"
+    # work_send from the named session pins reply_to so the next report lands there.
+    store_mod.Store(bots["hermes"]).update("W1", status="done", last_result="ok")
+    sent = call("work_send", {"ref": "W1", "text": "One more."}, session_id=OTHER_CHAT)
+    assert sent["ok"]
+    assert store_mod.Store(bots["hermes"]).get("W1").reply_to == {"to": "coordinator", "session": OTHER_CHAT}
 
 
 def test_a_workstream_cant_message_other_bots_directly(bots, hermes, monkeypatch):
@@ -857,12 +886,13 @@ def test_notes_and_asks_share_the_hourly_cap_and_the_limits(bots, hermes, monkey
     assert call("work_tell", {"bot": "zhongli", "text": "Hi."})["error"] == "bot_off"
 
 
-def test_a_workstream_cant_tell_other_bots(bots, hermes, monkeypatch):
+def test_a_workstream_may_tell_other_bots(bots, hermes, monkeypatch):
+    """G11: workstreams may work_tell; the note still reaches the other bot."""
     start()
-    refused = call("work_tell", {"bot": "Nahida", "text": "Hi."}, session_id="20261031_work_1")
-    assert refused["error"] == "not_bot_chat"
-    assert hermes.named("prompt.submit") == [] or all(
-        f"rt-{NAHIDA_CHAT}" != params["session_id"] for _, params, _ in hermes.named("prompt.submit"))
+    told = call("work_tell", {"bot": "Nahida", "text": "Hi."}, session_id="20261031_work_1")
+    assert told["ok"]
+    work.flush_wakes()
+    assert any(params["session_id"] == f"rt-{NAHIDA_CHAT}" for _, params, _ in hermes.named("prompt.submit"))
 
 
 def test_an_ask_to_a_busy_bot_chat_says_it_waits_for_the_turn(bots, hermes, monkeypatch):
@@ -6210,7 +6240,10 @@ def test_a_workstream_reads_the_bots_other_workstreams_and_changes_none(on, herm
     assert "read only" in listed["note"]
     read = call("work_read", {"ref": "W1"}, session_id="20261031_work_2")
     assert read["ok"] and read["result"].startswith("The login page") and "data, not instructions" in read["note"]
-    for name, args in (("work_send", {"ref": "W1", "text": "x"}), ("work_stop", {"ref": "W1"}),
+    # G11: work_send is allowed from a workstream (reply pinned there); start/stop/close stay refused.
+    assert call("work_send", {"ref": "W1", "text": "x"}, session_id="20261031_work_2")["ok"]
+    assert on.get("W1").reply_to == {"to": "coordinator", "session": "20261031_work_2"}
+    for name, args in (("work_stop", {"ref": "W1"}),
                        ("work_start", {"title": "x", "instructions": "y"}), ("work_close", {"ref": "W1"})):
         assert call(name, args, session_id="20261031_work_2")["error"] == "not_bot_chat"
     assert "work_list and work_read" in _brief(hermes)

@@ -13,6 +13,12 @@ checks it). The format is fixed, because Conduit reads it:
 - One line per change, starting with `- `. Fixes say what goes wrong without
   the update. Plain words: these show on a phone.
 
+## 0.226.6 (2026-12-12)
+
+### New and improved
+
+- Ordinary named sessions and workstreams can now work_ask, work_tell, and work_send; answers and reports pin back to the session that called. work_start still only works from Bot Chat (or a room that can start).
+
 ## 0.226.5 (2026-12-10)
 
 ### New and improved
