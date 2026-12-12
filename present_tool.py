@@ -47,7 +47,9 @@ SCHEMA: dict[str, Any] = {
         "live call (\"send it\"): give spoken_yes phrases that fit. Set wait_seconds to wait for the answer "
         "(up to 120); otherwise check later with status. Only \"confirmed\" means go ahead, and only with what "
         "the preview showed. \"declined\" means don't. \"waiting\" or \"expired\" is never a yes: don't act, and "
-        "ask again or ask in chat if it still matters. On \"edit\" the user will send the corrected request "
+        "don't raise the same one again: an expired approval is shown once more by itself when the user next "
+        "opens Conduit (status then gives its replacement_id; cancel the original if it no longer matters). "
+        "Say in chat that it is waiting. On \"edit\" the user will send the corrected request "
         "themselves as a new message: don't act on the original and don't ask again, wait for it. cancel takes "
         "back a prompt you no longer need."
     ),
@@ -184,7 +186,7 @@ def _confirm(store: PresentStore, args: dict[str, Any], session: str, profile: s
     try:
         prompt = store.confirm(args.get("title"), args.get("preview"), args.get("action_label"),
                                spoken_yes=args.get("spoken_yes"), session_id=session,
-                               ttl_minutes=args.get("ttl_minutes"))
+                               ttl_minutes=args.get("ttl_minutes"), retry_once=True)
     except PresentError as error:
         return {"ok": False, "error": error.code, "note": str(error)}
     # Answers the agent hasn't seen yet ride along, taken only once this
@@ -236,6 +238,11 @@ def _nudge(prompt: dict[str, Any], preview: Any, profile: str) -> None:
 def _with_note(prompt: dict[str, Any]) -> dict[str, Any]:
     shown = {key: value for key, value in prompt.items() if key not in ("device", "finished_at")}
     shown["note"] = _NOTES[prompt["status"]]
+    if prompt["status"] == "expired" and prompt.get("replacement_id"):
+        shown["note"] += " A fresh copy was shown: check status with replacement_id."
+    elif prompt["status"] == "expired" and shown.pop("comes_back", False):
+        shown["note"] += (" It will be shown once more when the user next opens Conduit: check status later for "
+                          "replacement_id, don't raise it again, and cancel this id if it no longer matters.")
     if prompt["status"] == "edit" and prompt.get("edit_text"):
         shown["note"] += " What they typed is in edit_text."
     return shown

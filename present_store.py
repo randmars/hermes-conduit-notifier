@@ -152,6 +152,10 @@ MAX_TTL_MINUTES = 24 * 60
 # Answered, expired and cancelled prompts are kept a week so the next chat can
 # still tell what happened.
 FINISHED_TTL_S = 7 * 24 * 3600
+# An approval that expired unanswered comes back once, the next time a Conduit
+# exchanges within this long: the first copy may have run out with no Conduit
+# open (2026-12-11: two approvals expired unseen).
+RETRY_WINDOW_S = 24 * 3600
 # Prompts Hermes may show per hour, as settings changes. Advisory: the
 # dashboard's auth and the route's own limiter are the boundary.
 PER_HOUR = 20
@@ -237,6 +241,9 @@ class PresentStore:
             _trim_devices(state)
             for result in results:
                 _take_result(state, installation, device["features"], result, now)
+            # An approval nobody answered comes back once, now that a
+            # Conduit is here to show it.
+            _retry_expired(state, now)
             # The newest, within a cap only a hand-edited store can exceed.
             shown = [prompt for prompt in state["prompts"] if prompt["status"] == "waiting"
                      and (not prompt.get("maps") or NAVIGATE_FEATURE in device["features"])
@@ -294,16 +301,17 @@ class PresentStore:
         return bool(drawing) and all(feature in device["features"] for device in drawing)
 
     def confirm(self, title: Any, preview: Any, action_label: Any = None, *, spoken_yes: Any = None,
-                session_id: Any = None, ttl_minutes: Any = None, maps: Any = None) -> dict[str, Any]:
+                session_id: Any = None, ttl_minutes: Any = None, maps: Any = None,
+                retry_once: bool = False) -> dict[str, Any]:
         """Keeps a confirm prompt for the phone. Raises PresentError when it
         won't."""
         return self._keep(title, preview, action_label, spoken_yes=spoken_yes, session_id=session_id,
-                          ttl_minutes=ttl_minutes, maps=maps)[0]
+                          ttl_minutes=ttl_minutes, maps=maps, retry_once=retry_once)[0]
 
     def _keep(self, title: Any, preview: Any, action_label: Any = None, *, spoken_yes: Any = None,
               session_id: Any = None, ttl_minutes: Any = None, maps: Any = None,
               room: dict[str, str] | None = None, link: dict[str, Any] | None = None,
-              pc: dict[str, str] | None = None) -> tuple[dict[str, Any], bool]:
+              pc: dict[str, str] | None = None, retry_once: bool = False) -> tuple[dict[str, Any], bool]:
         """A prompt kept for the phone, and whether it's new: a room's ask
         whose question is still waiting in that room is returned instead.
         Everything is checked and kept under one lock."""
@@ -396,6 +404,8 @@ class PresentStore:
             }
             if navigate is not None:
                 prompt["maps"] = navigate
+            if retry_once and not (navigate or room or link or pc):
+                prompt["retry_once"] = True
             if room is not None:
                 prompt["room"] = room
             if link is not None:
@@ -403,7 +413,7 @@ class PresentStore:
             if pc is not None:
                 prompt["pc"] = pc
             state["prompts"].append(prompt)
-            _trim_prompts(state)
+            _trim_prompts(state, now)
             if room is not None:
                 state["room_asked"][room["id"]] = (recent + [now])[-ROOM_ASKS_PER_HOUR:]
             elif link is None and pc is None:
@@ -644,6 +654,13 @@ class PresentStore:
             prompt = _find(state, prompt_id)
             if prompt is None or _elsewhere(prompt):
                 return None
+            # Withdrawing the original prevents a retry or withdraws a
+            # waiting replacement. Never change a recorded answer.
+            prompt.pop("retry_once", None)
+            replacement = _find(state, prompt.get("replacement_id"))
+            if replacement is not None and replacement["status"] == "waiting":
+                replacement.update(status="cancelled", finished_at=int(self.clock()), reported=True)
+                return _shown(replacement)
             if prompt["status"] == "waiting":
                 prompt.update(status="cancelled", finished_at=int(self.clock()))
             prompt["reported"] = True
@@ -858,10 +875,43 @@ def _features(value: Any) -> list[str]:
 def _shown(prompt: dict[str, Any]) -> dict[str, Any]:
     """A prompt as the agent reads it."""
     shown = {key: prompt[key] for key in ("id", "title", "action_label", "status", "created_at", "expires_at")}
-    for key in ("via", "edit_text", "device", "finished_at"):
+    for key in ("via", "edit_text", "device", "finished_at", "replacement_id"):
         if prompt.get(key) not in (None, ""):
             shown[key] = prompt[key]
+    if prompt["status"] == "expired" and prompt.get("retry_once") is True:
+        shown["comes_back"] = True
     return shown
+
+
+def _retry_reserved(prompt: dict[str, Any], now: float) -> bool:
+    """An expired approval still owed its one fresh copy."""
+    return (prompt["status"] == "expired" and prompt.get("retry_once") is True
+            and not prompt.get("replacement_id") and 0 <= now - prompt["expires_at"] < RETRY_WINDOW_S)
+
+
+def _retry_expired(state: dict[str, Any], now: float) -> None:
+    """Each expired approval marked for it gets one fresh copy, with a new id
+    and the same time to answer. Called as a Conduit exchanges, so the copy
+    starts its time while one is there to show it."""
+    prompts = state["prompts"]
+    waiting = sum(p["status"] == "waiting" and not _elsewhere(p) for p in prompts)
+    for original in prompts[:]:
+        if original["status"] != "expired" or not original.get("retry_once"):
+            continue
+        if not _retry_reserved(original, now):
+            original.pop("retry_once")
+            continue  # too old to bring back
+        if waiting >= MAX_WAITING:
+            continue  # next exchange
+        original.pop("retry_once")
+        ttl = original["expires_at"] - original["created_at"]
+        retry = {key: original[key] for key in ("title", "preview", "action_label", "spoken_yes", "session_id")}
+        retry.update(id=secrets.token_urlsafe(12), status="waiting", reported=False, created_at=int(now),
+                     expires_at=int(now) + ttl, replaces_id=original["id"])
+        original["replacement_id"] = retry["id"]
+        prompts.append(retry)
+        waiting += 1
+    _trim_prompts(state, now)
 
 
 def _take_result(state: dict[str, Any], installation: str, features: list[str], result: Any, now: float) -> None:
@@ -915,7 +965,7 @@ def _trim_devices(state: dict[str, Any]) -> None:
         del devices[installation]
 
 
-def _trim_prompts(state: dict[str, Any]) -> None:
+def _trim_prompts(state: dict[str, Any], now: float) -> None:
     """Keeps the newest prompts; finished ones go first, those already reported before the rest, never a waiting
     one or a room's answer its agent hasn't heard (it lasts its week, as one of the newest unheard: _trim_unheard)."""
     _trim_unheard(state)
@@ -923,7 +973,13 @@ def _trim_prompts(state: dict[str, Any]) -> None:
     extra = len(prompts) - MAX_PROMPTS
     if extra <= 0:
         return
-    done = [prompt for prompt in prompts if prompt["status"] != "waiting"
+    # A live retry still needs its original ID for status and withdrawal.
+    # Retain the exact linked row, even if the original expiry was reported;
+    # once the retry is terminal, both rows return to ordinary history.
+    live_retries = {p["id"]: p["replaces_id"] for p in prompts
+                    if p["status"] == "waiting" and p.get("replaces_id")}
+    done = [prompt for prompt in prompts if prompt["status"] != "waiting" and not _retry_reserved(prompt, now)
+            and live_retries.get(prompt.get("replacement_id")) != prompt["id"]
             and not (_elsewhere(prompt) and not prompt["reported"])]
     finished = [prompt["id"] for prompt in sorted(done, key=lambda prompt: not prompt["reported"])][:extra]
     state["prompts"] = [prompt for prompt in prompts if prompt["id"] not in finished]
@@ -995,6 +1051,14 @@ def _prompt(raw: Any, now: float) -> dict[str, Any] | None:
     # A computer's own ask may be answered on the computer itself.
     if raw.get("via") in VIAS or (raw.get("via") == PC_VIA and "pc" in prompt):
         prompt["via"] = raw["via"]
+    if raw.get("retry_once") is True and not (_elsewhere(prompt) or prompt.get("maps")):
+        prompt["retry_once"] = True
+    replacement = raw.get("replacement_id")
+    if isinstance(replacement, str) and _PROMPT_ID.fullmatch(replacement):
+        prompt["replacement_id"] = replacement
+    replaces = raw.get("replaces_id")
+    if isinstance(replaces, str) and _PROMPT_ID.fullmatch(replaces) and not (_elsewhere(prompt) or prompt.get("maps")):
+        prompt["replaces_id"] = replaces
     edit_text = _text(raw.get("edit_text"), MAX_EDIT_TEXT_CHARS)
     if edit_text:
         prompt["edit_text"] = edit_text
@@ -1038,7 +1102,7 @@ def _normalized(raw: Any, now: float) -> dict[str, Any]:
         if prompt is not None and prompt["id"] not in seen_ids:
             seen_ids.add(prompt["id"])
             state["prompts"].append(prompt)
-    _trim_prompts(state)
+    _trim_prompts(state, now)
     asked = raw.get("asked")
     if isinstance(asked, list):
         state["asked"] = [at for at in asked if isinstance(at, (int, float)) and not isinstance(at, bool)
