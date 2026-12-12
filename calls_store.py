@@ -1210,11 +1210,16 @@ class CallStore:
         each with its ``state`` (RING_STATES), so a computer still ringing
         for one answered on the iPhone stops."""
         since = float(after) if isinstance(after, (int, float)) and not isinstance(after, bool) else None
-        # Read before the clock: a ring kept in between is in this answer,
-        # or newer than its ``now`` and in the next one.
-        state = self._load()
-        now = self.clock()
-        rings = [dict(ring) for ring in state["rings"] if since is None or ring["changed"] > since]
+        # A writer timestamps a settlement before atomically replacing the
+        # file. Read the snapshot and cursor under the same lock, so a poll
+        # cannot move past an in-flight settlement it didn't read.
+        with self._file_lock():
+            state = self._load()
+            now = self.clock()
+        # A stop can share the previous cursor's clock tick. Repeating a
+        # settled id is harmless to the client; losing its stop is not.
+        rings = [dict(ring) for ring in state["rings"] if since is None or ring["changed"] > since
+                 or (ring["changed"] == since and ring["state"] != "ringing")]
         if record_computer:
             self._note_computer_at(state["computer_at"])
         return {"rings": rings, "now": now}
@@ -1248,11 +1253,16 @@ class CallStore:
         return _normalized(raw, self.clock())
 
     @contextmanager
-    def _locked(self) -> Iterator[dict[str, Any]]:
-        """Load, let the caller change, then save: all under the file lock."""
+    def _file_lock(self) -> Iterator[None]:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         lock_path = self.path.with_name(f".{self.path.name}.lock")
         with _thread_lock, open(lock_path, "a+b") as handle, _exclusive(handle):
+            yield
+
+    @contextmanager
+    def _locked(self) -> Iterator[dict[str, Any]]:
+        """Load, let the caller change, then save: all under the file lock."""
+        with self._file_lock():
             state = self._load(for_write=True)
             before = _encoded(state)
             yield state

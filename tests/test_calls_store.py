@@ -845,6 +845,61 @@ def test_a_ring_settles_wherever_the_user_acted_on_it(tmp_path):
     assert [entry["outcome"] for entry in store.take_outcomes("s1")] == ["declined"]
 
 
+def test_desktop_poll_does_not_skip_an_answer_being_saved(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+    from threading import Event
+
+    clock = Clock()
+    phone = _store(tmp_path, clock)
+    desktop = _store(tmp_path, clock)
+    phone.add_ring({"id": "watch_aaaaaaaa", "kind": "done", "session_ids": ["s1"]})
+    first = desktop.rings()
+    assert first["rings"][0]["state"] == "ringing"
+
+    saving, resume, polling = Event(), Event(), Event()
+    save = phone._save
+
+    def pause_before_commit(encoded):
+        saving.set()
+        assert resume.wait(5), "test never released the phone's answer"
+        save(encoded)
+
+    def poll():
+        polling.set()
+        return desktop.rings(first["now"])
+
+    monkeypatch.setattr(phone, "_save", pause_before_commit)
+    clock.now += 1
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        answered = pool.submit(phone.set_presence, 90)
+        try:
+            assert saving.wait(5)
+            clock.now += 1  # the next poll's clock is already past the answer's timestamp
+            pending_poll = pool.submit(poll)
+            assert polling.wait(5)
+            try:
+                pending_poll.result(timeout=0.25)
+            except TimeoutError:
+                pass  # the poll may wait for the writer; either way it must not skip the answer
+        finally:
+            resume.set()
+        answered.result(timeout=5)
+        poll_answer = pending_poll.result(timeout=5)
+    next_poll = desktop.rings(poll_answer["now"])
+    assert any(ring["id"] == "watch_aaaaaaaa" and ring["state"] == "answered"
+               for page in (poll_answer, next_poll) for ring in page["rings"])
+
+
+def test_desktop_poll_keeps_an_answer_at_its_exact_cursor(tmp_path):
+    clock = Clock()
+    store = _store(tmp_path, clock)
+    store.add_ring({"id": "watch_aaaaaaaa", "kind": "done", "session_ids": ["s1"]})
+    first = store.rings()
+    store.set_presence(90)  # same clock tick as the reader's cursor
+    assert [(ring["id"], ring["state"]) for ring in store.rings(first["now"])["rings"]] == [
+        ("watch_aaaaaaaa", "answered")]
+
+
 def test_a_call_started_anywhere_answers_the_ring_and_takes_back_its_decline(tmp_path):
     clock = Clock()
     store = _store(tmp_path, clock)
