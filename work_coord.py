@@ -1184,6 +1184,25 @@ def is_question(ref: Any) -> bool:
     return bool(_PROPOSAL.fullmatch(str(ref or "").strip().upper()))
 
 
+# Where a question with no chat of its own came from: the Bot Chat asked it
+# itself (work_propose, or a clarify kept after it ran out). Any other source
+# is a job outside the chats that put it in the store for a card's worker or
+# for itself (the Kanban Needs-you bridge's "kanban", "plugin-missing",
+# "attended"), and that job reads the answer from the store and carries it
+# to whoever asked.
+_BOT_CHAT_SOURCES = ("", "clarify")
+
+
+def asked_by_a_job(row: dict) -> bool:
+    """Whether this question was put in the store by a job outside the
+    bot's chats, for a card's worker or a run of its own: its answer goes
+    back the way the question came (the job reads the store), so the Bot
+    Chat, which never asked it, gets no update telling it to act on it.
+    In four days the Chief of Staff's Bot Chat was sent 150 such turns,
+    145 of them for questions only cards had asked (2026-12-11)."""
+    return not row.get("chat") and (row.get("source") or "") not in _BOT_CHAT_SOURCES
+
+
 def answer_tapped(store: work_store.Store, item: str, answer: str, coordinator: str = "",
                   choice: str = "", note: str = "", *, as_text: bool = False, ingress: Any = None, after: str = "") -> dict:
     """The user's own answer to an open question, tapped on its card in
@@ -1191,7 +1210,7 @@ def answer_tapped(store: work_store.Store, item: str, answer: str, coordinator: 
     is approved or declined, or "answered" with the ``choice`` they picked.
     It returns ``line``, what it tells the chat that asked (``coordinator``:
     the Bot Chat, or the chat the question was asked in), which then acts on
-    it, and ``outbox``, that line's outbox row, written with the answer so a
+    it (none for a question a job outside the chats put in, asked_by_a_job), and ``outbox``, that line's outbox row, written with the answer so a
     restart between the two doesn't lose it. A Bot Chat's no to a question
     it waited on is only kept on its board, as before: nothing was done to
     undo. ``note``: what the user added in their own words, when they
@@ -1213,6 +1232,8 @@ def answer_tapped(store: work_store.Store, item: str, answer: str, coordinator: 
         if as_text:  # approval-looking or typed text is only data; no coordinator line
             coordinator = ""
         coordinator = ""  # headless: no chat wake, the source receipt is the only consumer
+    elif asked_by_a_job(row):
+        coordinator = ""  # the job that asked reads the answer in the store: no Bot Chat turn for it
     choices = work_store.proposal_choices(row)
     if as_text:
         if answer != "answered" or not choice.strip() or len(choice) > REPLY_TEXT_CHARS:
