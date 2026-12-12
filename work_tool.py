@@ -5705,7 +5705,7 @@ def needs_you(session_id: Any, description: Any = None, *, question: bool = Fals
     home, work = _workstream(session_id)
     if work is None or home is None or work.status not in ("starting", "running"):
         return
-    what = _cut(description, 160) if isinstance(description, str) and description.strip() else "an approval"
+    what = _cut(description, 160) if isinstance(description, str) and description.strip() else ("a question" if question else "an approval")
     # Keep what it waits on on the row so a voice-request note can name it; needs_you
     # is not a reported status, so this does not surface as a finished result.
     work_store.Store(home).update(work.ref, status="needs_you", last_result=what,
@@ -5942,7 +5942,7 @@ def answered(session_id: Any) -> None:
     home, work = _workstream(session_id)
     if work is None or home is None or work.status != "needs_you":
         return
-    work_store.Store(home).update(work.ref, status="running", only_if=("needs_you",))
+    work_store.Store(home).update(work.ref, status="running", last_result="", only_if=("needs_you",))
 
 
 # The Work panel (designs/bot-mode-coordinator C.6, C.8): what Conduit shows
@@ -6709,13 +6709,13 @@ SPOKEN_WAIT_NOTE = (
     "still open (from the list, and that more remain if the list says so), and that they answer each in its chat "
     "or on its card in Conduit; if you can't tell what their answer was for, ask them which. You never answer an "
     "approval for them.")
-# When waits exist but every row is unreadable, still withhold bare go-aheads.
+# When the waits can't be read, still withhold bare go-aheads, never named asks.
 SPOKEN_WAIT_FALLBACK = (
-    "A voice model wrote this turn's request, and one or more workstreams appear to wait on the user, but their "
-    "details could not be read. Go by the user's own words under the request. On a bare answer (\"approve\", "
-    "\"yes\", \"I pressed Y\", \"done\") start none of the work the request names, and pass that answer on to no "
-    "workstream; tell the user a wait may still be open and to check Conduit or the workstream's chat. You never "
-    "answer an approval for them.")
+    "A voice model wrote this turn's request, and a workstream may be waiting on the user, but the waits could not "
+    "be read. Go by the user's own words under the request. Where they say what they want, that is the ask, as on "
+    "any turn. On a bare answer (\"approve\", \"yes\", \"I pressed Y\", \"done\") that may be for a wait, start none "
+    "of the work the request names and pass that answer on to no workstream; ask the user what it was for, and to "
+    "check Conduit or the workstream's chat. You never answer an approval for them.")
 
 
 def _spoken_wait_line(work: Any) -> Optional[str]:
@@ -6749,8 +6749,10 @@ def spoken_wait_note(session_id: Any, user_message: Any) -> Optional[str]:
     lines = [line for line in map(_spoken_wait_line, waiting) if line]
     if not lines:
         return SPOKEN_WAIT_FALLBACK if waiting else None
-    more = len(waiting) - SPOKEN_WAIT_ITEMS
-    lines = lines[:SPOKEN_WAIT_ITEMS] + ([f"- and {more} more waiting (work_list shows them)"] if more > 0 else [])
+    lines = lines[:SPOKEN_WAIT_ITEMS]
+    more = len(waiting) - len(lines)  # over the cap, or unreadable
+    if more:
+        lines.append(f"- and {more} more waiting (work_list shows them)")
     return SPOKEN_WAIT_NOTE.format(lines="\n".join(lines))
 
 

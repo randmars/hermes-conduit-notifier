@@ -1316,6 +1316,7 @@ def test_a_voice_request_note_keeps_the_other_waits_when_one_row_cant_be_read(on
     monkeypatch.setattr(work, "_ago", ago)
     note = work.spoken_wait_note(BOT_CHAT, SPOKEN)
     assert len([line for line in note.splitlines() if line.startswith("- W")]) == 1
+    assert "- and 1 more waiting (work_list shows them)" in note
 
 
 def test_the_turn_hook_gives_a_voice_request_the_note_and_survives_its_failure(on, hermes, monkeypatch):
@@ -1329,6 +1330,11 @@ def test_the_turn_hook_gives_a_voice_request_the_note_and_survives_its_failure(o
     work.needs_you("20261031_work_1", "a command")
     told = plugin._pre_llm_call(session_id=BOT_CHAT, turn_id="v1", user_message=SPOKEN, platform="tui")
     assert "W1 “Add the account”" in told["context"] and "pass a bare answer on to no workstream" in told["context"]
+    assert "that is the ask" in work.SPOKEN_WAIT_FALLBACK, "a named ask survives an unreadable store"
+    work.answered("20261031_work_1")
+    assert on.list(active_only=True, limit=-1)[0].last_result == "", "the prompt doesn't outlive the wait"
+    work.needs_you("20261031_work_1", None, question=True)
+    assert on.list(active_only=True, limit=-1)[0].last_result == "a question"
     typed = plugin._pre_llm_call(session_id=BOT_CHAT, turn_id="v2", user_message="I pressed Y.", platform="tui")
     assert "pass a bare answer on to no workstream" not in ((typed or {}).get("context") or "")
 
