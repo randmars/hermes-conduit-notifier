@@ -645,3 +645,30 @@ def test_a_delivery_names_the_profile_the_entry_module_reads(monkeypatch):
     # A copy loaded without the entry module reads it from the home.
     monkeypatch.delattr(package, "_current_profile")
     assert cron_bot_chat._load_profile() == importlib.import_module("conduit_push.session_titles").current_profile()
+
+
+def test_the_same_report_again_is_not_shown_twice(hermes):
+    assert cron_bot_chat.install()
+    assert hermes.delivery.deliver(dict(JOB), "Nothing new on the dispute.", "") is None
+    again = dict(JOB, execution_id="run-8")
+    assert hermes.delivery.deliver(again, "Nothing new on the dispute.", "") is None
+    assert len(hermes.notes) == 1
+    assert again["_bot_chat_delivery_receipts"]["bot-chat:(own)"]["status"] == "unchanged"
+
+
+def test_a_changed_report_a_failure_and_another_job_still_show(hermes):
+    assert cron_bot_chat.install()
+    assert hermes.delivery.deliver(dict(JOB), "Nothing new.", "") is None
+    assert hermes.delivery.deliver(dict(JOB, execution_id="run-8"), "The bank replied.", "") is None
+    assert hermes.delivery.deliver(dict(JOB, execution_id="run-9"), "The bank replied.", "", for_failure=True) is None
+    assert hermes.delivery.deliver(dict(JOB, id="ffff00001111", execution_id="run-1"), "The bank replied.", "") is None
+    assert len(hermes.notes) == 4
+
+
+def test_the_same_report_shows_again_after_a_day(hermes, monkeypatch):
+    assert cron_bot_chat.install()
+    assert hermes.delivery.deliver(dict(JOB), "Nothing new.", "") is None
+    real = cron_bot_chat.time.time
+    monkeypatch.setattr(cron_bot_chat.time, "time", lambda: real() + cron_bot_chat.REPEAT_QUIET_S + 5)
+    assert hermes.delivery.deliver(dict(JOB, execution_id="run-8"), "Nothing new.", "") is None
+    assert len(hermes.notes) == 2
