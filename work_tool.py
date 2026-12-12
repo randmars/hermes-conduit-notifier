@@ -133,6 +133,14 @@ _STEP_KEEP_S = 1800.0
 # Hermes' own bot-to-bot message: a coordinator gives other bots work with work_ask.
 MESSAGE_AGENT = "message_agent"
 WAKE_BATCH_S = 3.0
+# Routine updates (a workstream's report, nobody waiting on it) reach a Bot
+# Chat at most this often: ones that come sooner after the last update wait
+# for that moment and go as one turn, so a run of reports isn't a turn each
+# between the user's own messages (198 of 207 updates in four days carried
+# one line, half of them within five minutes of the one before). Another
+# bot's ask or note, the user's answer and a line the Bot Chat waits on
+# (work_wait) go at once, and take what was waiting with them.
+WAKE_PACE_S = 120.0
 # A work update waits while the Bot Chat runs a turn: Hermes keeps a prompt
 # queued at a busy session in the running turn's history and then runs it
 # again as its own turn, so the coordinator would hear it twice. Checked
@@ -6545,7 +6553,10 @@ def _answer_for_another_chat(home: Path, args: dict, session_id: Any, chat: str)
         done = _app_answer(home, wanted, next(key for key, value in work_coord.APP_ANSWERS.items() if value == status),
                            note=words)
     told = done.pop("told", False)
-    if done.get("ok"):
+    if done.get("ok") and not told and work_coord.asked_by_a_job(asked):
+        done["note"] = (f"Kept: the user's answer to {wanted} is recorded. The job that asked it for a card reads it "
+                        "there and carries it to the card, so do nothing more with it. Tell them in a line.")
+    elif done.get("ok"):
         done["note"] = (f"Kept: the user's answer to {wanted}, which another chat asked, went to that chat, which "
                         "acts on it. Tell them in a line that you passed it on." if told else
                         f"Kept: the user's no to {wanted} stays on your Bot Chat's board, so it isn't asked again. "
@@ -6592,7 +6603,10 @@ def _app_answer(home: Path, item: str, action: str, body: Optional[dict] = None,
     if not headless and not asked.get("chat") and policy(home) == "off":
         return {"ok": False, "error": "off", "note": "Bot workstreams are off for this bot."}
     # Asked before the lock: _bot_chat_of may read the bot's settings.
-    coordinator = "" if headless else (asked.get("chat") or _bot_chat_of(home))
+    # A question a job put in for a card's worker goes back through that job,
+    # not to the Bot Chat, which never asked it (work_coord.asked_by_a_job).
+    by_a_job = not headless and work_coord.asked_by_a_job(asked)
+    coordinator = "" if headless or by_a_job else (asked.get("chat") or _bot_chat_of(home))
     with _app_lock:
         # One about work resolved since the card was drawn has nothing left to decide.
         work_coord.open_questions(store)
@@ -6609,7 +6623,7 @@ def _app_answer(home: Path, item: str, action: str, body: Optional[dict] = None,
                 stale = True
             if current is None or current["status"] != "open" or stale:
                 return {"ok": False, "id": item, "error": "not_now", "note": "Refresh the card before replying."}
-            if not coordinator and not headless:
+            if not coordinator and not headless and not by_a_job:
                 return {"ok": False, "id": item, "error": "not_now", "note": "The chat that asked is unavailable."}
         done = work_coord.answer_tapped(store, item, answer, coordinator, choice, note, as_text=as_text,
                                         ingress=ingress)
@@ -7498,8 +7512,14 @@ def _queue_wake(home: Path, coordinator: str, line: str, kind: str = "work", ite
             _wake_tells.setdefault(key, set()).add(line)
         lines, timer = _wakes.get(key, ([], None))
         lines.append(line)
+        if timer is not None and key in _wake_pacing and _pace_left(key, lines) <= 0:
+            # Something that shouldn't wait joined lines held back for
+            # pace: they all go with it, after the usual short batch.
+            timer.cancel()
+            _wake_pacing.discard(key)
+            timer = None
         if timer is None:
-            timer = threading.Timer(WAKE_BATCH_S, _send_wake, args=(home, coordinator))
+            timer = threading.Timer(WAKE_BATCH_S, _send_wake_paced, args=(home, coordinator))
             timer.daemon = True
             _wakes[key] = (lines, timer)
             timer.start()
@@ -7534,9 +7554,50 @@ def _release_call_lines(home: Path, coordinator: str) -> None:
         _queue_wake(home, coordinator, line, item=item)
 
 
-def _send_wake(home: Path, coordinator: str) -> None:
+def _pace_left(key: tuple[str, str], lines: list[str]) -> float:
+    """How long these lines wait so the Bot Chat's last update isn't
+    followed by another too soon (WAKE_PACE_S); 0 for ones that go now:
+    the first in a while, and any with an ask, a note, the user's answer or
+    a line the Bot Chat waits on. Called under _wake_lock."""
+    last = _wake_sent_at.get(key)
+    if last is None:
+        return 0.0
+    left = WAKE_PACE_S - (time.monotonic() - last)
+    if left <= 0:
+        return 0.0
+    urgent = (_wake_asks.get(key, set()) | _wake_answers.get(key, set()) | _wake_tells.get(key, set()))
+    if any(line in urgent for line in lines):
+        return 0.0
+    with _wait_lock:
+        if any(_wait_tokens.get(line) for line in lines):
+            return 0.0
+    return left
+
+
+def _send_wake_paced(home: Path, coordinator: str) -> None:
+    """A batch's own timer: its lines go unless they follow the last update too soon."""
+    _send_wake(home, coordinator, paced=True)
+
+
+def _send_wake(home: Path, coordinator: str, paced: bool = False) -> None:
+    """Sends a Bot Chat its batched lines as one work update. ``paced``
+    (the batch's own timer): routine lines that follow the last update too
+    soon wait for more to join them (_pace_left); a direct call sends now."""
     key = (str(home), coordinator)
     with _wake_lock:
+        waiting, timer = _wakes.get(key, ([], None))
+        left = _pace_left(key, waiting) if paced and waiting else 0.0
+        if left > 0:
+            # Still in the batch and in the outbox: lines queued meanwhile
+            # join them, an urgent one sends them all (its check finds none
+            # left to wait), and a restart replays them.
+            retry = threading.Timer(left, _send_wake_paced, args=(home, coordinator))
+            retry.daemon = True
+            _wakes[key] = (waiting, retry)
+            _wake_pacing.add(key)
+            retry.start()
+            return
+        _wake_pacing.discard(key)
         lines, _ = _wakes.pop(key, ([], None))
         held_since = _wake_held.pop(key, None)
         # Taken with its lines: an ask queued after this keeps its own mark.
@@ -7596,6 +7657,8 @@ def _send_wake(home: Path, coordinator: str) -> None:
             marked_before = work_coord.ask_wake_sent(store, item)
         status = work_broker.Broker(home).wake(coordinator, text)
         sent = True
+        with _wake_lock:
+            _wake_sent_at[key] = time.monotonic()
         outcome = "queued" if status in ("queued", "streaming", "started") else status or "accepted"
         store.outbox_done(item, outcome)
         for line_item in items:
@@ -7751,6 +7814,10 @@ _wake_items: dict[tuple[str, str], list[str]] = {}
 _finished: set[str] = set()
 # When each held update first found its Bot Chat busy.
 _wake_held: dict[tuple[str, str], float] = {}
+# When each Bot Chat was last sent an update (monotonic), and the ones whose
+# batch is waiting out WAKE_PACE_S (their timer is that wait's).
+_wake_sent_at: dict[tuple[str, str], float] = {}
+_wake_pacing: set[tuple[str, str]] = set()
 # Lines (and outbox rows) of a call's workstreams, held while the call
 # kept with that Bot Chat is on, and the timer that checks on it.
 _call_held: dict[tuple[str, str], list[tuple[str, str]]] = {}
@@ -7784,6 +7851,8 @@ def stop() -> None:
         pending = list(_wakes.values())
         _wakes.clear()
         _wake_held.clear()
+        _wake_sent_at.clear()
+        _wake_pacing.clear()
         checks = list(_call_checks.values())
         _call_checks.clear()
         grace = list(_call_grace)
