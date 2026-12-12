@@ -20,8 +20,11 @@ without the local-chat note keeps its own delivery for every job.
 from __future__ import annotations
 
 import functools
+import hashlib
 import importlib
+import json
 import logging
+import os
 import re
 import threading
 import time
@@ -46,6 +49,11 @@ HEADER = '[Cron job "{name}" report: shown in the chat, no reply asked for]'
 # A turn running in the Bot Chat holds its transcript: a note written from
 # another process waits for it, as long as Hermes waits on its own owner.
 NOTE_WAIT_S = 60.0
+# A job whose report is word for word the one it last showed is not shown
+# again for this long (Rand, 2026-12-12: one job wrote 172 notes in four
+# days, 97 the same as the one before). A failure notice is always shown.
+REPEAT_QUIET_S = 24 * 3600.0
+REPEAT_FILE = "conduit-cron-last-report.json"
 NOTE_RETRY_S = 5.0
 
 # The report in place of one Hermes couldn't redact.
@@ -355,6 +363,41 @@ def _push_unlanded(job: dict, bot_chat: Optional[str], name: str, report: str, k
     _push_note(job, chat, name, report, key, for_failure)
 
 
+def _repeat_state(home: Path) -> dict:
+    try:
+        data = json.loads((home / REPEAT_FILE).read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001 - no file yet, or unreadable: nothing was shown before
+        return {}
+
+
+def _is_repeat(home: Path, job_id: str, text: str, now: float) -> bool:
+    """Whether this job's last shown report was this exact text, within REPEAT_QUIET_S."""
+    last = _repeat_state(home).get(job_id)
+    if not isinstance(last, dict):
+        return False
+    try:
+        fresh = now - float(last.get("at") or 0) < REPEAT_QUIET_S
+    except (TypeError, ValueError):
+        return False
+    return fresh and last.get("sha") == hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _remember_shown(home: Path, job_id: str, text: str, now: float) -> None:
+    """Best effort: a write that fails only means the next same report shows again."""
+    try:
+        state = _repeat_state(home)
+        state[job_id] = {"sha": hashlib.sha256(text.encode("utf-8")).hexdigest(), "at": now}
+        if len(state) > 500:
+            for key in sorted(state, key=lambda k: float((state[k] or {}).get("at") or 0))[:len(state) - 500]:
+                state.pop(key, None)
+        tmp = home / (REPEAT_FILE + ".tmp")
+        tmp.write_text(json.dumps(state))
+        os.replace(tmp, home / REPEAT_FILE)
+    except Exception:  # noqa: BLE001
+        logger.debug("conduit_push: last cron report not recorded", exc_info=True)
+
+
 def show(job: dict, content: str, profile: str, *, for_failure: bool = False,
          in_process: Optional[Callable[[Path], bool]] = None) -> Optional[str]:
     """Just show it: the run's report as a note in the Bot Chat, no turn.
@@ -379,6 +422,12 @@ def show(job: dict, content: str, profile: str, *, for_failure: bool = False,
                 _push_unlanded(job, None, name, report, key, for_failure)
             return f"{target}: no Bot Chat yet, so the report has nowhere to show"
         text = HEADER.format(name=name) + "\n\n" + reference_tags(report)
+        job_id, now = str(job.get("id") or ""), time.time()
+        if job_id and not for_failure and _is_repeat(home, job_id, text, now):
+            # The same words as last time: no note and no push. Hermes still has the run's own record.
+            job.setdefault("_bot_chat_delivery_receipts", {})[target] = {"status": "unchanged", "delivery_id": key}
+            logger.info("Job '%s': report unchanged since it was last shown; not shown again", job_id)
+            return None
         here = in_process(home) if in_process is not None else _owned_here(home)
         error = "its owner runs elsewhere"
         if here:
@@ -396,6 +445,8 @@ def show(job: dict, content: str, profile: str, *, for_failure: bool = False,
             error = _note_from_elsewhere(home, chat, text, key, for_failure)
         if error is None:
             job.setdefault("_bot_chat_delivery_receipts", {})[target] = {"status": "shown", "delivery_id": key}
+            if job_id and not for_failure:
+                _remember_shown(home, job_id, text, now)
             logger.info("Job '%s': report shown in the %s Bot Chat (no turn)", job.get("id", "?"), profile or "own")
             if _own_target(profile):
                 _push_note(job, chat, name, report, key, for_failure)
