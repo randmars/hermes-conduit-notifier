@@ -618,23 +618,51 @@ def open_question_data(store: work_store.Store) -> tuple[list[dict], dict[str, f
     return rows, store.closed_times(refs)
 
 
+def _question_scope_gone(row: dict, closed: dict[str, float], chat_gone: Callable[[str], bool]) -> bool:
+    if chat := row.get("chat"):
+        return chat_gone(chat)
+    refs = work_store.proposal_refs(row)
+    # Work that was already closed when asked still has a decision to make.
+    return bool(refs) and all(ref not in closed or closed[ref] > row["created_at"] for ref in refs)
+
+
+def answer_preflight(store: work_store.Store, item: str) -> dict | None:
+    """Read one exact non-headless proposal in its owning profile, bypassing the feed.
+
+    Missing, non-open, source-owned or stale proposals are not answerable here.
+    Only the selected, unchanged open row may be withdrawn for stale chat/work
+    scope. This does not retry or deliver ingress, or touch answer receipts.
+
+    Compare the returned row with the revision shown to the user before calling
+    answer_tapped. Its store write atomically checks that the row is still open,
+    not that the revision matches: an intervening reword can still be answered
+    if the answer remains valid. Preflight and answer are not one transaction.
+    """
+    if not store.path.is_file():
+        return None
+    with store.read_snapshot() as snapshot:
+        row = snapshot.proposal(item)
+        if row is None or row["status"] != "open" or row.get("source") in (
+                "headless", "headless_free", "headless_notice"):
+            return None
+        closed = snapshot.closed_times(work_store.proposal_refs(row)) if not row.get("chat") else {}
+    if _question_scope_gone(row, closed, lambda chat: _chat_gone(store.home, chat)):
+        store.proposal_withdraw_if_unchanged(row)
+        return None
+    return row
+
+
 def current_questions(store: work_store.Store, rows: list[dict], closed: dict[str, float]) -> list[dict]:
     """Check live chat deletion and withdraw outside the registry read transaction."""
     _retry_headless_answers(store)  # answered rows are not open: retry them on every feed read
-    gone = set()
     deleted_chats = {}
-    for row in rows:
-        chat = row.get("chat")
-        if chat:
-            if chat not in deleted_chats:
-                deleted_chats[chat] = _chat_gone(store.home, chat)
-            if deleted_chats[chat]:
-                gone.add(row["id"])
-            continue
-        refs = work_store.proposal_refs(row)
-        # Work that was already closed when asked still has a decision to make.
-        if refs and all(ref not in closed or closed[ref] > row["created_at"] for ref in refs):
-            gone.add(row["id"])
+
+    def chat_gone(chat: str) -> bool:
+        if chat not in deleted_chats:
+            deleted_chats[chat] = _chat_gone(store.home, chat)
+        return deleted_chats[chat]
+
+    gone = {row["id"] for row in rows if _question_scope_gone(row, closed, chat_gone)}
     if any(row.get("source") in ("headless", "headless_free", "headless_notice") for row in rows):
         # The source (Kanban claim/owner/typed wait, cron fire, Macro admission) is re-read on every
         # native feed read: a question whose source moved on is revoked here, not at reply only.

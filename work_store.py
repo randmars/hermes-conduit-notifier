@@ -1090,6 +1090,15 @@ class Store:
             con.executemany("UPDATE proposals SET status = 'withdrawn', answered_at = ? WHERE id = ? AND "
                             "status = 'open'", [(time.time(), item) for item in items])
 
+    def proposal_withdraw_if_unchanged(self, expected: dict) -> None:
+        """Withdraw just the open proposal revision the caller checked."""
+        with self._db() as con:
+            row = con.execute("SELECT * FROM proposals WHERE id = ? AND status = 'open'",
+                              (expected["id"],)).fetchone()
+            if row is not None and dict(row) == expected:
+                con.execute("UPDATE proposals SET status = 'withdrawn', answered_at = ? WHERE id = ?",
+                            (time.time(), expected["id"]))
+
     def outbox_done(self, item: str, outcome: str) -> None:
         with self._db() as con:
             con.execute("UPDATE outbox SET accepted_at = ?, outcome = ? WHERE id = ?",
