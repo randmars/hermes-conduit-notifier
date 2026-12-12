@@ -995,7 +995,10 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
             since = time.time() - 30 * 86400
             # G82: cross-card 30d history via tracked work_propose_repeat_gate
             try:
-                from work_propose_repeat_gate import check_repeat
+                try:
+                    from .work_propose_repeat_gate import check_repeat  # live plugin: a package
+                except ImportError:
+                    from work_propose_repeat_gate import check_repeat
                 again = check_repeat(text, choices, store.proposals_answered(since=since, limit=1000))
             except Exception:
                 history = list(store.proposals_answered(since=since, limit=1000))
