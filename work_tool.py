@@ -223,6 +223,13 @@ IN_WORKSTREAM = ("A workstream can't start new work here, so nothing was started
 # Ordinary named sessions (and workstreams) may ask, tell and send; the reply
 # is pinned to the session that called (G11).
 NAMED_SESSION_WORK = frozenset({"work_ask", "work_tell", "work_send"})
+# A workstream may work_send only to itself (continue its own task). Sending
+# into another workstream is refused: that would re-pin reports and open a
+# loop of workstream-to-workstream traffic (Lin PR #30).
+WORKSTREAM_SEND_OTHER = (
+    "A workstream can only work_send to itself (this task). To reach another open "
+    "workstream, say so in your report and end your turn so your coordinator can send it."
+)
 OFF = ("Bot workstreams are off for this bot, so nothing was started. The user can turn them on in Conduit "
        "(Edit Bot > Work) or with `hermes conduit-push work on`.")
 NO_SUCH = ("There's no {ref} in this bot's work. Name work by its ref from work_list (W1, A1); session ids and "
@@ -294,9 +301,9 @@ BOT_OFF = ("{name}'s workstreams are off, so it takes no {what}: it runs as a pl
 MEMORY = "memory"
 MEMORY_IN_WORKSTREAM = ("A workstream doesn't save to this bot's memory, so nothing was saved. Put what's worth "
                         "keeping in your report: your coordinator decides what to remember.")
-MESSAGE_AGENT_IN_WORKSTREAM = ("A workstream doesn't message other bots itself, so nothing was sent. Say in your "
-                               "report which bot and what you need, and end your turn: your coordinator asks it "
-                               "for you, and the answer comes back here.")
+MESSAGE_AGENT_IN_WORKSTREAM = ("A workstream doesn't use message_agent. Ask or tell the other bot with work_ask "
+                               "or work_tell (the reply comes back here). For a new workstream on another bot, say "
+                               "which bot and what in your report and end your turn so your coordinator can start it.")
 BRIDGE_BLOCK = ("That tool_call couldn't be read, so it didn't run. Give it the tool's name and its arguments as an "
                 'object, like tool_call {"name": "work_start", "arguments": {"title": "Login bug", "instructions": '
                 '"Find out why the login page is slow."}}, and never put a tool_call inside another.')
@@ -430,7 +437,8 @@ SCHEMAS: dict[str, dict] = {
     },
     "work_start": {
         "name": "work_start",
-        "description": ("Start a workstream: a background chat of this bot's that does a task for you. "
+        "description": ("Start a workstream from the Bot Chat or a group room only (not from a named session "
+                        "or another workstream): a background chat of this bot's that does a task for you. "
                         "It has this bot's tools, and you stay free to talk with the user meanwhile. Give it a short title and full "
                         "instructions. Its result comes back to you as a work update; started from a group room, it's "
                         "posted back in that room for you to pass on. If open work looks like the "
@@ -953,8 +961,9 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
             # (Eric, 2026-11-21): its answer comes back to that chat.
             return (_answer_for_another_chat(home, args, session_id, chat)
                     or work_coord.propose(home, work_store.Store(home), args, session_id, chat=chat))
-        # Named sessions (and workstreams above) may ask, tell and send; the
-        # answer/report is pinned to this session (G11). Rooms keep room_work.
+        # Named sessions (and workstreams above) may ask, tell and send; asks
+        # pin replies here (G11). work_send only re-pins work this session
+        # already owns. Rooms keep room_work.
         if room is None and name in NAMED_SESSION_WORK and chat and not _is_child(chat) and not _from_a_peer(chat):
             pass
         elif room is None:
@@ -976,7 +985,7 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
     if name == "work_reply":
         return _reply(home, store, args)
     if name == "work_tell":
-        return _tell(home, store, args, str(session_id).strip())
+        return _tell(home, store, args)
     if name == "work_close":
         _sweep(home, store)  # after recovery, which mustn't continue what this closes
         work = store.get(args.get("ref"))
@@ -1044,13 +1053,22 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
         if count:
             return {"ok": False, "ref": work.ref, "error": "too_many",
                     "note": work_coord.TOO_MANY.format(ref=work.ref, count=count)}
-    # Its next report goes where it was last sent from: this room, this named
-    # session, or the Bot Chat (G11). Set before the send, so a turn that ends
-    # first, or a restart's lost-send notice, reaches whoever sent it; put back
-    # if nothing was sent.
+    # Workstream callers may only send into themselves (Lin PR #30 lead 3).
+    caller_work = _workstream(session_id, home)[1]
+    if (caller_work is not None and work.kind == "workstream"
+            and work.ref != caller_work.ref):
+        return {"ok": False, "ref": work.ref, "error": "workstream_other",
+                "note": WORKSTREAM_SEND_OTHER}
+    # Its next report goes where it was last sent from when this session may
+    # re-pin (room, Bot Chat, or work already owned here). Set before the send
+    # so a turn that ends first, or a restart's lost-send notice, reaches
+    # whoever should hear it; put back if nothing was sent.
     here = _room_reply(room) if room is not None else {"to": "coordinator", "session": str(session_id).strip()}
     before = work.reply_to or {}
-    moved = before != here
+    # Rooms and the Bot Chat may re-pin. A named session or workstream only
+    # re-pins work it already owns (coordinator or existing pin is this
+    # session) — not a Bot Chat workstream's reports (Lin PR #30 lead 1).
+    moved = before != here and _may_repin(home, session_id, work, room, before)
     if moved:
         work = store.update(work.ref, reply_to=here) or work
     sent: dict = {}
@@ -2227,10 +2245,9 @@ def _ask(home: Path, store: work_store.Store, args: dict, coordinator: str) -> d
             "note": f"Asked {name} ({asked.ref}). The answer comes back {where}. Don't wait for it.{still}{busy}"}
 
 
-def _tell(home: Path, store: work_store.Store, args: dict, coordinator: str = "") -> dict:
+def _tell(home: Path, store: work_store.Store, args: dict) -> dict:
     """A note to another bot's Bot Chat that needs no answer: no ask on
-    either side, so it holds no slot in a chain (issue 2395). ``coordinator``
-    is the session that sent it (G11): a delivery failure is told back there."""
+    either side, so it holds no slot in a chain (issue 2395)."""
     text = str(args.get("text") or "").strip()
     if not text:
         return {"ok": False, "error": "missing", "note": "Say what to tell it."}
@@ -2370,16 +2387,78 @@ def _deliver_answer(asker_home: Path, asker_store: work_store.Store, theirs: wor
     return f"{asker}'s Bot Chat" if chat and chat == bot_chat else f"{asker}'s asking session"
 
 
+def _may_repin(home: Path, session_id: Any, work: work_store.Work, room: Any, before: dict) -> bool:
+    """Whether this sender may update work.reply_to on work_send."""
+    if room is not None:
+        return True
+    if is_bot_chat(session_id, home):
+        return True
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    if str(work.coordinator or "").strip() == sid:
+        return True
+    if before.get("to") == "coordinator" and str(before.get("session") or "").strip() == sid:
+        return True
+    # A workstream sending into itself may pin reports to its own chat.
+    if work.kind == "workstream" and str(work.session_id or "").strip() == sid:
+        return True
+    return False
+
+
+def _session_open(home: Path, session_id: str) -> bool:
+    """Whether ``session_id`` still looks open on this bot.
+    Missing or unreadable state is treated as open so a pin is not dropped
+    on a transient failure. A row with end_reason, or a populated sessions
+    table that no longer lists the id, means closed."""
+    session_id = str(session_id or "").strip()
+    if not session_id or home is None:
+        return False
+    import sqlite3
+    path = Path(home) / "state.db"
+    if not path.exists():
+        return True
+    try:
+        db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1.0)
+    except sqlite3.Error:
+        return True
+    try:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
+        if "id" not in columns:
+            return True
+        if "end_reason" in columns:
+            row = db.execute("SELECT end_reason FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        else:
+            row = db.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if row is None:
+            # Empty table: unknown (tests often have no sessions rows). Populated
+            # without this id: the chat was removed.
+            any_row = db.execute("SELECT 1 FROM sessions LIMIT 1").fetchone()
+            return any_row is None
+        if "end_reason" in columns and row[0]:
+            return False
+        return True
+    except sqlite3.Error:
+        return True
+    finally:
+        db.close()
+
+
 def _asking_session(home: Path, ask: work_store.Work) -> str:
     """The chat that should hear an ask's answer or failure: the session on
-    reply_to when the ask was pinned there (G11 named session), else the
-    ask's coordinator, else this bot's Bot Chat."""
+    reply_to when the ask was pinned there and that session is still open
+    (G11 named session); if the pin is gone, fall back to an open
+    coordinator, then this bot's Bot Chat (Lin PR #30 lead 2)."""
     target = ask.reply_to or {}
+    pinned = ""
     if target.get("to") == "coordinator":
         pinned = str(target.get("session") or "").strip()
-        if pinned:
+        if pinned and _session_open(home, pinned):
             return pinned
-    return str(ask.coordinator or "").strip() or _bot_chat_of(home)
+    coord = str(ask.coordinator or "").strip()
+    if coord and coord != pinned and _session_open(home, coord):
+        return coord
+    return _bot_chat_of(home)
 
 
 def _decline(home: Path, store: work_store.Store, ask: work_store.Work) -> dict:

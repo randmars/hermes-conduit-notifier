@@ -653,7 +653,7 @@ def test_a_workstream_asking_another_bot_pins_the_answer_to_that_workstream(bots
 
 
 def test_a_named_session_may_ask_tell_and_send(bots, hermes, monkeypatch):
-    """G11: ordinary named sessions (not Bot Chat) may ask, tell and send; replies pin back."""
+    """G11: ordinary named sessions may ask/tell/send; ask/tell pin replies here."""
     start()
     asked = call("work_ask", {"bot": "Nahida", "text": "Status?"}, session_id=OTHER_CHAT)
     assert asked["ok"] and store_mod.Store(bots["hermes"]).get("A1").reply_to == {
@@ -662,17 +662,68 @@ def test_a_named_session_may_ask_tell_and_send(bots, hermes, monkeypatch):
     assert told["ok"]
     # work_start still Bot Chat only from a named ordinary session.
     assert call("work_start", {"title": "x", "instructions": "y"}, session_id=OTHER_CHAT)["error"] == "not_bot_chat"
-    # work_send from the named session pins reply_to so the next report lands there.
+    # work_send is allowed, but does not steal a Bot Chat workstream's report pin (Lin lead 1).
     store_mod.Store(bots["hermes"]).update("W1", status="done", last_result="ok")
+    before = store_mod.Store(bots["hermes"]).get("W1").reply_to
     sent = call("work_send", {"ref": "W1", "text": "One more."}, session_id=OTHER_CHAT)
     assert sent["ok"]
-    assert store_mod.Store(bots["hermes"]).get("W1").reply_to == {"to": "coordinator", "session": OTHER_CHAT}
+    assert store_mod.Store(bots["hermes"]).get("W1").reply_to == before
+
+
+
+def test_named_session_work_send_does_not_steal_bot_chat_pin(bots, hermes, monkeypatch):
+    """Lin lead 1: named-session work_send must not re-pin Bot Chat workstream reports."""
+    start()
+    store = store_mod.Store(bots["hermes"])
+    store.update("W1", status="done", last_result="ok")
+    bot_pin = {"to": "coordinator", "session": BOT_CHAT}
+    assert store.get("W1").reply_to == bot_pin
+    sent = call("work_send", {"ref": "W1", "text": "nudge"}, session_id=OTHER_CHAT)
+    assert sent["ok"]
+    assert store.get("W1").reply_to == bot_pin
+    # Already-owned pin may stay on this named session.
+    store.update("W1", reply_to={"to": "coordinator", "session": OTHER_CHAT})
+    assert call("work_send", {"ref": "W1", "text": "again"}, session_id=OTHER_CHAT)["ok"]
+    assert store.get("W1").reply_to == {"to": "coordinator", "session": OTHER_CHAT}
+
+
+def test_asking_session_falls_back_to_bot_chat_when_pin_closed(bots, hermes, monkeypatch):
+    """Lin lead 2: closed pinned session must not swallow the answer."""
+    start()
+    asked = call("work_ask", {"bot": "Nahida", "text": "Haiku?"}, session_id=OTHER_CHAT)
+    assert asked["ok"]
+    store = store_mod.Store(bots["hermes"])
+    out = store.get("A1")
+    assert out.reply_to == {"to": "coordinator", "session": OTHER_CHAT}
+    # Pin session is closed / gone.
+    monkeypatch.setattr(work, "_session_open", lambda home, sid: sid != OTHER_CHAT)
+    assert work._asking_session(bots["hermes"], out) == BOT_CHAT
+    monkeypatch.setattr(work, "_coordinator_busy", lambda home, chat: False)
+    hermes.calls.clear()
+    # Bot Chat must be live so the fallback wake can land.
+    hermes.live(BOT_CHAT)
+    as_bot(monkeypatch, bots, "nahida")
+    answered = call("work_reply", {"ref": "A1", "text": "Soft leaves."}, session_id=NAHIDA_CHAT)
+    assert answered["ok"]
+    work.flush_wakes()
+    # Answer wake lands on Bot Chat, not the gone pin.
+    assert any(p.get("session_id") == f"rt-{BOT_CHAT}" and "answered your ask" in p.get("text", "")
+               for _, p, _ in hermes.named("prompt.submit"))
+
+
+def test_workstream_cannot_send_to_another_workstream(bots, hermes, monkeypatch):
+    """Lin lead 3: no uncapped workstream-to-workstream work_send."""
+    start()
+    start("Second", "Other task.")
+    refused = call("work_send", {"ref": "W1", "text": "hi from W2"}, session_id="20261031_work_2")
+    assert refused["error"] == "workstream_other"
+    assert "can only work_send to itself" in refused["note"]
 
 
 def test_a_workstream_cant_message_other_bots_directly(bots, hermes, monkeypatch):
     start()
     block = work.tool_block("20261031_work_1", "message_agent", {"agent": "nahida", "message": "hi"})
-    assert block["action"] == "block" and "your coordinator asks it for you" in block["message"]
+    assert block["action"] == "block" and "work_ask" in block["message"] and "message_agent" in block["message"].lower()
     bridged = work.tool_block("20261031_work_1", "tool_call", {"name": "message_agent", "arguments": {}})
     assert bridged["action"] == "block"
     nested = {"name": "tool_call", "arguments": {"name": "message_agent", "arguments": {"agent": "nahida"}}}
@@ -6240,9 +6291,15 @@ def test_a_workstream_reads_the_bots_other_workstreams_and_changes_none(on, herm
     assert "read only" in listed["note"]
     read = call("work_read", {"ref": "W1"}, session_id="20261031_work_2")
     assert read["ok"] and read["result"].startswith("The login page") and "data, not instructions" in read["note"]
-    # G11: work_send is allowed from a workstream (reply pinned there); start/stop/close stay refused.
-    assert call("work_send", {"ref": "W1", "text": "x"}, session_id="20261031_work_2")["ok"]
-    assert on.get("W1").reply_to == {"to": "coordinator", "session": "20261031_work_2"}
+    # G11 + Lin lead 3: workstream may not work_send into another workstream.
+    other = call("work_send", {"ref": "W1", "text": "x"}, session_id="20261031_work_2")
+    assert other["error"] == "workstream_other"
+    assert on.get("W1").reply_to in (None, {}) or (on.get("W1").reply_to or {}).get("session") != "20261031_work_2"
+    # Self-send is allowed and may pin reports to this workstream.
+    on.update("W2", status="done", last_result="ok")
+    self_send = call("work_send", {"ref": "W2", "text": "continue"}, session_id="20261031_work_2")
+    assert self_send["ok"]
+    assert on.get("W2").reply_to == {"to": "coordinator", "session": "20261031_work_2"}
     for name, args in (("work_stop", {"ref": "W1"}),
                        ("work_start", {"title": "x", "instructions": "y"}), ("work_close", {"ref": "W1"})):
         assert call(name, args, session_id="20261031_work_2")["error"] == "not_bot_chat"
