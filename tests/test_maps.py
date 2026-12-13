@@ -470,6 +470,24 @@ def test_saved_places_and_transit_routes_need_the_phone(home, apple):
     assert apple.urls == []
 
 
+@pytest.mark.parametrize("delivered,error", [(True, "timeout"), (False, "not_set_up")])
+@pytest.mark.parametrize("mode,host_allowed", [("driving", True), ("driving", False), ("transit", True)])
+def test_saved_place_phone_miss_only_suggests_supported_host_retry(home, apple, monkeypatch,
+                                                                    delivered, error, mode, host_allowed):
+    _shared(home, fix=fix("significant"), sharing=maps_sharing(maps_host=host_allowed))
+    monkeypatch.setattr(maps, "client", FakeClient({"delivered": delivered}))
+    args = {"action": "directions", "from": "51.5,-0.12", "to": "Home", "mode": mode}
+    answer = _call(args)
+    assert answer["error"] == error
+    assert ("authorized" in answer["note"]) == (host_allowed and mode == "driving")
+    assert apple.urls == []
+    apple.answers["search"] = {"results": [BOOTS]}
+    apple.answers["directions"] = {"routes": [{"name": "A10", "durationSeconds": 900, "distanceMeters": 5000}]}
+    retry = _call({**args, "to": "123 Oxford St, London"})
+    assert retry["ok"] == (host_allowed and mode == "driving")
+    assert bool(apple.urls) == retry["ok"]
+
+
 def test_the_phone_answers_me_first_and_the_host_steps_in_when_it_cant(home, apple, monkeypatch):
     _shared(home, fix=fix("significant"))
     monkeypatch.setattr(maps, "client", FakeClient({"accepted": True, "delivered": False}))

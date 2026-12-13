@@ -86,8 +86,10 @@ Order for directions / leave-by from home (or work):
    an existing, authorized address record for the user. Do **not** ask again
    when the address is already recorded and available for this purpose.
 3. Retry `conduit_maps` `directions` / `travel_times` with that plain street
-   address as `from` or `to` (host Apple Maps can resolve text addresses
-   without live sharing).
+   address as `from` or `to` only if the host is configured and permitted to
+   answer that request. A literal address needs no live sharing, but any
+   remaining `"me"` endpoint still needs a recent shared position. Transit
+   directions and phone-only sharing settings still require the iPhone.
 4. Only if no authorized record has an address, ask once — or offer turning
    sharing on solely for live `"me"`, not as a substitute for a known home.
 
