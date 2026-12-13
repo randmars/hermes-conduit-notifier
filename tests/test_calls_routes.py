@@ -402,6 +402,20 @@ def test_the_waiting_list_names_every_chat_hermes_waits_on_but_workstreams(paire
     assert http.get(f"{BASE}/waiting").json() == {"ok": True, "waiting": [], "gateway_id": "g"}
 
 
+def test_waiting_feed_mixes_interrupted_with_an_approval_and_stays_profile_local(paired):
+    calls = api.hermes_calls._calls_store().CallStore(paired)
+    calls.note_waiting("approval-session", "approval", description="Review?", title="Review")
+    store_type = api.core._plugin_package_module("work_store").Store
+    store = store_type(paired)
+    row = store.add("workstream", title="Build — interrupted", session_id="work-session", status="running")
+    row = store.update(row.ref, status="interrupted")
+    store_type(paired / "other").add("workstream", title="Other profile", session_id="other", status="interrupted")
+    feed = _http().get(f"{BASE}/waiting").json()["waiting"]
+    assert [item["kind"] for item in feed] == ["interrupted", "approval"]
+    assert feed[0] == {"kind": "interrupted", "id": row.interruption_id, "session_ids": ["work-session"],
+                       "at": row.updated_at, "title": row.title, "work_ref": row.ref}
+
+
 def test_the_waiting_list_names_no_gateway_for_an_unpaired_profile(home):
     # The card's answer can't be sealed without it: Conduit then uses the
     # gateway the host reported for the profile (hermes-conduit#2683).

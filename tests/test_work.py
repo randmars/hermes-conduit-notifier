@@ -318,6 +318,220 @@ def test_a_restart_marks_running_work_interrupted(home):
     assert store.get("W1").status == "running"
 
 
+def test_interrupted_waits_is_read_only_scoped_and_excludes_non_resumable_work(home, monkeypatch):
+    first = store_mod.Store(home)
+    resumable = first.add("workstream", title="Verbatim title", session_id="session-a", status="running")
+    first.update(resumable.ref, status="interrupted")
+    stopped = first.add("workstream", title="Stopped", session_id="session-b", status="stopped")
+    resolved = first.add("workstream", title="Resolved", session_id="session-c", status="interrupted")
+    first.update(resolved.ref, closed_at=1.0)
+    first.add("ask_out", title="Other kind", session_id="session-d", status="waiting")
+    other_home = home / "other"
+    other = store_mod.Store(other_home)
+    other_work = other.add("workstream", title="Other profile", session_id="other-session", status="running")
+    other.update(other_work.ref, status="interrupted")
+    before = first.get(resumable.ref).interruption_id
+    monkeypatch.setattr(work, "_sweep", lambda *args: (_ for _ in ()).throw(AssertionError("swept")))
+
+    listed = work.interrupted_waits(home)
+    assert listed == [{"id": before, "kind": "interrupted", "session_ids": ["session-a"],
+                       "title": "Verbatim title", "at": first.get(resumable.ref).updated_at,
+                       "work_ref": resumable.ref}]
+    assert work.interrupted_waits(other_home)[0]["work_ref"] == other_work.ref
+    assert first.get(resumable.ref).interruption_id == before
+
+
+def test_continue_wait_id_is_one_shot_and_reinterruption_gets_a_new_id(on, hermes):
+    start()
+    on.update("W1", status="interrupted")
+    interruption_id = work.interrupted_waits(on.home)[0]["id"]
+    assert work.app_act(on.home, "W1", "continue", {"interruption_id": interruption_id})["ok"]
+    assert work.app_act(on.home, "W1", "continue", {"interruption_id": interruption_id})["error"] == "invalid"
+    on.update("W1", status="interrupted")
+    newer = work.interrupted_waits(on.home)[0]["id"]
+    assert newer != interruption_id
+    assert work.app_act(on.home, "W1", "continue", {"interruption_id": interruption_id})["error"] == "invalid"
+    assert work.app_act(on.home, "W1", "continue", {"interruption_id": 3})["error"] == "invalid"
+    assert work.app_act(on.home, "W1", "continue")["ok"]  # older Work panel clients
+
+
+@pytest.mark.parametrize("reason,timed_out,submitted", [
+    ("SESSION_OWNER_UNCONFIRMED", False, False), ("", True, True), ("", True, False),
+])
+def test_interrupted_continue_is_not_reoffered_after_a_lost_receipt(on, hermes, monkeypatch,
+                                                                  reason, timed_out, submitted):
+    start()
+    on.update("W1", status="interrupted")
+    first, = work.interrupted_waits(on.home)
+    broker = sys.modules["conduit_push.work_broker"]
+    attempts = []
+
+    def lost_receipt(*args, **kwargs):
+        attempts.append(args)
+        error = broker.BrokerError("No receipt", reason=reason, timed_out=timed_out)
+        error.submitted = submitted
+        raise error
+
+    monkeypatch.setattr(broker.Broker, "send", lost_receipt)
+    answer = work.app_act(on.home, "W1", "continue", {"interruption_id": first["id"]})
+    assert answer["error"] == ("maybe_sent" if reason or submitted else "hermes")
+    if not reason and not submitted:
+        assert len(work.interrupted_waits(on.home)) == 1  # nothing sent; retry remains possible
+        return
+    assert work.interrupted_waits(on.home) == []
+    assert "continue" not in answer["work"]["actions"]
+    held = store_mod.Store(on.home).get("W1")
+    assert held.continue_unconfirmed
+    work._recover_one(on.home, on, broker.Broker(on.home), held, "continue", None)
+    assert not work.app_act(on.home, "W1", "continue", {"interruption_id": first["id"]})["ok"]
+    assert not work.app_act(on.home, "W1", "continue", {"interruption_id": held.interruption_key})["ok"]
+    assert work.app_act(on.home, "W1", "continue")["error"] == "maybe_sent"
+    assert len(attempts) == 1
+    assert not on.outbox_pending()
+    work.turn_started(WORKER_1)
+    on.update("W1", status="interrupted")  # later interruption after observed turn
+    latest, = work.interrupted_waits(on.home)
+    assert latest["id"] != first["id"]
+
+
+def test_interruption_from_before_the_schema_change_can_continue_without_read_migration(on, hermes):
+    import sqlite3
+
+    start()
+    on.update("W1", status="interrupted")
+    with sqlite3.connect(on.path) as connection:
+        connection.execute("ALTER TABLE work DROP COLUMN interruption_id")
+        connection.execute("ALTER TABLE work DROP COLUMN interruption_manual")
+        connection.execute("ALTER TABLE work DROP COLUMN continue_unconfirmed")
+    before = on.path.read_bytes()
+    rows = work.interrupted_waits(on.home)
+    assert rows and rows[0]["id"].startswith("iw_")
+    assert work.interrupted_waits(on.home) == rows
+    assert on.path.read_bytes() == before
+    assert work.app_act(on.home, "W1", "continue", {"interruption_id": rows[0]["id"]})["ok"]
+
+
+def test_stale_snapshot_cannot_dispatch_after_another_claim(on, hermes):
+    start()
+    snapshot = on.update("W1", status="interrupted")
+    other = store_mod.Store(on.home)
+    assert other.reopen("W1", running_limit=on.max_running(), interruption=snapshot)
+    newer = other.update("W1", status="interrupted")
+    assert newer.interruption_key != snapshot.interruption_key
+    # Model the other process winning after the in-process app check.
+    refusal = work._deliver(on, None, snapshot, "continue", "after", exact_interruption=True)
+    assert refusal["error"] == "invalid"
+    assert on.get("W1") == newer
+
+
+@pytest.mark.parametrize("tap", ["exact", "legacy"])
+def test_restart_snapshot_cannot_dispatch_after_interactive_continue(on, hermes, monkeypatch, tap):
+    start()
+    snapshot = on.update("W1", status="interrupted", turn_at=1.0)
+    other = store_mod.Store(on.home)
+    sent = []
+
+    def send(_broker, session, text, *_args, **_kwargs):
+        sent.append(session)
+        return "started", session
+
+    monkeypatch.setattr(broker_mod.Broker, "send", send)
+    body = {"interruption_id": snapshot.interruption_key} if tap == "exact" else {}
+    assert work.app_act(on.home, "W1", "continue", body)["ok"]
+    work._recover_one(on.home, other, broker_mod.Broker(on.home), snapshot, "continue", None)
+    assert sent == [snapshot.session_id]
+
+
+@pytest.mark.parametrize("tap", ["exact", "legacy"])
+def test_interactive_continue_cannot_dispatch_after_restart_claim(on, hermes, monkeypatch, tap):
+    start()
+    snapshot = on.update("W1", status="interrupted", turn_at=1.0)
+    other = store_mod.Store(on.home)
+    uncertain = work._app_uncertain
+    sent = []
+
+    def send(_broker, session, text, *_args, **_kwargs):
+        sent.append(session)
+        return "started", session
+
+    def interleave(store, row):
+        monkeypatch.setattr(work, "_app_uncertain", uncertain)
+        work._recover_one(on.home, other, broker_mod.Broker(on.home), snapshot, "continue", None)
+        return uncertain(store, row)
+
+    monkeypatch.setattr(broker_mod.Broker, "send", send)
+    monkeypatch.setattr(work, "_app_uncertain", interleave)
+    body = {"interruption_id": snapshot.interruption_key} if tap == "exact" else {}
+    assert not work.app_act(on.home, "W1", "continue", body)["ok"]
+    assert sent == [snapshot.session_id]
+
+
+def test_restart_claim_checks_hold_even_when_snapshot_predates_it(on, hermes, monkeypatch):
+    start()
+    snapshot = on.update("W1", status="interrupted", turn_at=1.0)
+    held = on.update("W1", continue_unconfirmed=True)
+    assert held.interruption_key == snapshot.interruption_key
+    other = store_mod.Store(on.home)
+    sent = []
+
+    def send(_broker, session, text, *_args, **_kwargs):
+        sent.append(session)
+        return "started", session
+
+    monkeypatch.setattr(broker_mod.Broker, "send", send)
+    work._recover_one(on.home, other, broker_mod.Broker(on.home), snapshot, "continue", None)
+    assert sent == []
+    assert on.get("W1") == held
+
+
+@pytest.mark.parametrize("submitted", [True, False])
+def test_restart_continue_lost_receipt_holds_only_if_sent(on, hermes, monkeypatch, submitted):
+    start()
+    snapshot = on.update("W1", status="interrupted", turn_at=1.0)
+    attempts = []
+
+    def no_receipt(_broker, session, text, *_args, **_kwargs):
+        attempts.append(session)
+        error = broker_mod.BrokerError("No receipt", timed_out=True)
+        error.submitted = submitted
+        raise error
+
+    monkeypatch.setattr(broker_mod.Broker, "send", no_receipt)
+    other = store_mod.Store(on.home)
+    work._recover_one(on.home, other, broker_mod.Broker(on.home), snapshot, "continue", None)
+    current = on.get("W1")
+    assert current.status == "interrupted" and current.continue_unconfirmed is submitted
+    assert bool(work.interrupted_waits(on.home)) is not submitted
+    assert not [row for row in on.outbox_pending() if row["kind"] == "continue"]
+    if submitted:
+        assert work.app_act(on.home, "W1", "continue")["error"] == "maybe_sent"
+        work._recover_one(on.home, other, broker_mod.Broker(on.home), current, "continue", None)
+    assert attempts == [snapshot.session_id]
+
+
+def test_observed_turn_withdraws_held_continue_at_every_commit(on, hermes, monkeypatch):
+    from contextlib import contextmanager
+
+    start()
+    held = on.update("W1", status="interrupted", continue_unconfirmed=True)
+    assert work.interrupted_waits(on.home) == []
+    transaction = store_mod.Store._transaction
+    observed = []
+
+    @contextmanager
+    def observe(store, write):
+        with transaction(store, write) as con:
+            yield con
+        if write and store.path == on.path:
+            observed.append(work.interrupted_waits(on.home))
+
+    monkeypatch.setattr(store_mod.Store, "_transaction", observe)
+    assert work.turn_started(held.session_id)
+    current = on.get("W1")
+    assert current.status == "running" and not current.continue_unconfirmed
+    assert observed and not any(observed)
+
+
 def test_the_outbox_keeps_what_hermes_never_took(home):
     store = store_mod.Store(home)
     sent = store.outbox_add("W1", "send", "s1", "hello")
@@ -5395,6 +5609,7 @@ def test_a_users_stop_still_leaves_the_work_interrupted(on, hermes, monkeypatch)
     work.turn_started(WORKER_1)
     work.turn_finished(WORKER_1, failed=False, interrupted=True)
     assert on.get("W1").status == "interrupted"
+    assert work.interrupted_waits(on.home) == []  # a manual stop isn't a new prompt
 
 
 def test_a_workstream_cant_save_to_the_bots_memory(on, hermes):
@@ -6001,6 +6216,12 @@ def test_the_work_routes_answer_for_the_named_bot(on, hermes, monkeypatch):
     assert listed.json()["ok"] and listed.json()["work"][0]["ref"] == "W1"
     sent = client.post("/api/plugins/conduit_push/workstreams/W1/send", json={"text": "Also the logs."})
     assert sent.status_code == 200 and sent.json()["outcome"] in ("started", "redirected", "steered", "queued")
+    on.update("W1", status="interrupted")
+    identity = work.interrupted_waits(on.home)[0]["id"]
+    path = "/api/plugins/conduit_push/workstreams/W1/continue"
+    assert client.post(path, json={"interruption_id": identity}).json()["ok"]
+    stale = client.post(path, json={"interruption_id": identity})
+    assert stale.status_code == 400 and stale.json()["code"] == "invalid"
     refused = client.post("/api/plugins/conduit_push/workstreams/W7/stop", json={})
     assert refused.status_code == 404 and refused.json()["code"] == "no_such_work"
     assert client.post("/api/plugins/conduit_push/workstreams/W1/send", content=b"[1]").status_code == 400
