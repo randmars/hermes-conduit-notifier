@@ -1434,6 +1434,10 @@ def _pre_approval_request(**kwargs: Any) -> None:
     # Its notification's Approve or Deny (issue 3548) is passed on the same
     # way, whatever the alert calls, once its push went (Approve only for a
     # command the push could show: calls_store.answer_pushed_approval).
+    if session_id and description and not room and kwargs.get("native_request_id"):
+        from . import needs_you_approvals
+        _quietly(needs_you_approvals.follow, get_hermes_home(), session_id, wait_session,
+                 _session_title(session_id), description, _command, kwargs)
     if session_id and description and calls.note_waiting(
             session_id, "approval", turn_session_id=_text(kwargs.get("session_id")),
             description=description, command=_command, title=room_title or _session_title(session_id),

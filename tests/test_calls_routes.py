@@ -618,3 +618,133 @@ def test_approve_on_an_approvals_notification_waits_for_hermes_to_take_it(paired
 def test_a_malformed_notification_answer_is_refused_by_the_route(paired, body):
     response = _http().post(f"{BASE}/waiting/approval", json=body)
     assert response.status_code == 400
+
+
+def test_native_card_is_bound_to_profile_session_request_and_one_tap(home, monkeypatch):
+    from contextvars import ContextVar
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    native = api.core._plugin_package_module("needs_you_approvals")
+    monkeypatch.setattr(api.waiting, "_native_admitted", lambda request: request.headers.get("test-owner") == "yes")
+    profiles = {"beeper": home / "beeper", "second": home / "second"}
+    owner = ContextVar("test_profile")
+
+    @contextlib.contextmanager
+    def scope(profile):
+        token = owner.set(profiles[profile])
+        try:
+            yield
+        finally:
+            owner.reset(token)
+
+    monkeypatch.setattr(api.core, "_profile_scope", scope)
+    monkeypatch.setattr(api.core, "_calls_home", owner.get)
+    monkeypatch.setattr(api.core, "_pairing_state_path", lambda: owner.get() / "conduit-push.json")
+    command = "printf 'reviewed\\n'"
+    first, second, later = "a" * 32, "b" * 32, "c" * 32
+    a = native.Store(profiles["beeper"])
+    b = native.Store(profiles["second"])
+    # Use the same session key deliberately, as two independent hosts/profiles may.
+    assert a.add(first, "bot-chat", "runner", "Beeper", "Run it?", command, 10)
+    assert b.add(second, "bot-chat", "runner", "Second", "Run it?", command, 10)
+    http = _http()
+    assert http.get(f"{BASE}/waiting", params={"profile": "beeper"}).json()["waiting"] == []
+    assert http.post(f"{BASE}/waiting/{first}/answer", params={"profile": "beeper"},
+                     json={"session_id": "bot-chat", "choice": "once"}).status_code == 401
+    http.headers["test-owner"] = "yes"
+    for profile, rid in (("beeper", first), ("second", second)):
+        response = http.get(f"{BASE}/waiting", params={"profile": profile})
+        assert response.headers["cache-control"] == "no-store"
+        [row] = response.json()["waiting"]
+        assert row["id"] == rid and row["approval"] == {"command": command, "choices": ["once", "deny"]}
+
+    def tap(profile, rid, sid="bot-chat", choice="once"):
+        return http.post(f"{BASE}/waiting/{rid}/answer", params={"profile": profile},
+                         json={"session_id": sid, "choice": choice}).json()["status"]
+
+    assert tap("second", first) == "not_waiting"
+    assert tap("beeper", first, "wrong-chat") == "not_waiting"
+
+    def consume(store, rid, ready, expected):
+        import time
+        ready.set()
+        for _ in range(100):
+            if picked := store.claim(rid):
+                assert picked == expected
+                store.settle(rid, True)
+                return
+            time.sleep(0.01)
+        raise AssertionError("tap did not reach original request")
+
+    with ThreadPoolExecutor() as threads:
+        for profile, store, rid, picked in (("beeper", a, first, "once"), ("second", b, second, "deny")):
+            ready = Event()
+            f = threads.submit(consume, store, rid, ready, picked)
+            assert ready.wait(1)
+            assert tap(profile, rid, choice=picked) == "answered"
+            f.result()
+    assert a.add(later, "bot-chat", "runner", "Beeper", "Run it?", command, 10)
+    assert tap("beeper", first) == "not_waiting"
+    assert tap("beeper", second) == "not_waiting"
+    assert a.claim(later) is None
+    assert a.rows()[0]["id"] == later
+
+
+def test_native_card_rejects_expiry_and_hidden_preview(home):
+    native = api.core._plugin_package_module("needs_you_approvals")
+    now = [1000.]
+    store = native.Store(home, clock=lambda: now[0])
+    hidden, expired = "d" * 32, "e" * 32
+    store.add(hidden, "chat", "runner", "Bot", "Hidden", "", 20)
+    store.add(expired, "chat", "runner", "Bot", "Expired", "printf ok", 1)
+    now[0] += 2
+    assert [row["id"] for row in store.rows()] == [hidden]
+    assert store.rows()[0]["approval"] == {"command": "", "choices": ["deny"]}
+    assert store.answer(expired, "chat", "deny")["status"] == "not_waiting"
+    assert store.answer(hidden, "chat", "once")["status"] == "not_waiting"
+    assert store.answer(hidden, "chat", "deny")["status"] == "queued"
+    assert store.answer(hidden, "chat", "deny")["status"] == "not_waiting"
+
+
+@pytest.mark.parametrize("prompt_kind", ["terminal", "mcp_elicitation"])
+def test_answer_reaches_original_hermes_waiter_without_a_chat(prompt_kind, home, monkeypatch):
+    """Run the real core wait, Notifier projection and dashboard answer route."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    try:
+        from tools import approval, approval_context
+        from tools.approval_gateway_wait import _await_gateway_decision
+    except ImportError:
+        pytest.skip("Hermes runtime not present; run with the core companion checkout")
+    if not hasattr(approval, "resolve_owner_dashboard_approval"):
+        pytest.skip("Needs the core companion patch on PYTHONPATH")
+    native = api.core._plugin_package_module("needs_you_approvals")
+    monkeypatch.setattr(api.waiting, "_native_admitted", lambda request: True)
+    monkeypatch.setattr(approval_context, "is_local_interactive_session", lambda: True)
+    monkeypatch.setattr(approval_context, "prompt_authority", lambda: {"requester_id": "", "approvers": ["*"]})
+    monkeypatch.setattr(approval_context, "_get_approval_timeout", lambda: 5)
+    key = "native-unopened"
+    command = "printf 'ready'" if prompt_kind == "terminal" else "Allow sending the displayed text to the MCP service?"
+    shown = {"command": command, "description": "Confirm exact permission", "pattern_key": prompt_kind}
+
+    def publish(name, **payload):
+        if name == "pre_approval_request":
+            native.follow(home, key, "bot-chat", "Bot", shown["description"], command, payload)
+
+    monkeypatch.setattr(approval_context, "_fire_approval_hook", publish)
+    http = _http()
+    with ThreadPoolExecutor() as pool:
+        decision = pool.submit(_await_gateway_decision, key, lambda _: None, shown,
+                               identity=command if prompt_kind == "terminal" else None)
+        deadline = time.monotonic() + 3
+        while not (rows := http.get(f"{BASE}/waiting").json()["waiting"]) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        [row] = rows
+        assert row["approval"] == {"command": command, "choices": ["once", "deny"]}
+        assert not approval.resolve_owner_dashboard_approval(key, row["id"], "once", command + " changed")
+        path = f'{BASE}/waiting/{row["id"]}/answer'
+        body = {"session_id": "bot-chat", "choice": "once"}
+        assert http.post(path, json=body).json()["status"] == "answered"
+        assert decision.result(timeout=1)["choice"] == "once"
+        assert http.post(path, json=body).json()["status"] == "not_waiting"
