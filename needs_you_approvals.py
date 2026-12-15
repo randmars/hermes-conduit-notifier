@@ -104,7 +104,9 @@ class Store:
 
 def follow(home, session_key, stored_id, title, description, command, metadata):
     from agent.redact import redact_approval_display
-    from tools.approval import list_gateway_approvals, resolve_owner_dashboard_approval
+    from tools.approval import (
+        list_gateway_approvals, owner_dashboard_approval_ready, resolve_owner_dashboard_approval,
+    )
 
     rid = metadata.get("native_request_id")
     timeout = metadata.get("native_timeout_s")
@@ -118,13 +120,21 @@ def follow(home, session_key, stored_id, title, description, command, metadata):
         return next((row for row in list_gateway_approvals(session_key) if row.get("request_id") == rid), None)
 
     def run():
-        resolved = False
+        resolved = added = False
         try:
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline and not calls._stopped.wait(0.5):
                 row = pending()
                 if row is None or row.get("command") != command:
                     return
+                if not owner_dashboard_approval_ready(session_key, rid):
+                    if added:
+                        return
+                    continue  # pre-request hook can run before native presentation succeeds
+                if not added:
+                    added = store.add(rid, stored_id, session_key, title[:256], safe_description, preview, timeout)
+                    if not added:
+                        return
                 choice = store.claim(rid)
                 if choice in ("once", "deny"):
                     # Native queue commits by UUID under its own lock, so a competing tap,
@@ -133,7 +143,8 @@ def follow(home, session_key, stored_id, title, description, command, metadata):
                     return
         finally:
             try:
-                store.settle(rid, resolved)
+                if added:
+                    store.settle(rid, resolved)
             finally:
                 _SLOTS.release()
 
@@ -145,9 +156,7 @@ def follow(home, session_key, stored_id, title, description, command, metadata):
         preview = (command if metadata.get("native_preview_exact") is True and command
                    and len(command.encode("utf-8")) <= _MAX_PREVIEW_BYTES
                    and redact_approval_display(command, force=True) == command else "")
-        if not store.add(rid, stored_id, session_key, title[:256],
-                         redact_approval_display(description, force=True, prose=True)[:512], preview, timeout):
-            return
+        safe_description = redact_approval_display(description, force=True, prose=True)[:512]
         threading.Thread(target=run, name="conduit-needs-you-approval", daemon=True).start()
         started = True
     finally:

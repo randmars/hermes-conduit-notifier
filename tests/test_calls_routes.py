@@ -712,13 +712,14 @@ def test_answer_reaches_original_hermes_waiter_without_a_chat(prompt_kind, home,
     """Run the real core wait, Notifier projection and dashboard answer route."""
     import time
     from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
     try:
         from tools import approval, approval_context
         from tools.approval_gateway_wait import _await_gateway_decision
     except ImportError:
         pytest.skip("Hermes runtime not present; run with the core companion checkout")
-    if not hasattr(approval, "resolve_owner_dashboard_approval"):
-        pytest.skip("Needs the core companion patch on PYTHONPATH")
+    if not hasattr(approval, "owner_dashboard_approval_ready"):
+        pytest.skip("Needs the updated core companion patch on PYTHONPATH")
     native = api.core._plugin_package_module("needs_you_approvals")
     monkeypatch.setattr(api.waiting, "_native_admitted", lambda request: True)
     monkeypatch.setattr(approval_context, "is_local_interactive_session", lambda: True)
@@ -734,9 +735,21 @@ def test_answer_reaches_original_hermes_waiter_without_a_chat(prompt_kind, home,
 
     monkeypatch.setattr(approval_context, "_fire_approval_hook", publish)
     http = _http()
+    presenting, presented = Event(), Event()
+
+    def notify(_):
+        presenting.set()
+        assert presented.wait(4)
+
     with ThreadPoolExecutor() as pool:
-        decision = pool.submit(_await_gateway_decision, key, lambda _: None, shown,
+        decision = pool.submit(_await_gateway_decision, key, notify, shown,
                                identity=command if prompt_kind == "terminal" else None)
+        try:
+            assert presenting.wait(2)
+            # Even a poll during a stalled native presenter must not show an actionable card.
+            assert http.get(f"{BASE}/waiting").json()["waiting"] == []
+        finally:
+            presented.set()
         deadline = time.monotonic() + 3
         while not (rows := http.get(f"{BASE}/waiting").json()["waiting"]) and time.monotonic() < deadline:
             time.sleep(0.1)
