@@ -99,7 +99,7 @@ def _open_questions(home: Any) -> list:
     return cards
 
 
-def waiting_list() -> Dict[str, Any]:
+def waiting_list(*, show_native: bool = False) -> Dict[str, Any]:
     home = core._calls_home()
     ages = {"approval": watch_local_live._hermes_approval_timeout() + WAITING_GRACE_S}
     clarify = _clarify_timeout()
@@ -109,6 +109,12 @@ def waiting_list() -> Dict[str, Any]:
     listed: Dict[str, Any] = {"waiting": store.waiting_list(max_age=ages, leave_out=_workstream_sessions(home)),
                               # A card drawn from a row's ``decision`` may answer through /waiting/answer.
                               "card_answers": True}
+    approvals = core._plugin_package_module("needs_you_approvals").Store(home).rows() if show_native else []
+    if approvals:
+        represented = {sid for row in approvals for sid in row["session_ids"]}
+        listed["waiting"] = sorted([*approvals, *(row for row in listed["waiting"]
+            if row["kind"] != "approval" or not represented.intersection(row["session_ids"]))],
+            key=lambda row: row["at"], reverse=True)
     questions = _open_questions(home)
     if questions:
         listed["questions"] = questions
@@ -133,11 +139,23 @@ def waiting_list() -> Dict[str, Any]:
     return listed
 
 
+def _native_admitted(request: Request) -> bool:
+    # Preserve the existing sensitive-route gate (including authenticated
+    # profile-host IPC); an ordinary loopback visit does not grant approval.
+    try:
+        from hermes_cli.plugin_host_http_auth import admitted_for_sensitive_route
+    except ImportError:
+        return False
+    return admitted_for_sensitive_route(request)
+
+
 @router.get("/waiting")
-async def get_waiting(response: Response, profile: Optional[str] = None) -> Dict[str, Any]:
+async def get_waiting(request: Request, response: Response, profile: Optional[str] = None) -> Dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     try:
-        return {"ok": True, **(await core._run_scoped(profile, core._limited(_waiting_limiter, profile, waiting_list)))}
+        show_native = _native_admitted(request)
+        read = lambda: waiting_list(show_native=show_native)
+        return {"ok": True, **(await core._run_scoped(profile, core._limited(_waiting_limiter, profile, read)))}
     except core.TokenError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc), headers={"Cache-Control": "no-store"})
     except HTTPException as exc:
@@ -229,3 +247,25 @@ async def post_waiting_approval(request: Request, response: Response,
         raise
     except Exception as exc:
         raise core._unexpected("approval answer", exc, feature="Notifications")
+
+
+@router.post("/waiting/{request_id}/answer")
+async def post_native_approval(request_id: str, request: Request, response: Response,
+                               profile: Optional[str] = None) -> Dict[str, Any]:
+    """Answer exactly the owner dashboard card, never the newest wait."""
+    if not _native_admitted(request):
+        raise HTTPException(status_code=401, detail="Unauthorized", headers={"Cache-Control": "no-store"})
+    body = await core._read_json_body(request, APPROVAL_ANSWER_MAX_BODY_BYTES)
+    stores = []
+
+    def answer() -> Dict[str, Any]:
+        if (not isinstance(body, dict) or set(body) != {"session_id", "choice"}
+                or not isinstance(body["session_id"], str) or body["choice"] not in ("once", "deny")):
+            raise core.TokenError(400, "Expected session_id and choice (once or deny)")
+        stores.append(core._plugin_package_module("needs_you_approvals").Store(core._calls_home()))
+        return stores[0].answer(request_id, body["session_id"], body["choice"])
+
+    result = await hermes_calls._calls_route(profile, response, answer, "Needs you answer", _answer_limiter)
+    if result.get("status") != "queued":
+        return result
+    return {"ok": True, **(await stores[0].delivery(request_id))}
