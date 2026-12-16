@@ -1643,7 +1643,8 @@ def test_the_readiness_check_is_still_the_phones_turn(client, hermes, front):
     assert front.requests == []
 
 
-@pytest.mark.parametrize("answer", [500, [], ["x", {"tool_calls": "x"}]], ids=["refused", "empty", "misshapen"])
+@pytest.mark.parametrize("answer", [500, [], ["x", {"tool_calls": "x"}], [{"content": "One moment."}]],
+                         ids=["refused", "empty", "misshapen", "bare-acknowledgement"])
 def test_a_fast_model_that_is_down_hands_the_utterance_to_hermes(client, hermes, front, answer):
     front.answers = [answer]
     headers = {"Authorization": f"Bearer {_key(hermes)}"}
@@ -1697,7 +1698,7 @@ def test_on_a_read_back_server_the_readiness_check_stays_the_phones_turn(client,
 
 def test_on_a_read_back_server_a_fast_model_tool_runs_on_the_phone(client, hermes, server, front):
     front.answers = [
-        [{"content": "On it. "},
+        [{"content": "One moment. "},
          {"tool_calls": [{"index": 0, "id": "call_a", "function": {"name": "start_job",
                                                                     "arguments": '{"instructions": "check mail"}'}}]}],
         [{"content": "Hermes is checking your mail."}],
@@ -1712,7 +1713,7 @@ def test_on_a_read_back_server_a_fast_model_tool_runs_on_the_phone(client, herme
                                  "output": '{"status":"started","job":"1"}'}))
         done, seen = _next(ws, "response.done")
         _finish(ws)
-    assert upstream.spoken() == ["On it.", "Hermes is checking your mail."]
+    assert upstream.spoken() == ["One moment.", "Hermes is checking your mail."]
     assert done["response"]["status"] == "completed"
 
 
@@ -1953,6 +1954,8 @@ def test_a_server_without_tool_support_is_asked_again_without_tools(client, herm
         ws.send_text("finish")
     assert body["choices"][0]["message"]["content"] == "Hello."
     assert "tools" in front.requests[0]["body"] and "tools" not in front.requests[1]["body"]
+    assert "One moment" in front.requests[0]["body"]["messages"][0]["content"]
+    assert "One moment" not in front.requests[1]["body"]["messages"][0]["content"]
 
 
 def test_an_engine_with_its_own_front_model_uses_the_calls_tools(client, hermes):
@@ -2012,6 +2015,30 @@ def test_history_stays_bounded_and_starts_with_the_user(monkeypatch):
     agent._append({"role": "tool", "tool_call_id": "c", "content": "x"})
     agent._append({"role": "user", "content": "2"})
     assert agent.history == [{"role": "user", "content": "2"}]
+
+
+@pytest.mark.parametrize("tools,can_delegate", [([], False), (AGENT_TOOLS[1:], False), (AGENT_TOOLS, True)],
+                         ids=["no-tools", "non-delegating-tool", "with-delegation"])
+def test_a_lone_acknowledgement_hands_off_to_hermes(monkeypatch, tools, can_delegate):
+    module = api.local_live_agent
+    agent = module._LocalLiveAgent.configured({"tools": tools})
+
+    async def stream(target, messages, offered):
+        assert ("One moment" in messages[0]["content"]) == can_delegate
+        yield "text", "One "
+        yield "text", "moment."
+
+    monkeypatch.setattr(module, "_local_live_front_stream", stream)
+
+    async def run():
+        received = []
+        with pytest.raises(module._LocalLiveFrontUnavailable):
+            async for piece in agent.reply(None, "Check my mail", ("http://box/v1", "m", "")):
+                received.append(piece)
+        assert received == []
+
+    asyncio.run(run())
+    assert agent.history == []
 
 
 def test_a_reconnect_mid_request_leaves_no_unanswered_user_message(monkeypatch):

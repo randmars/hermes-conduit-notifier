@@ -68,7 +68,14 @@ LOCAL_LIVE_FRONT_MAX_LINE_BYTES = 1024 * 1024
 LOCAL_LIVE_FRONT_UNREACHABLE_REPLY = "My quick model isn't answering right now, so this one will take me a little longer."
 LOCAL_LIVE_AGENT_SPEECH_HINT = (
     "\nEverything you write is spoken aloud by a speech server as it streams: plain spoken sentences only, "
-    "no markdown, lists, code, emoji or links. Keep replies short unless the user asks for more.")
+    "no markdown, lists, code, emoji or links. Keep replies short unless the user asks for more. "
+    "Never invent facts, status, memory or other chats.")
+_LOCAL_LIVE_DELEGATION_HINT = (
+    ' If the answer is not already in this conversation, say only "One moment." and call start_job '
+    "to hand the request to Hermes. Speak what the tool returns in at most two short sentences, "
+    "and add nothing of your own.")
+_LOCAL_LIVE_ACKNOWLEDGEMENTS = ("one moment", "one moment, please", "one moment please")
+
 _LOCAL_LIVE_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _local_live_front_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="conduit-local-live-front")
 _local_live_front_opener = urllib.request.build_opener(gemini_qwen_live._NoRedirect)
@@ -232,6 +239,8 @@ class _LocalLiveAgent:
 
     def messages(self) -> List[Dict[str, Any]]:
         system = (self.instructions or "You are a helpful voice assistant.") + LOCAL_LIVE_AGENT_SPEECH_HINT
+        if any(tool["function"]["name"] == "start_job" for tool in self.tools):
+            system += _LOCAL_LIVE_DELEGATION_HINT
         messages: List[Dict[str, Any]] = [{"role": "system", "content": system}]
         # Every tool call needs its result next, or the server refuses the
         # conversation: one the user talked over gets a stand-in.
@@ -318,6 +327,8 @@ class _LocalLiveAgent:
         budget = local_live.LOCAL_LIVE_MAX_REPLY_CHARS
         for round_number in range(LOCAL_LIVE_AGENT_MAX_ROUNDS):
             spoken: List[str] = []
+            pending = ""
+            check_ack = round_number == 0
             tool_calls: Dict[int, Dict[str, Any]] = {}
             completed = False
             try:
@@ -334,6 +345,13 @@ class _LocalLiveAgent:
                             # like an over-long Hermes reply.
                             value = value[:budget]
                             budget -= len(value)
+                            if check_ack:
+                                pending += value
+                                # Hold only the opening while it could still be a bare acknowledgement.
+                                opening = pending.strip().casefold().rstrip(".!…")
+                                if budget > 0 and any(ack.startswith(opening) for ack in _LOCAL_LIVE_ACKNOWLEDGEMENTS):
+                                    continue
+                                value, pending, check_ack = pending, "", False
                             spoken.append(value)
                             said_anything = True
                             yield value
@@ -347,6 +365,13 @@ class _LocalLiveAgent:
                 completed = True
                 for index, slot in tool_calls.items():
                     slot["id"] = slot["id"] or f"call_{generation}_{index}"
+                if pending.strip() and (
+                    pending.strip().casefold().rstrip(".!…") not in _LOCAL_LIVE_ACKNOWLEDGEMENTS
+                    or any(slot["name"] for slot in tool_calls.values())
+                ):
+                    spoken.append(pending)
+                    said_anything = True
+                    yield pending
             except _LocalLiveFrontUnavailable:
                 if said_anything:
                     return
@@ -479,7 +504,8 @@ async def _local_live_front_stream(target: Tuple[str, str, str], messages: List[
                 # A server without tool support refuses the request: talk
                 # without them rather than not at all.
                 logger.info("Local Live's fast model refused tools; answering without them")
-                status = ask({k: v for k, v in body.items() if k not in ("tools", "tool_choice")})
+                system = {**messages[0], "content": messages[0]["content"].removesuffix(_LOCAL_LIVE_DELEGATION_HINT)}
+                status = ask({"model": model, "stream": True, "messages": [system, *messages[1:]]})
             put(("status", status) if status is not None else ("end", None))
         except Exception as exc:  # noqa: BLE001 — any failure ends the stream
             put(("error", type(exc).__name__))

@@ -214,7 +214,9 @@ def _handle(args: dict[str, Any], session_id: Any, is_child: Callable[[Any], boo
     # Saved places' coordinates live on the phone, and only the phone gives
     # transit routes. Lookups about the user ask the phone first (its own
     # position, fresh); the rest ask Apple from here first (no phone wake).
-    if _uses_saved(request) or (action == "directions" and request.get("mode") == "transit"):
+    uses_saved = _uses_saved(request)
+    transit_directions = action == "directions" and request.get("mode") == "transit"
+    if uses_saved or transit_directions:
         engines = ("phone",)
     elif uses_me:
         engines = ("phone", "host")
@@ -232,10 +234,16 @@ def _handle(args: dict[str, Any], session_id: Any, is_child: Callable[[Any], boo
         if answer.get("ok") or answer.get("error") not in _TRY_NEXT:
             return answer
         misses.append(answer)
+    address_hint = (" If a street address is already in authorized memory or records, retry with the plain address "
+                    "instead of the saved-place name.") if (
+        host and uses_saved and action in ("directions", "travel_times") and not transit_directions
+        and (not uses_me or _host_me(view, store.clock()) is not None)
+    ) else ""
     if not misses:
-        return _unavailable(view, args, action, needs_phone=True)
+        return _unavailable(view, args, action, address_hint=address_hint)
     last = misses[-1]
-    answer = _fallback(view, request, last["error"], " ".join(dict.fromkeys(miss["note"] for miss in misses)))
+    note = " ".join(dict.fromkeys(miss["note"] for miss in misses)) + address_hint
+    answer = _fallback(view, request, last["error"], note)
     # The relay's reason the phone couldn't be asked (#287).
     reason = next((miss["reason"] for miss in misses if isinstance(miss.get("reason"), str)), None)
     return {**answer, "reason": reason} if reason else answer
@@ -599,11 +607,10 @@ def _clean(value: Any, limit: int, depth: int = 0) -> Any:
 
 
 def _unavailable(view: dict[str, Any] | None, args: dict[str, Any], action: str,
-                 needs_phone: bool = False) -> dict[str, Any]:
-    note = ("That lookup needs the user's iPhone (saved places and transit routes live there), which needs "
-            if needs_phone else "Maps lookups need the user's iPhone, which needs ")
-    note += ("Conduit's background location sharing on (Conduit's "
-             f"{location_tool.SETTINGS_LINK}; leave the link out of anything spoken).")
+                 address_hint: str = "") -> dict[str, Any]:
+    note = ("Maps lookups need the user's iPhone for this request. "
+            "Background location sharing helps (Conduit's "
+            f"{location_tool.SETTINGS_LINK}; leave the link out of anything spoken)." + address_hint)
     if view is not None and action in ("directions", "travel_times"):
         try:
             request = _request(action, args, view, time.time())
