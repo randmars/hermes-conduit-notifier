@@ -15,6 +15,10 @@ The user is in charge on the computer (Eric 2026-11-27):
   computer and, as a confirm prompt with a notification, on their phone;
   the first answer counts. One chat drives the computer at a time, and
   allowing another takes it over.
+- A computer can have one screen owner (pc_control_store.screen_owners): only
+  that profile may control it. Every other bot is refused before any ask or
+  reservation and told to card the job to the owner. The owner is asked once
+  and keeps control until Stop, across its chats and workstreams.
 - While a bot drives it, a bar on the computer's screen says so, with Stop
   (and a hotkey); Stop answers what's waiting as stopped and the next action
   asks again.
@@ -201,6 +205,46 @@ def _handle(args: dict[str, Any], session_id: Any, is_child: Callable[[Any], boo
     computer, info = picked
     chat = session_titles.title(session)
     request_id = store.new_id()
+    holder_problem = _not_the_holder(store, computer, info, session, action, profile, is_bot_chat)
+    if holder_problem:
+        return holder_problem
+    try:
+        with store.reserve_action(computer, session, request_id) as force_ask:
+            return _run_reserved(args, session, chat, action, store, sleep, profile, present, push,
+                                 computer, info, request_id, force_ask)
+    except PcControlBusy:
+        store.log(computer, session, action, "busy")
+        return _answer(ok=False, error="busy", computer=info["name"],
+                       note=f"{info['name']} already has a computer-control action or chat in progress. "
+                            "No action or permission prompt was sent. Don't retry in a loop or switch to another "
+                            "tool to take control; wait for the current work to finish.")
+    except PcControlStopped:
+        store.log(computer, session, action, "stopped")
+        return _stopped(info["name"])
+
+
+def _not_the_holder(store: PcControlStore, computer: str, info: dict[str, Any], session: str, action: str,
+                    profile: str, is_bot_chat: Callable[[Any], bool]) -> str:
+    """Refuse a non-owner profile before reserve_action; owner chats may proceed."""
+    owner = store.screen_owner(info.get("name"))
+    if not owner:
+        return ""
+    name = info["name"]
+    if profile != owner:
+        store.log(computer, session, action, "not_screen_owner")
+        return _answer(ok=False, error="not_screen_owner", computer=name, owner=owner,
+                       note=f"Only {owner} controls the screen on {name}. No action or permission prompt was sent. "
+                            "Don't retry, and don't switch to another tool to take control. Hand the screen job to "
+                            f"{owner} as one ready Kanban card: hermes kanban create --assignee {owner} "
+                            "\"<what to do on the screen>\". In the card say which app or site, the exact steps and "
+                            "what to report back, then carry on with other work.")
+    return ""
+
+
+def _run_reserved(args: dict[str, Any], session: str, chat: str, action: str, store: PcControlStore,
+                  sleep: Callable[[float], None], profile: str, present: PresentStore | None,
+                  push: Callable[[dict[str, Any]], Any] | None, computer: str, info: dict[str, Any],
+                  request_id: str, force_ask: bool) -> Any:
     ask = ""
     if store.needs_ok(computer, session):
         ask = _ask_phone(present, push, profile, computer, info, request_id, chat,
