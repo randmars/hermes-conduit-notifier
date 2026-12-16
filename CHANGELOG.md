@@ -13,6 +13,24 @@ checks it). The format is fixed, because Conduit reads it:
 - One line per change, starting with `- `. Fixes say what goes wrong without
   the update. Plain words: these show on a phone.
 
+## 0.226.7 (2026-12-13)
+
+### Fixes
+
+- Named-session and workstream work_send no longer re-pins a Bot Chat workstream's reports away from the Bot Chat; only rooms, the Bot Chat, or a session that already owns the work may move the pin.
+- An ask's answer follows the named session when its history is compacted. If the session was closed or removed, the answer can still reach Bot Chat.
+- A workstream can use work_send to continue itself, but cannot send into another workstream. Its completion still reports to the original coordinator or room instead of reopening itself.
+
+### New and improved
+
+- MESSAGE_AGENT_IN_WORKSTREAM and the work_start schema text match G11: workstreams use work_ask / work_tell, and starts stay Bot Chat or room only.
+
+## 0.226.6 (2026-12-12)
+
+### New and improved
+
+- Ordinary named sessions and workstreams can now work_ask, work_tell, and work_send; answers and reports pin back to the session that called. work_start still only works from Bot Chat (or a room that can start).
+
 ## 0.226.5 (2026-12-10)
 
 ### New and improved
