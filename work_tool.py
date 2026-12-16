@@ -1065,10 +1065,9 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
     # whoever should hear it; put back if nothing was sent.
     here = _room_reply(room) if room is not None else {"to": "coordinator", "session": str(session_id).strip()}
     before = work.reply_to or {}
-    # Rooms and the Bot Chat may re-pin. A named session or workstream only
-    # re-pins work it already owns (coordinator or existing pin is this
-    # session) — not a Bot Chat workstream's reports (Lin PR #30 lead 1).
-    moved = before != here and _may_repin(home, session_id, work, room, before)
+    # A self-send continues work without changing its report recipient.
+    # Otherwise a finished report would wake and reopen its own workstream.
+    moved = caller_work is None and before != here and _may_repin(home, session_id, work, room, before)
     if moved:
         work = store.update(work.ref, reply_to=here) or work
     sent: dict = {}
@@ -2389,75 +2388,93 @@ def _deliver_answer(asker_home: Path, asker_store: work_store.Store, theirs: wor
 
 def _may_repin(home: Path, session_id: Any, work: work_store.Work, room: Any, before: dict) -> bool:
     """Whether this sender may update work.reply_to on work_send."""
-    if room is not None:
-        return True
-    if is_bot_chat(session_id, home):
+    if room is not None or is_bot_chat(session_id, home):
         return True
     sid = str(session_id or "").strip()
-    if not sid:
-        return False
-    if str(work.coordinator or "").strip() == sid:
-        return True
-    if before.get("to") == "coordinator" and str(before.get("session") or "").strip() == sid:
-        return True
-    # A workstream sending into itself may pin reports to its own chat.
-    if work.kind == "workstream" and str(work.session_id or "").strip() == sid:
-        return True
-    return False
+    return bool(sid and (str(work.coordinator or "").strip() == sid or (
+        before.get("to") == "coordinator" and str(before.get("session") or "").strip() == sid)))
 
 
-def _session_open(home: Path, session_id: str) -> bool:
-    """Whether ``session_id`` still looks open on this bot.
-    Missing or unreadable state is treated as open so a pin is not dropped
-    on a transient failure. A row with end_reason, or a populated sessions
-    table that no longer lists the id, means closed."""
-    session_id = str(session_id or "").strip()
+def _session_reply_target(home: Path, session_id: str) -> str:
+    """An open pin, or its unique live compression continuation in this store.
+
+    Keep the original pin if its open/closed state cannot be read. Once a
+    compression is known, never send to an unverified child or the ended pin.
+    """
     if not session_id or home is None:
-        return False
+        return ""
     import sqlite3
+
     path = Path(home) / "state.db"
     if not path.exists():
-        return True
+        return session_id
     try:
         db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1.0)
     except sqlite3.Error:
-        return True
+        return session_id
+    fallback = session_id
     try:
+        # Use one snapshot for the pin and every child. Compaction updates the
+        # parent and publishes the new session in a single transaction.
+        db.execute("BEGIN")
         columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
         if "id" not in columns:
-            return True
-        if "end_reason" in columns:
-            row = db.execute("SELECT end_reason FROM sessions WHERE id = ?", (session_id,)).fetchone()
-        else:
-            row = db.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            return session_id
+        reason = "end_reason" if "end_reason" in columns else "NULL"
+        retained = " AND COALESCE(archived, 0) = 0" if "archived" in columns else ""
+        row = db.execute(f"SELECT {reason} FROM sessions WHERE id = ?{retained}", (session_id,)).fetchone()
         if row is None:
-            # Empty table: unknown (tests often have no sessions rows). Populated
-            # without this id: the chat was removed.
-            any_row = db.execute("SELECT 1 FROM sessions LIMIT 1").fetchone()
-            return any_row is None
-        if "end_reason" in columns and row[0]:
-            return False
-        return True
+            return "" if db.execute("SELECT 1 FROM sessions LIMIT 1").fetchone() else session_id
+        if not row[0]:
+            return session_id
+        fallback = ""
+        if row[0] != "compression" or not {"parent_session_id", "source", "model_config"} <= columns:
+            return ""
+
+        # Match Hermes's lineage exclusions. A continuation can inherit a
+        # fork marker, so only one that names the immediate parent counts.
+        children = "SELECT id, end_reason FROM sessions WHERE parent_session_id = ?" + retained
+        children += " AND COALESCE(source, '') != 'tool' AND COALESCE(end_reason, '') IN ('', 'compression')"
+        children += " AND (model_config IS NULL OR model_config = '' OR json_valid(model_config))"
+        safe_config = "CASE WHEN json_valid(model_config) THEN model_config ELSE '{}' END"
+        for marker in ("_branched_from", "_delegate_from", "_reset_from"):
+            children += f" AND COALESCE(json_extract({safe_config}, '$.{marker}'), '') != parent_session_id"
+        if "profile_name" in columns:
+            children += (" AND COALESCE(profile_name, '') = COALESCE((SELECT p.profile_name FROM sessions p"
+                         " WHERE p.id = sessions.parent_session_id), '')")
+        children += " LIMIT 2"
+        seen = {session_id}
+        current = session_id
+        for _ in range(_LINEAGE_HOPS):
+            matches = db.execute(children, (current,)).fetchall()
+            if len(matches) != 1:
+                return ""
+            current, ended = matches[0]
+            if not current or current in seen:
+                return ""
+            if not ended:
+                return current
+            seen.add(current)
+        return ""
     except sqlite3.Error:
-        return True
+        return fallback
     finally:
         db.close()
 
 
 def _asking_session(home: Path, ask: work_store.Work) -> str:
-    """The chat that should hear an ask's answer or failure: the session on
-    reply_to when the ask was pinned there and that session is still open
-    (G11 named session); if the pin is gone, fall back to an open
-    coordinator, then this bot's Bot Chat (Lin PR #30 lead 2)."""
+    """Deliver to the original conversation if open or continued, then to
+    the coordinator, then to this bot's Bot Chat."""
     target = ask.reply_to or {}
-    pinned = ""
-    if target.get("to") == "coordinator":
-        pinned = str(target.get("session") or "").strip()
-        if pinned and _session_open(home, pinned):
-            return pinned
+    pinned = str(target.get("session") or "").strip() if target.get("to") == "coordinator" else ""
+    chat = _session_reply_target(home, pinned)
+    if chat:
+        return chat
     coord = str(ask.coordinator or "").strip()
-    if coord and coord != pinned and _session_open(home, coord):
-        return coord
+    if coord and coord != pinned:
+        chat = _session_reply_target(home, coord)
+        if chat:
+            return chat
     return _bot_chat_of(home)
 
 

@@ -687,28 +687,44 @@ def test_named_session_work_send_does_not_steal_bot_chat_pin(bots, hermes, monke
     assert store.get("W1").reply_to == {"to": "coordinator", "session": OTHER_CHAT}
 
 
-def test_asking_session_falls_back_to_bot_chat_when_pin_closed(bots, hermes, monkeypatch):
-    """Lin lead 2: closed pinned session must not swallow the answer."""
+@pytest.mark.parametrize("end_reason, expected", [
+    ("compression", "active-child"),
+    ("reset", BOT_CHAT),
+    (None, BOT_CHAT),  # the pinned row was deleted
+    ("ambiguous", BOT_CHAT),
+])
+def test_named_session_answer_routes_using_saved_lineage(bots, hermes, monkeypatch, end_reason, expected):
     start()
-    asked = call("work_ask", {"bot": "Nahida", "text": "Haiku?"}, session_id=OTHER_CHAT)
-    assert asked["ok"]
-    store = store_mod.Store(bots["hermes"])
-    out = store.get("A1")
-    assert out.reply_to == {"to": "coordinator", "session": OTHER_CHAT}
-    # Pin session is closed / gone.
-    monkeypatch.setattr(work, "_session_open", lambda home, sid: sid != OTHER_CHAT)
-    assert work._asking_session(bots["hermes"], out) == BOT_CHAT
+    assert call("work_ask", {"bot": "Nahida", "text": "Haiku?"}, session_id=OTHER_CHAT)["ok"]
+    assert store_mod.Store(bots["hermes"]).get("A1").reply_to == {
+        "to": "coordinator", "session": OTHER_CHAT}
+    with sqlite3.connect(bots["hermes"] / "state.db") as db:
+        db.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, end_reason TEXT, "
+                   "source TEXT, model_config TEXT, profile_name TEXT)")
+        rows = [(BOT_CHAT, None, None), ("compacted-once", OTHER_CHAT, "compression"),
+                ("active-child", "compacted-once", None)]
+        if end_reason:
+            rows.append((OTHER_CHAT, None, "compression" if end_reason == "ambiguous" else end_reason))
+        if end_reason == "ambiguous":
+            rows.append(("other-active-child", OTHER_CHAT, None))
+        db.executemany("INSERT INTO sessions VALUES (?, ?, ?, 'desktop', NULL, 'default')", rows)
+        db.executemany("INSERT INTO sessions VALUES (?, ?, NULL, ?, ?, ?)", [
+            ("branch", OTHER_CHAT, "desktop", json.dumps({"_branched_from": OTHER_CHAT}), "default"),
+            ("delegate", OTHER_CHAT, "desktop", json.dumps({"_delegate_from": OTHER_CHAT}), "default"),
+            ("reset", OTHER_CHAT, "desktop", json.dumps({"_reset_from": OTHER_CHAT}), "default"),
+            ("tool", OTHER_CHAT, "tool", None, "default"),
+            ("foreign", OTHER_CHAT, "desktop", None, "nahida"),
+        ])
+
     monkeypatch.setattr(work, "_coordinator_busy", lambda home, chat: False)
+    for session in (BOT_CHAT, OTHER_CHAT, "active-child", "other-active-child", "branch", "foreign"):
+        hermes.live(session)
     hermes.calls.clear()
-    # Bot Chat must be live so the fallback wake can land.
-    hermes.live(BOT_CHAT)
     as_bot(monkeypatch, bots, "nahida")
-    answered = call("work_reply", {"ref": "A1", "text": "Soft leaves."}, session_id=NAHIDA_CHAT)
-    assert answered["ok"]
+    assert call("work_reply", {"ref": "A1", "text": "Soft leaves."}, session_id=NAHIDA_CHAT)["ok"]
     work.flush_wakes()
-    # Answer wake lands on Bot Chat, not the gone pin.
-    assert any(p.get("session_id") == f"rt-{BOT_CHAT}" and "answered your ask" in p.get("text", "")
-               for _, p, _ in hermes.named("prompt.submit"))
+    assert [p["session_id"] for _, p, _ in hermes.named("prompt.submit")
+            if "answered your ask" in p.get("text", "")] == [f"rt-{expected}"]
 
 
 def test_workstream_cannot_send_to_another_workstream(bots, hermes, monkeypatch):
@@ -6295,15 +6311,30 @@ def test_a_workstream_reads_the_bots_other_workstreams_and_changes_none(on, herm
     other = call("work_send", {"ref": "W1", "text": "x"}, session_id="20261031_work_2")
     assert other["error"] == "workstream_other"
     assert on.get("W1").reply_to in (None, {}) or (on.get("W1").reply_to or {}).get("session") != "20261031_work_2"
-    # Self-send is allowed and may pin reports to this workstream.
-    on.update("W2", status="done", last_result="ok")
-    self_send = call("work_send", {"ref": "W2", "text": "continue"}, session_id="20261031_work_2")
-    assert self_send["ok"]
-    assert on.get("W2").reply_to == {"to": "coordinator", "session": "20261031_work_2"}
     for name, args in (("work_stop", {"ref": "W1"}),
                        ("work_start", {"title": "x", "instructions": "y"}), ("work_close", {"ref": "W1"})):
         assert call(name, args, session_id="20261031_work_2")["error"] == "not_bot_chat"
     assert "work_list and work_read" in _brief(hermes)
+
+
+def test_workstream_self_send_reports_completion_to_coordinator(on, hermes, monkeypatch):
+    monkeypatch.setattr(work, "WAKE_BATCH_S", 60)
+    monkeypatch.setattr(work, "_coordinator_busy", lambda home, chat: False)
+    start()
+    hermes.live(BOT_CHAT)
+    hermes._sessions[f"rt-{WORKER_1}"]["running"] = False
+    on.update("W1", status="done", last_result="ok")
+    assert call("work_send", {"ref": "W1", "text": "continue"}, session_id=WORKER_1)["ok"]
+    work.turn_started(WORKER_1)
+    work.turn_ended(WORKER_1, "Finished the continuation.")
+    hermes._sessions[f"rt-{WORKER_1}"]["running"] = False
+    work.turn_finished(WORKER_1, failed=False, interrupted=False)
+    hermes.calls.clear()
+    work.flush_wakes()
+    assert on.get("W1").status == "done"
+    assert not submitted_to(hermes, WORKER_1), "completion must not reopen its own workstream"
+    wake, = submitted_to(hermes, BOT_CHAT)
+    assert "Finished the continuation." in wake["text"]
 
 
 def test_a_workstream_sees_no_asks_between_bots(on, hermes):

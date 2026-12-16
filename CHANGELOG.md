@@ -18,8 +18,8 @@ checks it). The format is fixed, because Conduit reads it:
 ### Fixes
 
 - Named-session and workstream work_send no longer re-pins a Bot Chat workstream's reports away from the Bot Chat; only rooms, the Bot Chat, or a session that already owns the work may move the pin.
-- An ask's answer falls back to the Bot Chat when the pinned named session is closed, so the reply is not lost.
-- A workstream can work_send only to itself, not into another workstream (no uncapped workstream-to-workstream send loop).
+- An ask's answer follows the named session when its history is compacted. If the session was closed or removed, the answer can still reach Bot Chat.
+- A workstream can use work_send to continue itself, but cannot send into another workstream. Its completion still reports to the original coordinator or room instead of reopening itself.
 
 ### New and improved
 
