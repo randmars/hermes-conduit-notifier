@@ -196,6 +196,7 @@ def hermes(home, monkeypatch):
     monkeypatch.setattr(work, "_swept", set())
     monkeypatch.setattr(work, "_not_compacted", set())
     monkeypatch.setattr(work, "_title_cache", {})
+    monkeypatch.setattr(work, "_segment_cache", {})
     monkeypatch.setattr(work, "_is_child", lambda session_id: False)
     monkeypatch.setattr(work, "_policy_cache", {})
     monkeypatch.setattr(work, "_quick_steps_cache", {})
@@ -395,6 +396,61 @@ def test_another_chat_of_the_bot_may_read_its_work_but_not_change_it(on, hermes)
     for name, args in (("work_start", {"title": "x", "instructions": "y"}), ("work_stop", {"ref": ref}),
                        ("work_close", {"ref": ref}), ("work_send", {"ref": ref, "text": "hi"})):
         assert call(name, args, session_id=OTHER_CHAT)["error"] == "not_bot_chat"
+
+
+def _local_lineage(home, owner, title, segments, *, listed=None):
+    """state.db as Hermes keeps a local conversation that a reset moved on: the creation row holds
+    the title, each later segment carries the creation id as chat_id, and the owner's receipt lists
+    the segments in order (gateway.local_policy.v1:<owner>)."""
+    import sqlite3
+
+    db = sqlite3.connect(home / "state.db")
+    db.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, title TEXT, chat_id TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT)")
+    db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?)", (owner, title, owner))
+    for segment in segments:
+        db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?)", (segment, "Some chat", owner))
+    lineage = [owner, *(segments if listed is None else listed)]
+    db.execute("INSERT OR REPLACE INTO state_meta VALUES (?, ?)",
+               (work._LOCAL_POLICY_PREFIX + owner, json.dumps({"session_id": owner, "lineage": lineage})))
+    db.commit()
+    db.close()
+
+
+def test_a_reset_segment_of_the_bot_chat_is_the_bot_chat(on, hermes):
+    # Hermes resets a Bot Chat whose compression is exhausted: the conversation goes on in a new
+    # segment with its own title, and Hermes delivers the Bot Chat's turns there (2026-12-15).
+    started = start()
+    ref = started["ref"]
+    _local_lineage(on.home, BOT_CHAT, "Bot Chat", [OTHER_CHAT])
+    assert work.is_bot_chat(OTHER_CHAT, on.home)
+    listed = call("work_list", {}, session_id=OTHER_CHAT)
+    assert [row["ref"] for row in listed["work"]] == [ref] and "to read only" not in listed.get("note", "")
+    assert call("work_send", {"ref": ref, "text": "hi"}, session_id=OTHER_CHAT)["ok"]
+
+
+def test_a_segment_of_another_chat_or_one_hermes_does_not_list_is_not_the_bot_chat(on, hermes):
+    start()
+    _local_lineage(on.home, "local-other-chat", "Plans", [OTHER_CHAT])
+    assert not work.is_bot_chat(OTHER_CHAT, on.home)
+    work._segment_cache.clear()
+    # The chat_id alone is not enough: Hermes' receipt has to list the segment.
+    _local_lineage(on.home, BOT_CHAT, "Bot Chat", [OTHER_CHAT], listed=[])
+    assert not work.is_bot_chat(OTHER_CHAT, on.home)
+    assert call("work_close", {"ref": "W1"}, session_id=OTHER_CHAT)["error"] == "not_bot_chat"
+
+
+def test_a_subagent_of_a_bot_chat_segment_is_still_refused(on, hermes, monkeypatch):
+    start()
+    _local_lineage(on.home, BOT_CHAT, "Bot Chat", [OTHER_CHAT])
+    monkeypatch.setattr(work, "_is_child", lambda session_id: True)
+    assert not work.is_bot_chat(OTHER_CHAT, on.home)
+
+
+def test_an_unreadable_store_leaves_a_segment_out(on, hermes):
+    start()
+    (on.home / "state.db").write_bytes(b"not a database")
+    assert not work.is_bot_chat(OTHER_CHAT, on.home)
 
 
 def test_a_subagent_of_the_bot_cant_read_its_work_either(on, hermes, monkeypatch):
