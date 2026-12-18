@@ -6627,7 +6627,8 @@ def test_a_workstream_sees_no_asks_between_bots(on, hermes):
     listed = call("work_list", {"filter": "all"}, session_id=WORKER_1)
     assert [row["ref"] for row in listed["work"]] == ["W1"]
     assert call("work_read", {"ref": "A1"}, session_id=WORKER_1)["error"] == "ask"
-    assert call("work_read", {"ref": "W1"}, session_id=OTHER_CHAT)["error"] == "not_bot_chat"
+    # Another chat of the bot's own may read its work (#34), but changes nothing.
+    assert call("work_close", {"ref": "W1"}, session_id=OTHER_CHAT)["error"] == "not_bot_chat"
 
 
 class _FakeWorktrees:

@@ -172,6 +172,7 @@ def test_a_store_from_before_come_backs_gets_the_columns(live):
     with sqlite3.connect(live.store.path) as conn:
         conn.execute("ALTER TABLE cards DROP COLUMN back_acted_at")
         conn.execute("ALTER TABLE cards DROP COLUMN back")
+        conn.execute("PRAGMA user_version = 0")  # a store from before carries no setup stamp (#18)
     reopened = pulse.store.PulseStore(live.store.path)
     card_id = reopened.add_card({"kind": "noticed", "level": "screen", "news": "x", "created_at": time.time()})
     assert (reopened.card(card_id)["back"], reopened.card(card_id)["back_acted_at"]) == ("", None)
