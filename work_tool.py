@@ -806,15 +806,73 @@ def available() -> bool:
 
 def is_bot_chat(session_id: Any, home: Optional[Path] = None) -> bool:
     """Whether the session is this bot's canonical Bot Chat, and not a
-    subagent or a fork of it."""
+    subagent or a fork of it. A later segment of the Bot Chat counts: after
+    Hermes resets it (compression exhaustion), the conversation goes on in a
+    new segment with its own title."""
     if _is_child(session_id.strip() if isinstance(session_id, str) else ""):
         return False
     return _titled_bot_chat(session_id, home) is True
 
 
+# Hermes' receipt for a local conversation, keyed by its creation id
+# (persistence/sqlite/conversation/_store/local.py, POLICY_PREFIX).
+_LOCAL_POLICY_PREFIX = "gateway.local_policy.v1:"
+_segment_cache: dict[tuple[str, str], tuple[float, bool]] = {}
+
+
+def _bot_chat_segment(session_id: str, home: Path) -> bool:
+    """Whether *session_id* is a later segment of the chat titled Bot Chat, by
+    Hermes' own rule (``local_conversation_ids``): a canonical reset never
+    forks a local conversation. The segment carries the conversation's
+    creation id as its ``chat_id``, and that id's receipt lists the segment
+    in its ``lineage``. Hermes delivers the Bot Chat's turns to that segment,
+    so its tools must answer there too. False when it can't be read."""
+    key = (str(home), session_id)
+    now = time.monotonic()
+    hit = _segment_cache.get(key)
+    if hit and now - hit[0] < TITLE_CACHE_S:
+        return hit[1]
+    found = _read_bot_chat_segment(session_id, home)
+    if len(_segment_cache) > 512:
+        _segment_cache.clear()
+    _segment_cache[key] = (now, found)
+    return found
+
+
+def _read_bot_chat_segment(session_id: str, home: Path) -> bool:
+    path = Path(home) / "state.db"
+    if not path.exists():
+        return False
+    try:
+        db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1.0)
+    except sqlite3.Error:
+        logger.debug("conduit_push: couldn't open the session store for %s", session_id, exc_info=True)
+        return False
+    try:
+        row = db.execute("SELECT chat_id FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        owner = row[0] if row else None
+        if not isinstance(owner, str) or not owner or owner == session_id:
+            return False
+        saved = db.execute("SELECT value FROM state_meta WHERE key = ?",
+                           (_LOCAL_POLICY_PREFIX + owner,)).fetchone()
+        lineage = json.loads(saved[0]).get("lineage") if saved else None
+        if not isinstance(lineage, list) or session_id not in lineage:
+            return False
+        titled = db.execute("SELECT title FROM sessions WHERE id = ?", (owner,)).fetchone()
+        from . import session_titles
+
+        return bool(titled) and titled[0] == session_titles.BOT_CHAT_TITLE
+    except (sqlite3.Error, ValueError, TypeError, AttributeError):
+        logger.debug("conduit_push: couldn't read the Bot Chat lineage for %s", session_id, exc_info=True)
+        return False
+    finally:
+        db.close()
+
+
 def _titled_bot_chat(session_id: Any, home: Optional[Path] = None) -> Optional[bool]:
     """Whether the session is titled as this bot's Bot Chat (a fork of it
-    runs under the same id); None when its title couldn't be read."""
+    runs under the same id), or is a later segment of it; None when its title
+    couldn't be read."""
     session_id = session_id.strip() if isinstance(session_id, str) else ""
     home = home or _home()
     if not session_id or home is None:
@@ -839,7 +897,9 @@ def _titled_bot_chat(session_id: Any, home: Optional[Path] = None) -> Optional[b
             if len(_title_cache) > 512:
                 _title_cache.clear()
             _title_cache[key] = (now, title)
-    return title == session_titles.BOT_CHAT_TITLE
+    if title == session_titles.BOT_CHAT_TITLE:
+        return True
+    return _bot_chat_segment(session_id, home)
 
 
 def _pending_title(session_id: str, home: Path) -> str:
