@@ -585,6 +585,7 @@ def test_attempts_from_before_digests_get_one_unless_their_text_may_be_cut(guard
     pulse_store.update_attempt(pulse_store.attempt_by_tag(later)["attempt_id"], state=store.DELIVERED)
     with sqlite3.connect(path) as conn:  # as a store from before text_sha has them
         conn.execute("UPDATE attempts SET text_sha=''")
+        conn.execute("PRAGMA user_version = 0")  # a store from before carries no setup stamp (#18)
 
     store.PulseStore(path)
 

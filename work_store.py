@@ -35,7 +35,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
-from .sqlite_reads import reader_slot
+try:
+    from .sqlite_reads import reader_slot
+except ImportError:
+    # Loaded on its own, by path (upstream/test_bot_work.py, test_code_steps.py): no
+    # package, and no dashboard read budget to join.
+    reader_slot = nullcontext
 
 DIRECTORY = "conduit"
 FILE_NAME = "workstreams.db"

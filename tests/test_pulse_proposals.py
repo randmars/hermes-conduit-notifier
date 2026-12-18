@@ -46,9 +46,14 @@ def handset(live, monkeypatch):
     def share(events=None, **sharing):
         """A sync: ``events`` the events it sends (a diff), else the usual full set."""
         # No Focus: one that holds calls holds Pulse's pushes too (pulse_hours.busy).
-        batch = _batch(f"batch-{next(calls)[5:]}", sent_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                       sharing=_sharing(**{"focus": False, **sharing}),
-                       **({"events": {"full": False, "upsert": events, "delete": []}} if events else {}))
+        now = datetime.now(timezone.utc)
+        # The usual full set covers fixed dates in October to December 2026, so
+        # a diff names its own range around today: TOMORROW falls outside that
+        # set's range from 2026-12-13 on, and the store would drop the event.
+        diff = {"full": False, "from": (now - timedelta(days=7)).isoformat(timespec="seconds"),
+                "to": (now + timedelta(days=60)).isoformat(timespec="seconds"), "upsert": events, "delete": []}
+        batch = _batch(f"batch-{next(calls)[5:]}", sent_at=now.isoformat(timespec="seconds"),
+                       sharing=_sharing(**{"focus": False, **sharing}), **({"events": diff} if events else {}))
         phone_store.ingest(device.seal(batch))
 
     def waiting():

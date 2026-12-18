@@ -1701,6 +1701,7 @@ def test_a_store_from_before_candidates_had_a_reason_gains_it_and_drops_the_stoc
         elif before == "no candidates table":  # a store from before candidate lists (0.66 to 0.68)
             conn.execute("DROP TABLE candidates")
         # "stopped after the column": the column is there, the stock line isn't cleared yet.
+        conn.execute("PRAGMA user_version = 0")  # a store from before carries no setup stamp (#18)
     reopened = store.PulseStore(live.store.path)
     with sqlite3.connect(live.store.path) as conn:
         assert "why" in {row[1] for row in conn.execute("PRAGMA table_info(candidates)")}
@@ -2152,6 +2153,7 @@ def test_do_it_on_a_done_card_books_nothing_and_done_stops_a_booked_check(live):
 def test_a_store_from_before_card_topics_gets_the_column(live):
     with sqlite3.connect(live.store.path) as conn:
         conn.execute("ALTER TABLE cards DROP COLUMN topic")
+        conn.execute("PRAGMA user_version = 0")  # a store from before carries no setup stamp (#18)
     reopened = store.PulseStore(live.store.path)
     card_id = reopened.add_card({"kind": "noticed", "level": "screen", "news": "x", "topic": "date",
                                  "created_at": time.time()})
