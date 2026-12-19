@@ -319,6 +319,30 @@ def test_a_restart_marks_running_work_interrupted(home):
     assert store.get("W1").status == "running"
 
 
+def test_a_restart_interrupts_work_whose_process_ended_though_its_chat_reopened(home):
+    # A restarted gateway reopens the chat; the turn that ran in it died with the old process.
+    store = store_mod.Store(home)
+    for title in ("Dead host", "Live elsewhere", "Mine", "No host"):
+        store.add("workstream", title=title)
+    store.update("W1", session_id="a", status="running", host="111:1.000")
+    store.update("W2", session_id="b", status="running", host="222:2.000")
+    store.update("W3", session_id="c", status="running", host="333:3.000")
+    store.update("W4", session_id="d", status="running", host="")
+    assert store.interrupt_running({"a", "b", "c", "d"}, hosted_elsewhere=lambda host: host == "222:2.000",
+                                   host_gone=lambda host: host == "111:1.000") == ["W1"]
+    assert [store.get(ref).status for ref in ("W1", "W2", "W3", "W4")] == ["interrupted", "running", "running",
+                                                                           "running"]
+
+
+def test_host_gone_reads_the_process(monkeypatch):
+    monkeypatch.setattr(work, "_hosted_elsewhere", lambda host: str(host).startswith("222:"))
+    assert work._host_gone("111:1.000")
+    assert not work._host_gone("222:2.000")
+    assert not work._host_gone(f"{os.getpid()}:5.000")
+    assert not work._host_gone("")
+    assert not work._host_gone("pid:")
+
+
 def test_the_outbox_keeps_what_hermes_never_took(home):
     store = store_mod.Store(home)
     sent = store.outbox_add("W1", "send", "s1", "hello")

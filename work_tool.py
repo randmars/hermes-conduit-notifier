@@ -3329,6 +3329,18 @@ def _sweep(home: Path, store: work_store.Store, broker: Optional[work_broker.Bro
             _sweeping.discard(key)
 
 
+def _host_gone(host: Any) -> bool:
+    """Whether a workstream's host names a Hermes process that has ended: not
+    this one and not another still running. A row with no host is left to
+    the open-session check."""
+    pid_text, _, _ = str(host or "").partition(":")
+    try:
+        pid = int(pid_text)
+    except ValueError:
+        return False
+    return pid > 0 and pid != os.getpid() and not _hosted_elsewhere(host)
+
+
 def _sweep_once(home: Path, store: work_store.Store, broker: Optional[work_broker.Broker]) -> bool:
     """False when the session host can't be read yet (tried again later)."""
     try:
@@ -3342,7 +3354,7 @@ def _sweep_once(home: Path, store: work_store.Store, broker: Optional[work_broke
     # Never a row another live process runs: a gateway or TUI on this home
     # restarting didn't stop the dashboard's work (notifier#744).
     stopped = store.interrupt_running(live, before=min(read_at, _PROCESS_STARTED),
-                                      hosted_elsewhere=_hosted_elsewhere)
+                                      hosted_elsewhere=_hosted_elsewhere, host_gone=_host_gone)
     if stopped:
         logger.info("conduit_push: %s were running before a restart; marked interrupted", ", ".join(stopped))
     for step, run in (("recovering", lambda: _recover(home, store, broker, stopped)),
