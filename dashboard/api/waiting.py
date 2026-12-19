@@ -19,7 +19,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Dict, Optional
 
-from fastapi import HTTPException, Response
+from fastapi import HTTPException, Request, Response
 
 from . import core, hermes_calls, watch_local_live
 
@@ -52,7 +52,7 @@ def _clarify_timeout() -> Optional[float]:
     return value if value > 0 else None
 
 
-def _work_waits(home: Path) -> tuple[list, list]:
+def _work_waits(home: Path, work=None) -> tuple[list, list]:
     """Workstream session ids and persistent question cards from one snapshot.
 
     A deleted chat may withdraw a question; validate it after the registry
@@ -71,6 +71,9 @@ def _work_waits(home: Path) -> tuple[list, list]:
                 sessions = snapshot.session_ids()
             except sqlite3.Error:
                 pass  # An unreadable registry must not hide a current wait.
+            if work is not None:
+                work.extend(w for w in snapshot.list(limit=-1) if w.kind == "workstream" and w.session_id
+                            and (w.status in ("needs_you","interrupted") or (w.progress or {}).get("screen")))
             rows, closed = work_coord.open_question_data(snapshot)
             titles = snapshot.titles([ref for row in rows for ref in work_store.proposal_refs(row)])
         cards = [work_coord.question_card(row, titles)
@@ -113,7 +116,7 @@ def _recover_questions(home: Path) -> None:
         pass
 
 
-def waiting_list() -> Dict[str, Any]:
+def waiting_list(*, show_native: bool = False) -> Dict[str, Any]:
     home = core._calls_home()
     ages = {"approval": watch_local_live._hermes_approval_timeout() + WAITING_GRACE_S}
     clarify = _clarify_timeout()
@@ -121,8 +124,23 @@ def waiting_list() -> Dict[str, Any]:
         ages["question"] = clarify + WAITING_GRACE_S
     store = hermes_calls._calls_store().CallStore(home)
     _recover_questions(home)
-    sessions, questions = _work_waits(home)
-    listed: Dict[str, Any] = {"waiting": store.waiting_list(max_age=ages, leave_out=sessions)}
+    work = []
+    sessions, questions = _work_waits(home, work) if show_native else _work_waits(home)
+    listed: Dict[str, Any] = {"waiting": store.waiting_list(max_age=ages, leave_out=sessions, inline=show_native)}
+    approvals = core._plugin_package_module("needs_you_approvals").Store(home).rows() if show_native else []
+    if show_native:
+        listed["card_answers"] = True
+        if work:
+            tool = core._plugin_package_module("work_tool")
+            if tool.policy(home) != "off":
+                registry = tool.work_store.Store(home)
+                broker = None if tool.work_broker.unavailable_reason() else tool.work_broker.Broker(home)
+                listed["work"] = [tool._app_row(registry,w,broker=broker) for w in work]
+    if approvals:
+        represented = {sid for row in approvals for sid in row["session_ids"]}
+        listed["waiting"] = sorted([*approvals, *(row for row in listed["waiting"]
+            if row["kind"] != "approval" or not represented.intersection(row["session_ids"]))],
+            key=lambda row: row["at"], reverse=True)
     if questions:
         listed["questions"] = questions
     # The relay gateway this profile pairs through: a question's card drawn
@@ -146,11 +164,23 @@ def waiting_list() -> Dict[str, Any]:
     return listed
 
 
+def _native_admitted(request: Request) -> bool:
+    # Preserve the existing sensitive-route gate (including authenticated
+    # profile-host IPC); an ordinary loopback visit does not grant approval.
+    try:
+        from hermes_cli.plugin_host_http_auth import admitted_for_sensitive_route
+    except ImportError:
+        return False
+    return admitted_for_sensitive_route(request)
+
+
 @router.get("/waiting")
-async def get_waiting(response: Response, profile: Optional[str] = None) -> Dict[str, Any]:
+async def get_waiting(request: Request, response: Response, profile: Optional[str] = None) -> Dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
     try:
-        return {"ok": True, **(await core._run_scoped(profile, core._limited(_waiting_limiter, profile, waiting_list)))}
+        show_native = _native_admitted(request)
+        read = lambda: waiting_list(show_native=show_native)
+        return {"ok": True, **(await core._run_scoped(profile, core._limited(_waiting_limiter, profile, read)))}
     except core.TokenError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc), headers={"Cache-Control": "no-store"})
     except HTTPException as exc:
@@ -158,3 +188,55 @@ async def get_waiting(response: Response, profile: Optional[str] = None) -> Dict
         raise
     except Exception as exc:
         raise core._unexpected("waiting list", exc, feature="Calls")
+
+
+# A tap on a card is small: its request, question and answer.
+_answer_limiter = core._MintLimiter(WAITING_LIMIT, WAITING_WINDOW_S,
+                                    message="Too many answers; try again shortly")
+APPROVAL_ANSWER_MAX_BODY_BYTES = 4096
+def answer_card(body: Any) -> Dict[str, Any]:
+    """The answer to a question tapped on the card Conduit drew from its row's
+    ``decision`` (Conduit for desktop, which no notification reaches): the
+    clarify loop takes it as it takes a call's (hermes-conduit issue 3626)."""
+    if not isinstance(body, dict):
+        raise core.TokenError(400, "Expected a JSON object")
+    store = hermes_calls._calls_store().CallStore(core._calls_home())
+    try:
+        # Past Hermes' clarify timeout (and the list's grace) nobody takes the answer, as the list no longer shows it.
+        clarify = _clarify_timeout()
+        return store.answer_card(body.get("request_id"), body.get("question_id"), body.get("answer"),
+                                 max_age=None if clarify is None else clarify + WAITING_GRACE_S)
+    except ValueError as exc:
+        raise core.TokenError(400, str(exc))
+
+
+@router.post("/waiting/answer")
+async def post_waiting_answer(request: Request, response: Response, profile: Optional[str] = None):
+    if not _native_admitted(request):
+        raise HTTPException(status_code=401, detail="Unauthorized", headers={"Cache-Control": "no-store"})
+    body = await core._read_json_body(request, 16 * 1024)
+    if not isinstance(body, dict) or set(body) != {"request_id","question_id","answer"}:
+        raise HTTPException(status_code=400, detail="Expected one question answer")
+    return await hermes_calls._calls_route(profile, response, lambda: answer_card(body), "Needs you question", _answer_limiter)
+
+
+@router.post("/waiting/{request_id}/answer")
+async def post_native_approval(request_id: str, request: Request, response: Response,
+                               profile: Optional[str] = None) -> Dict[str, Any]:
+    """Answer exactly the owner dashboard card, never the newest wait."""
+    if not _native_admitted(request):
+        raise HTTPException(status_code=401, detail="Unauthorized", headers={"Cache-Control": "no-store"})
+    body = await core._read_json_body(request, APPROVAL_ANSWER_MAX_BODY_BYTES)
+    stores = []
+
+    def answer() -> Dict[str, Any]:
+        if (not isinstance(body, dict) or set(body) != {"session_id", "choice"}
+                or not isinstance(body["session_id"], str) or body["choice"] not in ("once", "deny")):
+            raise core.TokenError(400, "Expected session_id and choice (once or deny)")
+        stores.append(core._plugin_package_module("needs_you_approvals").Store(core._calls_home()))
+        return stores[0].answer(request_id, body["session_id"], body["choice"])
+
+    result = await hermes_calls._calls_route(profile, response, answer, "Needs you answer", _answer_limiter)
+    if result.get("status") != "queued":
+        return result
+    return {"ok": True, **(await stores[0].delivery(request_id))}

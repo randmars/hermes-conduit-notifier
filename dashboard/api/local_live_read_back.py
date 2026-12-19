@@ -107,9 +107,9 @@ class _ReadBackSentences:
     """A reply's spoken text, as it streams, in sentences for a read-back
     server: the first as soon as it ends, the rest at least
     LOCAL_LIVE_READ_BACK_SENTENCE_CHARS long (shorter ones join the next),
-    none past LOCAL_LIVE_READ_BACK_MAX_SENTENCE_CHARS. The text is already
-    what's to be said (the phone's and the Watch's turns leave out what's
-    written to be seen)."""
+    none past LOCAL_LIVE_READ_BACK_MAX_SENTENCE_CHARS. Markdown marks are
+    stripped in _take (same rules as the Watch), so asterisks aren't read
+    aloud; phone and Watch turns already leave written-only text out."""
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self.clock = clock
@@ -168,14 +168,30 @@ class _ReadBackSentences:
             self.emitted += 1
 
     def _take(self, chunk: str, out: List[str], whole: bool = False) -> None:
-        text = " ".join(chunk.split())
+        text = _local_live_spoken_marks(" ".join(chunk.split()))
         if not text:
             return
         self.held = f"{self.held} {text}" if self.held else text
         wanted = 1 if self.emitted == 0 else LOCAL_LIVE_READ_BACK_SENTENCE_CHARS
-        ends = whole or self.held[-1] in ".!?…:;\"')]"
+        ends = whole or self.held[-1] in '.!?…:;"\')]'
         if (len(self.held) >= wanted and ends) or len(self.held) >= LOCAL_LIVE_READ_BACK_MAX_SENTENCE_CHARS:
             self._release(out)
+
+
+def _local_live_spoken_marks(text: str) -> str:
+    """Drop markdown a speech server would read aloud (asterisks, bullets,
+    links, bare URLs, simple HTML), matching the Watch spoken cleaner."""
+    if not text:
+        return ""
+    text = watch_local_live._LOCAL_LIVE_WATCH_LINE_START.sub("", text)
+    text = watch_local_live._LOCAL_LIVE_WATCH_LINK.sub(
+        lambda match: "" if match.group(1) else match.group(2), text)
+    text = watch_local_live._LOCAL_LIVE_WATCH_URL.sub("", text)
+    text = watch_local_live._LOCAL_LIVE_WATCH_HTML.sub("", text)
+    text = watch_local_live._LOCAL_LIVE_WATCH_MARKS.sub("", text)
+    text = watch_local_live._LOCAL_LIVE_WATCH_SPACE_BEFORE_MARK.sub(
+        r"\1", " ".join(text.split())).lstrip(".,;:!? ")
+    return text
 
 
 def _local_live_read_back_matches(said: str, asked: str) -> Optional[bool]:

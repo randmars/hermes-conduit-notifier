@@ -600,10 +600,20 @@ def _clean(value: Any, limit: int, depth: int = 0) -> Any:
 
 def _unavailable(view: dict[str, Any] | None, args: dict[str, Any], action: str,
                  needs_phone: bool = False) -> dict[str, Any]:
-    note = ("That lookup needs the user's iPhone (saved places and transit routes live there), which needs "
-            if needs_phone else "Maps lookups need the user's iPhone, which needs ")
-    note += ("Conduit's background location sharing on (Conduit's "
-             f"{location_tool.SETTINGS_LINK}; leave the link out of anything spoken).")
+    # Saved-place names and some transit answers live on the phone. That is not
+    # the same as "the agent does not know home": a known street address as plain
+    # text still works on this host without location sharing.
+    note = ("That lookup needs the user's iPhone (saved-place names and some transit routes live there). "
+            "Background location sharing helps the phone answer (Conduit's "
+            f"{location_tool.SETTINGS_LINK}; leave the link out of anything spoken). "
+            "This is not 'home is unknown': if a street address is already in authorized memory or records, "
+            "retry directions/travel_times with that plain address text instead of asking the user again. "
+            "Paused sharing only blocks \"me\" (live position), not a known address.")
+    if not needs_phone:
+        note = ("Maps lookups need the user's iPhone for this request. "
+                "Background location sharing helps (Conduit's "
+                f"{location_tool.SETTINGS_LINK}; leave the link out of anything spoken). "
+                "Paused sharing only blocks \"me\". A known street address as plain text can still be used.")
     if view is not None and action in ("directions", "travel_times"):
         try:
             request = _request(action, args, view, time.time())

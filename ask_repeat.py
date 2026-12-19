@@ -39,6 +39,31 @@ REPEAT_DAYS = 30
 REPEAT_WINDOW = REPEAT_DAYS * 86400
 
 
+# Reporting lines (BOTS.md "Reporting lines"). Everyone not listed reports to the Chief of Staff.
+COS = "default"
+SUPERVISOR = {
+    "thot": "lin", "cotery": "lin", "freebuff": "lin", "ciso": "sis",
+    "google": "contextforge", "beeper": "contextforge", "intercom": "contextforge",
+    "herbot": "contextforge", "chatwoot": "contextforge",
+}
+
+
+def supervisor_of(profile: str) -> str:
+    """The profile an ask from ``profile`` climbs to; the Chief of Staff has none."""
+    p = (profile or COS).strip() or COS
+    if p in ("chief", "chief-of-staff", "cos"):
+        p = COS
+    return COS if p == COS else SUPERVISOR.get(p, COS)
+
+
+def climb(profile: str) -> list:
+    """Profile, then each supervisor up to the Chief of Staff (last)."""
+    out = [(profile or COS).strip() or COS]
+    while out[-1] != COS and len(out) < 8:
+        out.append(supervisor_of(out[-1]))
+    return out
+
+
 def words(text: str) -> set[str]:
     """What a question or an answer is about: its words without the card prefix, earlier question numbers,
     one-time codes and filler, so "after your P684 tap ... fresh code M5P2" reads the same as the last one."""
@@ -70,6 +95,7 @@ _NOT_ITEM_WORD = frozenset("http https pr prs fy error err code status issue iss
                            "rows cve pull request rule section part version v form invoice inv number no box order schedule case account "
                            "acct ref reference ticket claim policy room unit suite flight confirmation".split())
 _AMOUNT = re.compile(r"[$€£]\s?(\d[\d,]*(?:\.\d+)?)")
+_PORT = re.compile(r"\bport\s+(\d{2,5})\b", re.I)
 
 
 def _item_number(digits: str) -> Optional[str]:
@@ -161,6 +187,11 @@ def amounts(text: str) -> set[str]:
     return out
 
 
+def ports(text: str) -> set[str]:
+    """Network ports are scope, never inventory items."""
+    return set(_PORT.findall(str(text or "")))
+
+
 def _when(value) -> float:
     try:
         return float(value or 0)
@@ -210,12 +241,17 @@ def repeat_of(text: str, choices: list, history: list[dict], now: float | None =
     "Any number of questions, never the same one twice": a question that decides other items than the
     earlier question did, or whose choices decide an item the earlier question, its choices and his answer never named,
     is about something else, so it is not a repeat of that one, however alike the rest reads. A choice about another item, or at an amount his answer did not name, is not his answer."""
+    exact = exact_repeat(text, choices, history, now=now, window=window)
+    if exact is not None:
+        return exact, "exact"
     asked = words(text)
     about, from_choices = _decided(text, choices)
+    asked_ports = ports(" ".join([str(text or ""), " ".join(_as_list(choices))]))
     rows = recent_answered(history, now=now, window=window)
     for row in rows:
         before = items(" ".join([str(row.get("text") or ""), " ".join(_as_list(row.get("choices"))), str(row["answer"])]))
-        if _differ(about, subject(row.get("text"), row.get("choices"))) or (from_choices and about - before):
+        before_ports = ports(" ".join([str(row.get("text") or ""), " ".join(_as_list(row.get("choices"))), str(row["answer"])]))
+        if _differ(about, subject(row.get("text"), row.get("choices"))) or (asked_ports and before_ports and asked_ports.isdisjoint(before_ports)) or (from_choices and about - before):
             continue
         said = words(str(row["answer"]))
         if len(said) >= 2:
@@ -239,6 +275,7 @@ def repeat_of(text: str, choices: list, history: list[dict], now: float | None =
 def refusal(row: dict, why: str) -> str:
     """What the worker is told in place of a second ask."""
     back = ("you are offering him an answer he already gave" if why == "answer"
+            else "this is the exact question he already answered" if why == "exact"
             else "this is the question he already answered, in other words")
     where = "on this card" if row.get("source_id") or row.get("chat") else "earlier"
     if row.get("source_id"):
@@ -653,3 +690,135 @@ def report_line(where: str, profile: str, text: str, choices: list, live_kind) -
     hit = would_refuse(plain, picks, where, profile)
     return {"t": round(time.time(), 3), "where": where, "profile": profile, "key": key, "chars": len(plain),
             "choices": len(picks), "gated": gated, "would_refuse": hit[0] if hit else None, "refused_now": live_kind}
+
+
+# ---- Fewer asks, no waiting bots (Rand, 2026-12-19: "I don't want a limit and have bots waiting") ----
+# No cap on his list. The system stops generating asks that are not his four calls (a message to another
+# person, money out, a delete, big work with no backup) or a step only his hands can do. A repeat of the
+# exact same ask is refused outright, and an ask with a recommended option that names none of those is
+# settled by the owner bot on its own recommendation, with an audit line. None of this approves anything
+# gated: a gated ask still goes to Needs you untouched.
+
+_FOUR_CALLS = re.compile(
+    r"\b(reply|replies|respond\w*|messag\w*|dm|notify|announce\w*|forward\w*|invit\w*|follow(?:ing)? up|e-?mail\w*|text(?:s|ed|ing)?|"
+    r"whatsapp|imessage|sms|"
+    r"no backup|without (?:a |any )?(?:backup|snapshot)|bulk|mass|every|all \d+|"
+    r"trash|remove|purge|drop|destroy|discard|quarantine|cancel\w*|unsubscri\w*|"
+    # money said in words, and the verbs that spend it (Greptile review, 2026-12-19: "renew it for 40 dollars")
+    r"renew\w*|subscri\w*|dollars?|usd|eur|gbp|cents?|fees?|price[sd]?|pricing|cost\w*|spen[dt]\w*|budget\w*|fund\w*|"
+    r"upgrad\w*|downgrad\w*|expir\w*|lapse\w*|billing|bill|invoice\w*|plan|tier|licen[sc]e\w*)\b|\d+\s?(?:k|usd|dollars?|bucks)\b",
+    re.I)
+_RECOMMEND = re.compile(r"\brecommend(?:ed|s|ation)?\b", re.I)
+
+
+def _flat(text: str) -> str:
+    """One string with case and spacing flattened. Punctuation stays: it can name the target
+    ("/srv/a-b" and "/srv/a/b" are two paths)."""
+    return " ".join(str(text or "").lower().split())
+
+
+def norm_ask(text: str, choices=None) -> tuple:
+    """The question and each choice, compared separately, with ids and the approval disclaimer taken out."""
+    body = _flat(_DISCLAIM.sub("", _REFS.sub("", str(text or ""))))
+    return (body, tuple(_flat(c) for c in _as_list(choices)))
+
+
+def exact_repeat(text: str, choices: list, history: list, now: float | None = None,
+                 window: float = REPEAT_WINDOW):
+    """The earlier row when this ask is the same words and the same choices as one he already answered
+    (or declined, or approved) in the lookback. Always a hard stop: no "send again unchanged" route."""
+    want = norm_ask(text, choices)
+    if not want[0]:
+        return None
+    for row in recent_answered(history, now=now, window=window):
+        if norm_ask(row.get("text"), row.get("choices")) == want:
+            return row
+    return None
+
+
+def is_four_calls(text: str, choices: list, context: str = "") -> bool:
+    """True when the ask is, or may be, one of his four calls or a step only his hands can do. Wide on
+    purpose: a wrong keep costs one ask on his list, a wrong auto-resolve costs a real decision.
+    ``context`` is the full, unshortened title and block reason: the question and choices a card shows
+    are cut, so a gated word past the cut still counts."""
+    picks = [str(c) for c in _as_list(choices) if str(c).strip()]
+    full = (str(text or "") + " " + str(context or "")).strip()
+    whole = _DISCLAIM.sub("", _REFS.sub("", full)) + " " + " ".join(picks)
+    return bool(names_a_gate(full, picks) or asks_for_a_gate(full, picks) or _FOUR_CALLS.search(whole)
+                or any(_his_step(p) for p in picks) or _CHORE.search(whole))
+
+
+def has_recommendation(text: str, choices: list, recommended=None) -> bool:
+    """True when a recommended option is stated: passed in, or the ask says recommend/recommended."""
+    return bool(str(recommended or "").strip()
+                or _RECOMMEND.search(str(text or "")) or any(_RECOMMEND.search(str(c)) for c in _as_list(choices)))
+
+
+def auto_choice(text: str, choices: list, recommended=None, context: str = ""):
+    """The option the owner bot acts on by itself, or None when the ask must reach Rand.
+
+    Needs two or more options, a stated recommendation that is one of them, and nothing in the ask that
+    is one of his four calls, a gated action, or a step for his hands. A recommendation to park or wait
+    is left to the ordinary path (nothing to act on)."""
+    picks = [str(c).strip() for c in _as_list(choices) if str(c).strip()]
+    rec = str(recommended or "").strip()
+    if len(picks) < 2 or not rec or rec not in picks or _PARK.match(rec):
+        return None
+    if is_four_calls(text, picks, context):
+        return None
+    return rec
+
+
+def stuck_notice(text: str) -> bool:
+    """The watchdog's old Needs-you notice ('Card #N ... is stuck for over an hour. <bot> was handed it and
+    nothing changed.'). It is a status note for the card's owner, never a question for Rand."""
+    return bool(re.fullmatch(r'Card #\d+ "[^\n]*" is stuck for over an hour\. [\w-]+ was handed it and nothing changed\.?',
+                             str(text or "").strip()))
+
+
+def next_rung(owner: str) -> str | None:
+    """Who a stuck card is passed to after ``owner``: its supervisor, or None once the Chief of Staff
+    already holds it (nothing climbs to Rand)."""
+    who = (owner or COS).strip() or COS
+    if who == COS:
+        return None
+    return supervisor_of(who)
+
+
+AUDIT_NAME = "auto-resolved.jsonl"
+
+
+def audit_line(kind: str, subject: str, detail: str, path=None, now: float | None = None) -> bool:
+    """One audit line per ask settled or redirected without Rand; the daily digest reads these.
+    False when it could not be written (the caller then leaves the ask as it was)."""
+    import json
+    import os
+    import time
+    target = path or os.path.join(os.path.expanduser("~"), ".hermes", AUDIT_NAME)
+    try:
+        with open(target, "a") as f:
+            f.write(json.dumps({"at": now if now is not None else time.time(), "kind": kind,
+                                "subject": subject, "detail": str(detail)[:300]}) + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def digest_lines(since: float, path=None) -> list:
+    """Audit lines newer than ``since`` as plain sentences for the daily digest."""
+    import json
+    import os
+    target = path or os.path.join(os.path.expanduser("~"), ".hermes", AUDIT_NAME)
+    out = []
+    try:
+        with open(target) as f:
+            for raw in f:
+                try:
+                    row = json.loads(raw)
+                except ValueError:
+                    continue
+                if float(row.get("at") or 0) >= since:
+                    out.append(f"{row.get('kind')}: {row.get('subject')} - {row.get('detail')}")
+    except OSError:
+        pass
+    return out

@@ -1248,6 +1248,18 @@ def test_read_back_sentences_start_early_and_join_short_ones():
     assert api.local_live_read_back._ReadBackSentences().feed("It costs 3.50 today. ") == ["It costs 3.50 today."]
 
 
+def test_read_back_strips_markdown_so_asterisks_are_not_spoken():
+    sentences = api.local_live_read_back._ReadBackSentences()
+    assert sentences.feed("Hello **world**. ") == ["Hello world."]
+    assert sentences.finish() == []
+    more = api.local_live_read_back._ReadBackSentences()
+    md = "Use *this* and __that__." + chr(10)
+    assert more.feed(md) == ["Use this and that."]
+    tip = "A " + chr(96) + "code" + chr(96) + " tip."
+    assert more.feed(tip) == []
+    assert more.finish() == ["A code tip."]
+
+
 def test_read_back_is_checked_only_on_sentences_that_can_tell():
     assert api.local_live_read_back._local_live_read_back_matches("Hello there, how are you today?", "Hello there, how are you today?")
     assert api.local_live_read_back._local_live_read_back_matches("Something else entirely here now", "Hello there, how are you today?") \

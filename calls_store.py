@@ -203,6 +203,11 @@ RING_STATES = ("ringing", "answered", "declined", "missed")
 # A call started this soon after a ring answers it, whichever device still
 # rang or declined: longer than the iPhone and a computer ring.
 RING_ANSWER_WINDOW_S = 60
+# What the relay gives back for a call that rang: a ring's id (22) and its
+# settle token (43), both URL-safe base64 characters. Kept per call so a
+# computer that answers can tell the relay to stop the phone and the Watch.
+_RING_HANDLE_ID = re.compile(r"[A-Za-z0-9_-]{22}\Z")
+_RING_HANDLE_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 # How long a call waits to hear how its approval answer fared: longer than
 # the agent's process takes to pass it on (calls.APPROVAL_ANSWER_POLL_S and
 # APPROVAL_MATCH_TRIES), well within the Watch relay's wait.
@@ -663,7 +668,7 @@ class CallStore:
         return _public_waiting(max(found, key=lambda item: item["at"])) if found else None
 
     def waiting_list(self, *, max_age: dict[str, float] | None = None,
-                     leave_out: Any = ()) -> list[dict[str, Any]]:
+                     leave_out: Any = (), inline: bool = False) -> list[dict[str, Any]]:
         """Every chat Hermes waits on the user in, newest first, for
         Conduit's "Needs you" list: each wait's kind, the ids its chat goes
         by, the chat's title, a line saying what it waits on and when it
@@ -684,7 +689,14 @@ class CallStore:
                 continue
             if item["kind"] == "approval" and hidden & set(item["session_ids"]):
                 continue
-            out.append(_listed_waiting(item))
+            row = _listed_waiting(item)
+            if inline and item["kind"] == "question":
+                questions = [{k:q[k] for k in ("qid","question","choices","multi_select")}
+                             for q in item["questions"] if q["answer"] is None]
+                if not questions:
+                    continue
+                row["decision"] = {"kind":"clarify", "request_id":item["request_id"], "questions":questions}
+            out.append(row)
         return sorted(out, key=lambda entry: entry["at"], reverse=True)
 
     def answer_waiting(self, session_id: Any, *, answer: Any = None, choice: Any = None,
@@ -792,6 +804,78 @@ class CallStore:
                     filled = True
             # Already answered, and not taken yet: these words aren't its answer.
             return filled
+
+    def answer_card(self, request_id: Any, question_id: Any, answer: Any, *,
+                    max_age: float | None = None) -> dict[str, Any]:
+        """The user's answer, tapped on the card Conduit drew from a question's
+        Needs you row (its ``decision``), to question ``question_id`` of the
+        clarify loop's batch ``request_id``: on a computer, which no
+        notification's relay card reaches (hermes-conduit issue 3626). A
+        choice is taken as tapped (several, for a question that takes several),
+        words as written, and None or blank leaves it blank, as the card's
+        Skip. Whether or not a call follows the wait; the loop takes the batch
+        once every question has its answer (``take_answers``).
+        ``{"status": "answered", "remaining": [...]}`` lists the questions
+        still open; ``not_waiting`` once the wait is gone (answered elsewhere,
+        or it ran out) or older than ``max_age`` (Hermes gave up on it, as
+        waiting_list leaves it out), so a card drawn before then refuses the
+        answer nobody would take."""
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise ValueError("request_id must be the question's id")
+        if not isinstance(question_id, str) or not question_id.strip():
+            raise ValueError("question_id must be one of its questions")
+        if answer is not None and not isinstance(answer, str) and not (
+                isinstance(answer, list) and all(isinstance(item, str) for item in answer)):
+            raise ValueError("answer must be words, the choices picked, or null to leave it blank")
+        if not self.path.exists():
+            return {"status": "not_waiting"}
+        with self._locked() as state:
+            item = next((entry for entry in state["waiting"]
+                         if entry["kind"] == "question" and entry["request_id"] == request_id), None)
+            if item is None or (max_age is not None and self.clock() - item["at"] >= max_age):
+                return {"status": "not_waiting"}
+            entry = next((question for question in item["questions"] if question["qid"] == question_id), None)
+            if entry is None:
+                raise ValueError("question_id must be one of its questions")
+
+            def remaining() -> list[str]:
+                return [question["qid"] for question in item["questions"] if question["answer"] is None]
+
+            if entry["answer"] is not None:
+                return {"status": "already_answered", "remaining": remaining()}
+            picked = [answer] if isinstance(answer, str) else list(answer or [])
+            picked = [" ".join(text.split()) for text in picked if text.strip()]
+
+            shown = _card_choices(item, entry)
+            # The card's choices stand in the store's places: the push keeps the first 8 in order and drops
+            # none of them (a duplicate label or a blank one would shift the rest, so a shorter card maps
+            # nothing by place), and every label of it that names a stored choice names the one in its place.
+            aligned = len(shown) == min(CARD_MAX_CHOICES, len(entry["choices"])) and all(
+                index == next((at for at, choice in enumerate(entry["choices"]) if label in _card_labels(choice)), index)
+                for index, label in enumerate(shown))
+
+            def stored(text: str) -> str | None:
+                # The choice as Hermes offered it, from the label the card showed: whitespace collapsed
+                # and cut to 80, by this plugin or by the relay (events.card_choice_labels).
+                hit = next((choice for choice in entry["choices"] if text in _card_labels(choice)), None)
+                if hit is not None or not aligned:
+                    return hit
+                # A label the card drew otherwise (a MEDIA tag read as its file, a tab kept as a space
+                # where the store dropped it): the kept card's choice in the same place.
+                return next((entry["choices"][index] for index, label in enumerate(shown)
+                             if text in _card_labels(label)), None)
+
+            labels = [stored(text) for text in picked]
+            if not picked:
+                value = ""
+            elif all(label is not None for label in labels):
+                kept = list(dict.fromkeys(label for label in labels if label is not None))
+                value = json.dumps(kept, ensure_ascii=False) if entry["multi_select"] else ", ".join(kept)
+            else:
+                # The user's own words.
+                value = ", ".join(picked)[:MAX_WAITING_ANSWER_CHARS]
+            entry["answer"] = value
+            return {"status": "answered", "remaining": remaining()}
 
     def answers_ready(self, request_id: Any) -> bool:
         """Whether a call has answered every question of the clarify loop's
@@ -959,17 +1043,38 @@ class CallStore:
         """The user is in a Live Voice call for ``hold_s`` more seconds
         (Conduit renews it during the call), or not (0, at hang-up): nothing
         rings meanwhile."""
+        return self.set_presence_settling(hold_s)[0]
+
+    def set_presence_settling(self, hold_s: Any, device: Any = None,
+                              call_id: Any = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """``set_presence``, and the relay's handle for the ring a computer
+        just answered, taken out in the same lock (so one answer settles a
+        ring once). The handle comes back only for ``device`` ``computer``
+        with ``hold_s`` above 0, for the ring ``call_id`` names, when it's
+        under RING_ANSWER_WINDOW_S old and was still ringing or answered
+        before this call (a declined or missed ring never settles). It is
+        never part of the answer, which goes out over HTTP."""
         hold = _seconds(hold_s, "hold_s", MAX_HOLD_S)
         if not hold and not self.path.exists():
-            return {"status": "away"}
+            return {"status": "away"}, None
+        handle = None
         with self._locked() as state:
             state["presence_until"] = self.clock() + hold if hold else 0.0
             if hold:
+                now = self.clock()
+                if device == "computer" and isinstance(call_id, str):
+                    named = next((ring for ring in state["rings"] if ring["id"] == call_id), None)
+                    if named is not None and named["state"] in ("declined", "missed"):
+                        # The flip below turns this ring answered: a second
+                        # PUT must not find it settleable, so the handle goes.
+                        state["ring_handles"].pop(call_id, None)
+                    elif (named is not None and now - named["at"] < RING_ANSWER_WINDOW_S
+                            and named["state"] in ("ringing", "answered")):
+                        handle = state["ring_handles"].pop(call_id, None)
                 # A call starting on any device answers the rings of the last
                 # RING_ANSWER_WINDOW_S (below): a computer still ringing stops,
                 # and a decline or miss another device reported (or reports
                 # later) for one of them isn't heard, since the user took it.
-                now = self.clock()
                 recent = [ring for ring in state["rings"] if now - ring["at"] < RING_ANSWER_WINDOW_S]
                 # The rings still ringing, and the newest one even if a device
                 # declined it (the iPhone answered what the computer declined);
@@ -986,7 +1091,7 @@ class CallStore:
                         ring["state"], ring["changed"] = "answered", now
                 if answered:
                     state["outcomes"] = [entry for entry in state["outcomes"] if entry["id"] not in answered]
-            return {"status": "present" if hold else "away"}
+            return {"status": "present" if hold else "away"}, handle
 
     def in_call(self) -> bool:
         """Whether the user is talking to Hermes right now (a call's presence,
@@ -1153,9 +1258,14 @@ class CallStore:
             return [{**_decide(state, watch, watch["pending"]["outcome"], now, self.place_blocked),
                      "session_id": watch["pending"]["session_id"]} for watch in due]
 
-    def add_ring(self, call: Any, *, name: Any = "", title: Any = "", body: Any = "") -> None:
+    def add_ring(self, call: Any, *, name: Any = "", title: Any = "", body: Any = "", handle: Any = None,
+                 relay_url: Any = None) -> None:
         """Keeps a call that just went out, so Conduit on a computer rings for
-        it too. A resend of the same call keeps the first entry."""
+        it too. A resend of the same call keeps the first entry. ``handle`` is
+        the relay's ``{id, token}`` for the ring: only a well-formed one is
+        kept, beside the rings and never in them (``set_presence_settling``
+        hands it out once). ``relay_url`` is the pairing's relay the answer
+        came from, kept with the handle (never taken from the relay's answer)."""
         if not isinstance(call, dict) or not _WATCH_ID.match(str(call.get("id") or "")):
             return
         entry = {
@@ -1177,6 +1287,14 @@ class CallStore:
             entry["state"] = "ringing"
             state["rings"] = [*state["rings"], entry]
             state["rings"] = state["rings"][-MAX_RINGS:]
+            if isinstance(handle, dict):
+                handle = {key: value for key, value in handle.items() if key != "relay_url"}
+                if isinstance(relay_url, str):
+                    handle["relay_url"] = relay_url
+            kept = _ring_handle(handle, entry["at"], entry["at"])
+            if kept is not None:
+                state["ring_handles"][entry["id"]] = kept
+                state["ring_handles"] = _capped_handles(state["ring_handles"])
 
     def note_computer(self) -> None:
         """Conduit on a computer asked for rings: with no iPhone paired, calls
@@ -1453,10 +1571,37 @@ def _normalized(raw: Any, now: float) -> dict[str, Any]:
         kept = _ring_entry(entry, now) if isinstance(entry, dict) else None
         if kept is not None:
             rings.append(kept)
-    return {"v": VERSION, "settings": settings, "watches": watches, "history": history,
+    handles = {}
+    stored_handles = raw.get("ring_handles")
+    for call_id, entry in (stored_handles if isinstance(stored_handles, dict) else {}).items():
+        kept = _ring_handle(entry, entry.get("at") if isinstance(entry, dict) else None, now)
+        if kept is not None and isinstance(call_id, str) and _WATCH_ID.match(call_id):
+            handles[call_id] = kept
+    return {"v": VERSION, "ring_handles": _capped_handles(handles), "settings": settings, "watches": watches, "history": history,
             "ends": ends[-MAX_RECENT_ENDS:], "seeded": seeded[-MAX_SEEDED:], "presence_until": presence_until,
             "outcomes": outcomes[-MAX_OUTCOMES:], "told": told[-MAX_TOLD:], "waiting": _capped_waiting(waiting),
             "delivered": delivered[-MAX_DELIVERED:], "rings": rings[-MAX_RINGS:], "computer_at": computer_at}
+
+
+def _ring_handle(value: Any, at: Any, now: float) -> dict[str, Any] | None:
+    """The relay's handle for a ring when it has the shape of one and is
+    younger than RING_TTL_S, else None. Keeps only ``id``, ``token``, ``at`` and the pairing's ``relay_url``."""
+    if (not isinstance(value, dict) or not isinstance(at, (int, float)) or isinstance(at, bool)
+            or not 0 <= now - at < RING_TTL_S):
+        return None
+    ring_id, token = value.get("id"), value.get("token")
+    if (not isinstance(ring_id, str) or not _RING_HANDLE_ID.fullmatch(ring_id)
+            or not isinstance(token, str) or not _RING_HANDLE_TOKEN.fullmatch(token)):
+        return None
+    kept = {"id": ring_id, "token": token, "at": float(at)}
+    url = value.get("relay_url")
+    if isinstance(url, str) and 0 < len(url) <= 300 and url.isprintable() and " " not in url:
+        kept["relay_url"] = url
+    return kept
+
+
+def _capped_handles(handles: dict[str, Any]) -> dict[str, Any]:
+    return dict(sorted(handles.items(), key=lambda item: item[1]["at"])[-MAX_RINGS:])
 
 
 def _clip(value: Any, limit: int) -> str:
@@ -1656,6 +1801,38 @@ def _public_waiting(item: dict[str, Any]) -> dict[str, Any]:
                 "command_cut": item["cut"], "answered": item["choice"] is not None}
     return {"kind": "question",
             "questions": [_public_question(entry, index) for index, entry in enumerate(item["questions"])]}
+
+
+CARD_MAX_CHOICES = 8
+
+def _card_labels(choice: str) -> set[str]:
+    """The labels a clarify card can show for ``choice``, the way
+    events.card_choice_labels cuts them (this module can't import the plugin
+    package): the whole choice with its whitespace collapsed, and its cut to
+    80 code points or, by the relay, 80 UTF-16 units. Unlike that one it
+    doesn't read MEDIA tags as their files; answer_card matches those through
+    the kept card's choices (``_card_choices``)."""
+    whole = " ".join(choice.split())
+    cut = whole[:80]
+    units = cut.encode("utf-16-le", "surrogatepass")[:160].decode("utf-16-le", "ignore").strip()
+    return {label for label in (whole, cut, units) if label}
+
+
+def _card_choices(item: dict[str, Any], entry: dict[str, Any]) -> list[str]:
+    """The choices the wait's kept card (``decision``) showed for question
+    ``entry``, in order: its batch's question with that qid, or a one-question
+    card's own choices (up to 8 offered). Empty when no card is kept."""
+    card = item.get("decision") if isinstance(item.get("decision"), dict) else {}
+    batch = card.get("questions") if isinstance(card.get("questions"), list) else []
+    question = next((each for each in batch if isinstance(each, dict) and each.get("qid") == entry["qid"]), None)
+    if question is None and not batch and len(item["questions"]) == 1:
+        # A one-question card cleans every choice before it keeps 8, so past 8 a dropped one pulls
+        # in the next and the card no longer stands in the store's places: none to map by.
+        if len(entry["choices"]) > CARD_MAX_CHOICES:
+            return []
+        question = card
+    choices = question.get("choices") if isinstance(question, dict) else None
+    return [choice for choice in choices if isinstance(choice, str)] if isinstance(choices, list) else []
 
 
 def map_answer(answer: str, choices: list[str], multi_select: bool) -> tuple[str, list[str]]:

@@ -95,6 +95,8 @@ def _current_profile() -> str:
 
 
 def register(ctx: Any) -> None:
+    from . import desk_interruptions
+    ctx.register_platform_handler("api_server", desk_interruptions.wire)
     global _profile
     _profile = ctx.profile_name
     # Every profile that turns the plugin on runs this copy from its next
@@ -1398,6 +1400,10 @@ def _pre_approval_request(**kwargs: Any) -> None:
     # call answered with no chat open (the Watch) to read out; its spoken
     # answer reaches Hermes from here (followed only with alert calls on).
     command = kwargs.get("command") if isinstance(kwargs.get("command"), str) else ""
+    if session_id and description and not room and kwargs.get("native_request_id"):
+        from . import needs_you_approvals
+        _quietly(needs_you_approvals.follow, get_hermes_home(), session_id, wait_session,
+                 _session_title(session_id), description, command, kwargs)
     if session_id and description and calls.note_waiting(
             session_id, "approval", turn_session_id=_text(kwargs.get("session_id")),
             description=description, command=command, title=room_title or _session_title(session_id),

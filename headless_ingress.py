@@ -538,6 +538,16 @@ class Ingress:
         except Refusal as r:
             return r.as_dict()
 
+    def _proposal_id(self, con: sqlite3.Connection) -> str:
+        """Reserve only after source and replay checks. Standalone stores keep their local counter."""
+        number = work_store._fleet_number(self.store.home)
+        if number is None:
+            row = con.execute("SELECT value FROM meta WHERE key = 'next_P'").fetchone()
+            number = int(row["value"]) if row else 1
+            con.execute("INSERT INTO meta (key, value) VALUES ('next_P', ?) ON CONFLICT(key) DO UPDATE SET value = ?",
+                        (str(number + 1), str(number + 1)))
+        return f"P{number}"
+
     def _publish(self, key, stype, ref, qid, digest, epoch, exact, adapter, source) -> dict:
         with self.store._db() as con:
             for ddl in _DDL:
@@ -557,11 +567,7 @@ class Ingress:
                 adapter.check(source, epoch, answering=False)
             except Refusal as r:
                 return r.as_dict()
-            number_row = con.execute("SELECT value FROM meta WHERE key = 'next_P'").fetchone()
-            number = int(number_row["value"]) if number_row else 1
-            con.execute("INSERT INTO meta (key, value) VALUES ('next_P', ?) ON CONFLICT(key) DO UPDATE SET value = ?",
-                        (str(number + 1), str(number + 1)))
-            pid, now = f"P{number}", time.time()
+            pid, now = self._proposal_id(con), time.time()
             con.execute("INSERT INTO proposals (id, ref, also, text, new, created_at, chat, choices, recommended, "
                         "going_ahead, source, source_id) VALUES (?, '', '', ?, '', ?, '', ?, ?, 0, ?, ?)",
                         (pid, exact["text"], now, json.dumps(exact["choices"], ensure_ascii=False),
@@ -659,11 +665,7 @@ class Ingress:
                     raise
                 except (KeyError, TypeError, OSError, ValueError, sqlite3.Error) as exc:
                     raise Refusal("stale_source", f"source unreadable: {type(exc).__name__}") from exc
-                number_row = con.execute("SELECT value FROM meta WHERE key = 'next_P'").fetchone()
-                number = int(number_row["value"]) if number_row else 1
-                con.execute("INSERT INTO meta (key, value) VALUES ('next_P', ?) ON CONFLICT(key) DO UPDATE SET value = ?",
-                            (str(number + 1), str(number + 1)))
-                pid, now = f"P{number}", time.time()
+                pid, now = self._proposal_id(con), time.time()
                 con.execute("INSERT INTO proposals (id, ref, also, text, new, created_at, chat, choices, recommended, "
                             "going_ahead, source, source_id) VALUES (?, '', '', ?, '', ?, '', '[]', '', 0, ?, ?)",
                             (pid, notice_text(n), now, SOURCE_NOTICE, key))

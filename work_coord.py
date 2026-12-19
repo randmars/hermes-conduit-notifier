@@ -966,6 +966,35 @@ ASKED_SPOKEN_RULE = ("Say them when the user asks what waits on them, or when on
                      "When they say one doesn't matter any more, withdraw it rather than record an answer.")
 
 
+# The shared Stud plugin is also loaded through each profile's symlink.
+_STUD_HOME = Path("/Users/randy/.hermes")
+_NEEDS_YOU_RULE = ("Only Rand can answer on the Needs you card. Leave it open. "
+                   "Do not record a chat, call or Plug response as his decision.")
+
+
+def stud_home(home: Path) -> bool:
+    home = Path(home).resolve()
+    return home == _STUD_HOME or home.parent == _STUD_HOME / "profiles"
+
+
+def chat_answer_refusal(home: Path, args: dict) -> Optional[dict]:
+    """A chat tool never records a decision for a Stud store, even on a user-authored turn."""
+    if ("id" in args or "answer" in args) and stud_home(home):
+        return {"ok": False, "error": "needs_you_only", "note": _NEEDS_YOU_RULE}
+    return None
+
+
+if Path(__file__).resolve().is_relative_to(_STUD_HOME):
+    SCHEMA["description"] = ("Ask a new question on Needs you with text, two to four choices and "
+                             "a recommended choice. Use refs for workstreams, replaces to reword, "
+                             "or withdraw to retire an obsolete question. " + _NEEDS_YOU_RULE)
+    for _field in ("id", "answer", "as_text", "note"):
+        SCHEMA["parameters"]["properties"].pop(_field)
+    ASKED_HERE_RULE = ASKED_SPOKEN_RULE = _NEEDS_YOU_RULE
+    RULES["ask"] = RULES["ask"].replace("when they answer, record that with work_propose too and act on a yes.",
+                                       "wait for their answer on Needs you.")
+
+
 # The asked notes' size: they ride with the Bot Chat's digest (NOTE_CHARS)
 # under Hermes' 10,000-character hook context, past which it keeps a preview.
 ASKED_CHARS = 2400
@@ -1038,6 +1067,9 @@ def propose(home: Path, store: work_store.Store, args: dict, session_id: Any, ch
     """work_propose, from the Bot Chat or, with ``chat`` (its session),
     from another chat of the bot's, whose question is about no workstream
     and whose answer goes back to that chat."""
+    denied = chat_answer_refusal(store.home, args)
+    if denied:
+        return denied
     withdraw = str(args.get("withdraw") or "").strip().upper()
     if withdraw:
         if not _PROPOSAL.fullmatch(withdraw):
@@ -1173,6 +1205,9 @@ def propose(home: Path, store: work_store.Store, args: dict, session_id: Any, ch
                  "You may carry on with it until they answer; if they say no, undo what you did.")
     else:
         until = "Until they answer, don't do what you asked about." + (WAIT_UNDER_ASK if wants_ahead and mode(store) == "ask" else "")
+    if stud_home(store.home):
+        return {"ok": True, "id": made, "going_ahead": going_ahead,
+                "note": f"Kept as {made}.{covers} {until} {_NEEDS_YOU_RULE}"}
     return {"ok": True, "id": made, "going_ahead": going_ahead,
             "note": f"Kept as {made}.{covers} Ask the user in your reply, with the evidence: it stays on their "
                     f"Needs you list until they answer. {until} A tapped answer comes to this chat as a message, "

@@ -10,7 +10,8 @@ from typing import Callable, TypeVar, cast
 
 _T = TypeVar("_T")
 
-_TTL = 0.5
+# Cover nearby polls. DB and WAL fingerprints still invalidate changed rows.
+_TTL = 2.0
 _MAX = 64
 _lock = Lock()
 _cache: OrderedDict[Path, tuple[tuple, float, object]] = OrderedDict()

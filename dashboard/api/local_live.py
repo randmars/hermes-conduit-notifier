@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import asyncio
 import base64
 import collections
@@ -576,6 +577,11 @@ class _LocalLiveCall:
             # A connection's setup, sent again on each reconnect: the
             # conversation so far stays.
             agent = local_live_agent._LocalLiveAgent.configured(frame, previous=self.agent)
+            try:
+                _ins = frame.get('instructions') if isinstance(frame.get('instructions'), str) else ''
+                logging.getLogger(__name__).warning('LLDEBUG agent instructions len=%d head=%r', len(_ins), _ins[:1500])
+            except Exception:
+                pass
             self.agent = agent
             await self.send({"type": "conduit.agent.ready", "tools": len(agent.tools)})
             if self.own_model is not None:
@@ -583,6 +589,7 @@ class _LocalLiveCall:
         elif self.agent is None:
             return
         elif kind == "conduit.agent.note":
+            logging.getLogger(__name__).warning('LLDEBUG note=%r', str(frame.get('text'))[:500])
             self.agent.note(frame.get("text"))
             if self.own_model is not None:
                 await self.own_model.note(frame.get("text"))
@@ -739,6 +746,8 @@ def local_live_status(
         "model_name": LOCAL_LIVE_MODEL_ID,
         "api_key": local_live_key(profile) if auth_ready else None,
         "speech_server": server,
+        # voice.local_live.default: true: a client with no choice of its own starts in Local Live.
+        "default": local_live_agent.local_live_default(),
         # Agent mode's fast model; without one, Hermes answers each turn.
         "front_model": local_live_agent.local_live_front_model_status(),
         "in_call": (_local_live_active_call(profile or "") is not None) if in_call is None else in_call,

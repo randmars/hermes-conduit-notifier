@@ -386,6 +386,27 @@ def test_only_the_bots_own_bot_chat_may_call_them(on, hermes):
     assert "isn't a coordinator" in note and "do the task here yourself" in note
 
 
+def test_another_chat_of_the_bot_may_read_its_work_but_not_change_it(on, hermes):
+    started = start()
+    ref = started["ref"]
+    listed = call("work_list", {}, session_id=OTHER_CHAT)
+    assert listed["ok"] is not False and [row["ref"] for row in listed["work"]] == [ref]
+    assert "to read only" in listed["note"]
+    read = call("work_read", {"ref": ref}, session_id=OTHER_CHAT)
+    assert read["ok"] and read["ref"] == ref and "to read only" in read["note"]
+    assert call("work_read", {"ref": "W999"}, session_id=OTHER_CHAT)["error"] == "no_such_work"
+    for name, args in (("work_start", {"title": "x", "instructions": "y"}), ("work_stop", {"ref": ref}),
+                       ("work_close", {"ref": ref}), ("work_send", {"ref": ref, "text": "hi"})):
+        assert call(name, args, session_id=OTHER_CHAT)["error"] == "not_bot_chat"
+
+
+def test_a_subagent_of_the_bot_cant_read_its_work_either(on, hermes, monkeypatch):
+    start()
+    monkeypatch.setattr(work, "_is_child", lambda session_id: True)
+    assert call("work_list", {}, session_id=OTHER_CHAT)["error"] == "not_bot_chat"
+    assert call("work_list", {}, session_id="")["error"] == "not_bot_chat"
+
+
 def test_a_subagent_or_fork_of_the_bot_chat_is_refused(on, hermes, monkeypatch):
     monkeypatch.setattr(work, "_is_child", lambda session_id: True)
     assert start()["error"] == "not_bot_chat"

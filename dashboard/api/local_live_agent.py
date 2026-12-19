@@ -68,7 +68,11 @@ LOCAL_LIVE_FRONT_MAX_LINE_BYTES = 1024 * 1024
 LOCAL_LIVE_FRONT_UNREACHABLE_REPLY = "My quick model isn't answering right now, so this one will take me a little longer."
 LOCAL_LIVE_AGENT_SPEECH_HINT = (
     "\nEverything you write is spoken aloud by a speech server as it streams: plain spoken sentences only, "
-    "no markdown, lists, code, emoji or links. Keep replies short unless the user asks for more.")
+    "no markdown, lists, code, emoji or links. Keep replies short unless the user asks for more. "
+    "You are only the voice front for a chat that does the real work. Never invent, recall, summarize or "
+    "guess facts, status, memory or other chats. If the answer is not already in this conversation, say only "
+    "\"One moment.\" and call the tool that hands the request to the chat. Speak what the chat returns, "
+    "in at most two short sentences, and add nothing of your own.")
 _LOCAL_LIVE_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _local_live_front_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="conduit-local-live-front")
 _local_live_front_opener = urllib.request.build_opener(gemini_qwen_live._NoRedirect)
@@ -91,6 +95,29 @@ def _local_live_front_model_settings() -> Dict[str, Any]:
     local = voice.get("local_live") if isinstance(voice, dict) else None
     front = local.get("front_model") if isinstance(local, dict) else None
     return front if isinstance(front, dict) else {}
+
+
+def local_live_default() -> bool:
+    """Read the effective profile override, then inherit the host's default."""
+    from . import core
+
+    def setting():
+        from hermes_cli.config import load_config
+        voice = load_config().get("voice")
+        local = voice.get("local_live") if isinstance(voice, dict) else None
+        return local["default"] is True if isinstance(local, dict) and "default" in local else None
+
+    try:
+        configured = setting()
+        if configured is not None:
+            return configured
+        # Use Hermes' named scope, not a process-wide HERMES_HOME change.
+        # Only this non-secret preference is inherited; keys and speech
+        # settings continue to come exclusively from the requested profile.
+        with core._profile_scope("default"):
+            return setting() is True
+    except Exception:
+        return False
 
 
 def local_live_front_model_url(raw: Any) -> str:

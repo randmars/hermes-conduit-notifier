@@ -353,6 +353,12 @@ _predict_lock = threading.Lock()
 _predict_running: Dict[str, float] = {}
 # Predictions answered today, by local date: shown in Conduit's settings.
 _predict_counts: Dict[str, int] = {}
+# Short cache of finished predictions so a client that timed out at wait_s
+# still gets the answer on the next poll without starting another fork
+# (Conduit mobile often uses wait_s~4 while the model needs 6-20s).
+PREDICT_RESULT_TTL_S = 60.0
+_predict_result_cache: Dict[str, tuple] = {}  # key -> (monotonic_ts, payload)
+PREDICT_FORCE_FAST_WAIT_S = 15.0  # below this, use auxiliary.conduit_predict when set
 
 
 def _predict() -> Any:
@@ -390,6 +396,45 @@ def _predict_fast_model() -> Dict[str, Any]:
     if not isinstance(task, dict) or not str(task.get("model") or "").strip():
         return {}
     return task
+
+
+
+def _predict_cache_key(request: Any) -> str:
+    """Stable key for a finished prediction the client may poll again."""
+    draft = getattr(request, "draft", "") or ""
+    instr = getattr(request, "instructions", None) or ""
+    return "|".join((
+        str(getattr(request, "session_id", "")),
+        str(getattr(request, "kind", "")),
+        str(getattr(request, "model", "")),
+        str(getattr(request, "count", "")),
+        str(len(draft)),
+        str(hash(draft)),
+        str(hash(instr)),
+    ))
+
+
+def _predict_cache_get(request: Any) -> Optional[Dict[str, Any]]:
+    key = _predict_cache_key(request)
+    with _predict_lock:
+        hit = _predict_result_cache.get(key)
+        if hit is None:
+            return None
+        ts, payload = hit
+        if time.monotonic() - ts > PREDICT_RESULT_TTL_S:
+            _predict_result_cache.pop(key, None)
+            return None
+        return payload
+
+
+def _predict_cache_put(request: Any, payload: Dict[str, Any]) -> None:
+    key = _predict_cache_key(request)
+    now = time.monotonic()
+    with _predict_lock:
+        dead = [k for k, (ts, _) in _predict_result_cache.items() if now - ts > PREDICT_RESULT_TTL_S]
+        for k in dead:
+            _predict_result_cache.pop(k, None)
+        _predict_result_cache[key] = (now, payload)
 
 
 def _predict_fork_answer(agent: Any, history: List[Dict[str, Any]], question: str,
@@ -494,14 +539,26 @@ def _answer_prediction(module: Any, request: Any, session: dict, agent: Any) -> 
     history = list(getattr(agent, "_session_messages", None) or session.get("history") or [])
     scope = core._authority_scope(session["authority"]) if "authority" in session else _predict_profile_scope(session)
     with scope:
-        task_cfg = _predict_fast_model() if request.model == "fast" else {}
+        # Short client waits (mobile ~4s) rarely finish on the full chat model;
+        # use auxiliary.conduit_predict whenever it is set and the wait is tight
+        # or the client already asked for fast.
+        fast = _predict_fast_model()
+        use_fast = bool(fast) and (
+            request.model == "fast" or float(getattr(request, "wait_s", 0) or 0) <= PREDICT_FORCE_FAST_WAIT_S
+        )
+        task_cfg = fast if use_fast else {}
         text = _predict_fork_answer(agent, history, module.question(request), task_cfg)
     today = time.strftime("%Y-%m-%d")
     with _predict_lock:
         for day in [day for day in _predict_counts if day != today]:
             del _predict_counts[day]
         _predict_counts[today] = _predict_counts.get(today, 0) + 1
-    return module.answer(request, text)
+    payload = module.answer(request, text)
+    try:
+        _predict_cache_put(request, payload)
+    except Exception:  # noqa: BLE001 — cache never fails the answer
+        pass
+    return payload
 
 
 def start_prediction(module: Any, request: Any, session: dict, agent: Any) -> "concurrent.futures.Future":
@@ -577,6 +634,9 @@ async def post_predict(request: Request, response: Response, profile: Optional[s
     body = await core._read_json_body(request, PREDICT_MAX_BODY_BYTES)
     try:
         module, asked, session, agent = _predict_request(body)
+        cached = _predict_cache_get(asked)
+        if cached is not None:
+            return {"ok": True, **cached}
         future = start_prediction(module, asked, session, agent)
     except core.TokenError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc), headers=no_store)
