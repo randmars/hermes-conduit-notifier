@@ -715,22 +715,28 @@ class Store:
             con.executemany("UPDATE work SET seen_at = ? WHERE ref = ?", [(now, ref) for ref in refs])
 
     def interrupt_running(self, live_session_ids: set[str], *, before: Optional[float] = None,
-                          hosted_elsewhere: Optional[Callable[[str], bool]] = None) -> list[str]:
+                          hosted_elsewhere: Optional[Callable[[str], bool]] = None,
+                          host_gone: Optional[Callable[[str], bool]] = None) -> list[str]:
         """Rows that say they're running on a session this process doesn't
         have live: a restart stopped them. Marked interrupted (never
         continued here: that's the restart sweep's call), their refs back.
         With ``before``, only rows made before then (when the live set was
         read), so a start made since isn't caught. With ``hosted_elsewhere``,
         a row whose ``host`` it says is another live process is left alone:
-        that process runs it, and no restart stopped it (notifier#744)."""
+        that process runs it, and no restart stopped it (notifier#744). With
+        ``host_gone``, a row whose ``host`` it says is a process that has ended
+        is stopped even when its session is open again: a restarted gateway
+        reopens a chat without the turn that was running in it."""
         if not self.path.is_file():
             return []
         with self._db() as con:
             rows = con.execute("SELECT ref, session_id, host FROM work WHERE kind = 'workstream' AND closed_at = 0 "
                                "AND status IN ('starting', 'running', 'needs_you') AND created_at < ?",
                                (before if before is not None else float("inf"),)).fetchall()
-            stopped = [row["ref"] for row in rows if row["session_id"] not in live_session_ids
-                       and not (hosted_elsewhere is not None and hosted_elsewhere(row["host"]))]
+            stopped = [row["ref"] for row in rows
+                       if not (hosted_elsewhere is not None and hosted_elsewhere(row["host"]))
+                       and (row["session_id"] not in live_session_ids
+                            or (host_gone is not None and host_gone(row["host"])))]
             now = time.time()
             con.executemany("UPDATE work SET status = 'interrupted', updated_at = ? WHERE ref = ?",
                             [(now, ref) for ref in stopped])
