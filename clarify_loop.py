@@ -191,10 +191,6 @@ def middleware(is_child_session: Callable[[str], bool] | None = None, **kwargs: 
     # Its push went: the Bot Chat's answer to a workstream's wait needs none (notifier issue 908).
     work_tool.wait_pushed(session_id)
 
-    # With alert calls on, a question left unanswered for a minute calls
-    # the user (#449); any answer, from anywhere, stops it.
-    # A batch says how many wait, so a reason clipped to its length keeps it.
-    reason = question if len(batch) == 1 else f"{len(batch)} questions, first: {question}"
     # The whole batch, for Conduit's "Needs you" list, and for a call
     # answered with no chat open (the Watch) to
     # read out and answer; the answers come back through
@@ -204,7 +200,6 @@ def middleware(is_child_session: Callable[[str], bool] | None = None, **kwargs: 
     # tap, so it draws the card from the list (hermes-conduit#2556).
     calls.note_waiting(session_id, "question", request_id=request_id, questions=batch,
                        title=chat_title(session_id))
-    calls.alert(session_id, "question", reason, profile=_shown_profile())
     try:
         result = _first_answer_wins(
             request_id=request_id,

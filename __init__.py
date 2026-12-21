@@ -1383,10 +1383,6 @@ def _pre_approval_request(**kwargs: Any) -> None:
     if queued:
         # Its push went: the Bot Chat's answer to the wait needs none (notifier issue 908).
         _quietly(work_tool.wait_pushed, wait_session)
-    # With alert calls on, an approval left unanswered for a minute calls the
-    # user too (#449), beside the answerable notification.
-    calls.alert(session_id, "approval", description, profile=_current_profile(),
-                turn_session_id=_text(kwargs.get("session_id")))
     # The command and description, for Conduit's "Needs you" list, and for a
     # call answered with no chat open (the Watch) to read out; its spoken
     # answer reaches Hermes from here (followed only with alert calls on).
