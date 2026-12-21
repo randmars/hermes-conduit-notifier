@@ -905,14 +905,16 @@ def opened_answers(status: dict[str, Any], state: dict[str, Any], request_id: st
         context,
         re.I,
     ))
-    if refuse_if_credential_input(status.get("answer"), sign_in_context=sign_in_context):
-        return {"status": CREDENTIAL_INPUT_REFUSED, "error": CREDENTIAL_INPUT_REFUSED, "note": REFUSAL_COPY}
+    def checked(data):
+        values = data.get("answers")
+        texts = [data.get("answer"), *(values.values() if isinstance(values, dict) else ())]
+        if any(refuse_if_credential_input(value, sign_in_context=sign_in_context) for value in texts):
+            return {"status": CREDENTIAL_INPUT_REFUSED, "error": CREDENTIAL_INPUT_REFUSED, "note": REFUSAL_COPY}
+        return data
+
     answers = status.get("answers")
-    if isinstance(answers, dict) and any(refuse_if_credential_input(value, sign_in_context=sign_in_context)
-                                         for value in answers.values()):
-        return {"status": CREDENTIAL_INPUT_REFUSED, "error": CREDENTIAL_INPUT_REFUSED, "note": REFUSAL_COPY}
     if state.get("e2e") is None:
-        return status
+        return checked(status)
     has_answer = "answer" in status
     has_answers = isinstance(status.get("answers"), dict) and bool(status.get("answers"))
     if not has_answer and not has_answers:
@@ -937,9 +939,9 @@ def opened_answers(status: dict[str, Any], state: dict[str, Any], request_id: st
                 str(qid): e2e.open_answer_any(value, keys, question_id=str(qid), **context)
                 for qid, value in status["answers"].items()
             }
-        return opened
-    except Exception as error:
-        logger.warning("Conduit rejected an answer for %s that was not sealed by the paired phone: %s", request_id, error)
+        return checked(opened)
+    except Exception:
+        logger.warning("Conduit rejected an answer that was not sealed by the paired phone")
         # A batch's answers the paired phone did seal still count: the
         # clarify loop hands them to Hermes with the notice.
         sealed: dict[str, Any] = {}
@@ -948,7 +950,7 @@ def opened_answers(status: dict[str, Any], state: dict[str, Any], request_id: st
                 sealed[str(qid)] = e2e.open_answer_any(value, keys, question_id=str(qid), **context)
             except Exception:  # noqa: BLE001 - the refused one, or another like it
                 continue
-        return {"status": "rejected", **({"answers": sealed} if sealed else {})}
+        return checked({"status": "rejected", **({"answers": sealed} if sealed else {})})
 
 
 def e2e_status(state: dict[str, Any] | None = None) -> dict[str, Any]:

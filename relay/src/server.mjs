@@ -901,6 +901,9 @@ async function route(request, response) {
     // from other batches and doesn't try: which questions may be left
     // blank is Conduit's to say (ClarifyActivity.isForm), and a blank
     // anywhere else still reads as skipped.
+    if (credentialText(body.answer)) {
+      return sendJson(response, 400, { error: 'credential_input_refused', message: CREDENTIAL_REFUSAL });
+    }
     const answer = validAnswer(body.answer, { blank: Boolean(questionId) });
     // gateway_id is the relay decision-routing discriminator: two gateways
     // on one installation can park SAME-id decisions, so the device names
@@ -1673,6 +1676,9 @@ function validateEvent(body) {
         : undefined,
     };
   }
+  if ([body.title, body.body, body.session_title].some(credentialText)) {
+    throw httpError(400, 'credential_input_refused');
+  }
   return {
     eventId,
     type: body.type,
@@ -1917,6 +1923,12 @@ function validatedToken(value, error) {
 //   characters become spaces and it is trimmed; over MAX_ANSWER_CHARS it is
 //   `413 answer_too_large`. Empty once trimmed, it is `400 invalid_answer`,
 //   unless `blank` allows it: one question of a batch left blank.
+const CREDENTIAL_REFUSAL = "Don't share passwords, sign-in codes, or keys here. Use the approved sign-in flow.";
+
+function credentialText(value) {
+  return typeof value === 'string' && /\b(?:password|passcode|passphrase|api[ _-]?key|access[ _-]?token|sign[ _-]?in[ _-]?code|verification[ _-]?code|one[ _-]?time[ _-]?code|otp)(?:[ \t]*[:=][ \t]*|[ \t]+is[ \t]+)[`"']?(?=[^\s`"']{4,})(?=[^\s`"']*[0-9_@!#$%+./-])[^\s`"']+/i.test(value);
+}
+
 function validAnswer(value, { blank = false } = {}) {
   if (typeof value !== 'string') throw httpError(400, 'invalid_answer');
   if (E2E_ANSWER_SHAPE.test(value)) {

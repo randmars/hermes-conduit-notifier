@@ -6,6 +6,14 @@ import { normalizePreferences } from '../src/store.mjs';
 
 const preferences = { show_previews: true, completion_sound: false };
 
+test('refuses credential-shaped plaintext before full preview rendering', () => {
+  const event = { type: 'response.ready', event_id: 'ready:12345678', session_id: 'sess-1' };
+  assert.throws(() => notificationFor(validateEvent({ ...event, body: 'password: INERT-CANARY' }), preferences),
+    /credential_input_refused/);
+  const { payload } = notificationFor(validateEvent({ ...event, body: 'Review the password policy' }), preferences);
+  assert.equal(payload.aps.alert.body, 'Review the password policy');
+});
+
 const clarifyDecision = {
   kind: 'clarify',
   request_id: 'conduit-push-abc123',

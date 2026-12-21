@@ -1174,6 +1174,13 @@ test('batch clarify end to end: questions[] survive intake, per-qid answers, rel
   assert.equal(poll.json.deliverable, true, 'the card survived into the APNs payload');
   assert.deepEqual(poll.json.remaining, ['q0', 'q1']);
 
+  // Refuse before consuming the question, and never echo the submitted text.
+  const refused = await api(baseUrl, '/v1/decisions/conduit-push-batche2e1/respond', {
+    method: 'POST', credential: deviceCredential, body: { question_id: 'q0', answer: 'password: INERT-CANARY' },
+  });
+  assert.equal(refused.status, 400);
+  assert.equal(refused.json.error, 'credential_input_refused');
+  assert.ok(!JSON.stringify(refused.json).includes('INERT-CANARY'));
   // Device answers q0 through the iOS /respond route.
   const q0 = await api(baseUrl, '/v1/decisions/conduit-push-batche2e1/respond', {
     method: 'POST',

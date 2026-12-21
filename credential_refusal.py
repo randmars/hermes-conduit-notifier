@@ -14,14 +14,12 @@ _LABELED_SECRET = re.compile(
     r"\b(?:password|passcode|passphrase|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|"
     r"private[ _-]?key|auth(?:entication)?[ _-]?token|bearer[ _-]?token|session[ _-]?token|"
     r"sign[ _-]?in[ _-]?(?:code|token)|verification[ _-]?code|one[ _-]?time[ _-]?(?:code|password)|otp)\b"
-    r"\s*(?:is|=|:|-)?\s*\S+",
+    r"(?:[ \t]*[:=][ \t]*|[ \t]+is[ \t]+)[`\"']?"
+    r"(?=[^\s`\"']{4,})(?=[^\s`\"']*[0-9_@!#$%+./-])[^\s`\"']+",
     re.IGNORECASE,
 )
 _BARE_CODE = re.compile(r"^\s*\d{6,8}\s*$")
-_SIGN_IN_CONTEXT = re.compile(
-    r"\b(?:sign[ -]?in|log[ -]?in|login|verification|one[ -]?time|two[ -]?factor|2fa|mfa|auth(?:entication)?)\b",
-    re.IGNORECASE,
-)
+
 
 
 def refusal() -> dict[str, Any]:
@@ -35,7 +33,7 @@ def is_credential_input(value: Any, *, sign_in_context: bool = False) -> bool:
         return False
     if _LABELED_SECRET.search(value):
         return True
-    return bool(_BARE_CODE.fullmatch(value) and (sign_in_context or _SIGN_IN_CONTEXT.search(value)))
+    return bool(sign_in_context and _BARE_CODE.fullmatch(value))
 
 
 def refuse_if_credential_input(value: Any, *, sign_in_context: bool = False) -> dict[str, Any] | None:
