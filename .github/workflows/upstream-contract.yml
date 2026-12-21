@@ -39,7 +39,7 @@ env:
 jobs:
   refs:
     name: Pick Hermes versions
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, ARM64, stud]
     timeout-minutes: 5
     outputs:
       refs: ${{ steps.pick.outputs.refs }}
@@ -70,7 +70,7 @@ jobs:
   contract:
     name: Hermes ${{ matrix.ref }}
     needs: refs
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, ARM64, stud]
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -136,7 +136,7 @@ jobs:
     # mid-test, and its versions would look as if Hermes never installed
     # (notifier #572 and #573). A version that timed out still reports.
     if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.refs.result == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, ARM64, stud]
     timeout-minutes: 5
     permissions:
       contents: read

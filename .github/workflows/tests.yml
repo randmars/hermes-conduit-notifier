@@ -31,7 +31,7 @@ jobs:
     name: Plugin
     # The daily run is the persona suite's alone.
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, ARM64, stud]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
@@ -68,7 +68,7 @@ jobs:
 
   personas:
     name: Pulse personas
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, ARM64, stud]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
@@ -129,7 +129,7 @@ jobs:
     name: Relay
     # The daily run is the persona suite's alone.
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, ARM64, stud]
     timeout-minutes: 10
     defaults:
       run:
@@ -151,7 +151,7 @@ jobs:
     name: Mailbox
     # The daily run is the persona suite's alone.
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, ARM64, stud]
     timeout-minutes: 10
     defaults:
       run:

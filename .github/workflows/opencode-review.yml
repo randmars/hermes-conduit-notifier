@@ -58,7 +58,7 @@ jobs:
         ((github.event.action == 'labeled' && github.event.label.name == 'run-review') ||
          (github.event.action != 'labeled' && github.event.action != 'ready_for_review' &&
           contains(github.event.pull_request.labels.*.name, 'run-review'))))
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, ARM64, stud]
     timeout-minutes: 10
     permissions:
       actions: read
@@ -226,7 +226,7 @@ jobs:
     name: review (${{ matrix.reviewer }})
     needs: plan
     if: needs.plan.outputs.first != '[]'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, ARM64, stud]
     strategy:
       fail-fast: false
       matrix:
@@ -812,7 +812,7 @@ jobs:
     # GitHub adds success() to an if without a status check, so a failed
     # gate job skips this already; the result check says so where it's read.
     if: needs.plan.outputs.second != '[]' && needs.review.result == 'success' && needs.review.outputs.verdict != 'REQUEST_CHANGES'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, ARM64, stud]
     strategy:
       fail-fast: false
       matrix:
