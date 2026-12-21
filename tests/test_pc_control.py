@@ -900,12 +900,12 @@ def test_another_bot_is_refused_before_any_ask_or_reservation(tmp_path, stud_own
     assert op.grant(PC)["session"] == SESSION
 
 
-def test_the_owners_other_chats_are_refused_too(tmp_path, stud_owned_by_op):
+def test_the_owners_other_chats_can_request_control(tmp_path, stud_owned_by_op):
     op, _, _ = _installation(tmp_path)
     result, desktop = run_tool(op, {"action": "capture"}, session="another-op-chat", profile="op",
                                is_bot_chat=BOT_CHAT, answer=ALLOW)
-    assert json.loads(result)["error"] == "not_bot_chat" and desktop.seen == []
-    assert not op.control_root.exists() and op.grant(PC) is None
+    assert json.loads(result)["ok"] is True and desktop.seen[0]["needs_ok"] is True
+    assert op.grant(PC)["session"] == "another-op-chat"
 
 
 def test_the_owners_kanban_worker_is_still_refused(tmp_path, stud_owned_by_op, monkeypatch):
