@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import calls, calls_store, client, room_rules, turn_surface
+from .credential_refusal import ERROR as CREDENTIAL_INPUT_REFUSED, REFUSAL_COPY
 from .session_titles import bot_name, title as chat_title, titled
 from .events import (
     card_choice_labels,
@@ -496,6 +497,12 @@ def _first_answer_wins(
                 if previous_remaining is not None and len(remaining) < previous_remaining:
                     unanswered_polls = 0
                 previous_remaining = len(remaining)
+        elif state == CREDENTIAL_INPUT_REFUSED:
+            # Credential-like ingress is refused before it can become a
+            # successful answer or be persisted/forwarded by this wait.
+            calls.forget_waiting_card(request_id)
+            _release_decision(request_id, relay_won)
+            return _format_batch_result(batch, {}, outcome="timed_out", notice=REFUSAL_COPY)
         elif state == "rejected":
             # An answer for an end-to-end encrypted pairing that the paired
             # phone did not seal (client.opened_answers). It never answers

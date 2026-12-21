@@ -512,6 +512,35 @@ def test_polling_stops_when_no_card_was_delivered(monkeypatch):
     assert dropped == [fake.enqueued[0]["decision"]["request_id"]]
 
 
+def test_credential_like_answer_is_refused_before_client_success():
+    opened = loop.client.opened_answers({"status": "answered", "answer": "password: fake-secret"},
+                                        {"e2e": None}, "conduit-push-test")
+    assert opened == {"status": "credential_input_refused", "error": "credential_input_refused",
+                      "note": "Don't share passwords, sign-in codes, or keys here. Use the approved sign-in flow."}
+    assert "fake-secret" not in json.dumps(opened)
+    assert loop.client.opened_answers({"status": "answered", "answer": "123456"}, {"e2e": None},
+                                      "conduit-push-test")["answer"] == "123456"
+    assert loop.client.opened_answers({"status": "answered", "answer": "123456", "question": "Sign-in code?"},
+                                      {"e2e": None}, "conduit-push-test")["error"] == "credential_input_refused"
+
+
+def test_credential_like_ingress_is_refused_without_a_success(monkeypatch):
+    fake = _FakeState([{"status": "credential_input_refused", "error": "credential_input_refused",
+                         "note": "Don't share passwords, sign-in codes, or keys here. Use the approved sign-in flow."}])
+    _install(fake)
+    dropped = []
+    monkeypatch.setattr(loop.calls, "forget_waiting_card", dropped.append)
+    original, release = _blocking_original()
+    try:
+        result = json.loads(loop.middleware(**_kwargs(original, {"question": "Sign-in code?"})))
+    finally:
+        release.set()
+    assert result["outcome"] == "timed_out"
+    assert result["notice"] == "Don't share passwords, sign-in codes, or keys here. Use the approved sign-in flow."
+    assert all(row["status"] != "answered" for row in result["responses"])
+    assert dropped
+
+
 def test_a_rejected_answer_ends_the_wait_with_a_notice(monkeypatch):
     # An E2E pairing got an answer the paired phone did not seal: it must
     # never become the tool result, and the decision is released. Hermes'

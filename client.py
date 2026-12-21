@@ -37,6 +37,7 @@ except ImportError:  # everything but Windows
 from hermes_constants import get_hermes_home
 
 from . import e2e, link_status
+from .credential_refusal import ERROR as CREDENTIAL_INPUT_REFUSED, REFUSAL_COPY, refuse_if_credential_input
 from .events import PLUGIN_VERSION, redact_event
 from . import push_proxy
 from .keep_alive import KeepAliveHTTPSHandler
@@ -893,7 +894,24 @@ def opened_answers(status: dict[str, Any], state: dict[str, Any], request_id: st
     the clarify loop ends the question, telling the model the refused answer
     didn't count, instead of answering with it (hermes-conduit#2683).
     """
-    if state.get("e2e") is None or not isinstance(status, dict):
+    if not isinstance(status, dict):
+        return status
+    # Refuse credential-like ingress before it can be decrypted, retained, or
+    # returned as a successful relay answer. Bare 6–8 digit codes need a
+    # sign-in context, so ordinary identifiers and choice labels remain valid.
+    context = str(status.get("question") or status.get("prompt") or "")
+    sign_in_context = bool(re.search(
+        r"\b(?:sign[ -]?in|log[ -]?in|login|verification|one[ -]?time|two[ -]?factor|2fa|mfa|auth(?:entication)?)\b",
+        context,
+        re.I,
+    ))
+    if refuse_if_credential_input(status.get("answer"), sign_in_context=sign_in_context):
+        return {"status": CREDENTIAL_INPUT_REFUSED, "error": CREDENTIAL_INPUT_REFUSED, "note": REFUSAL_COPY}
+    answers = status.get("answers")
+    if isinstance(answers, dict) and any(refuse_if_credential_input(value, sign_in_context=sign_in_context)
+                                         for value in answers.values()):
+        return {"status": CREDENTIAL_INPUT_REFUSED, "error": CREDENTIAL_INPUT_REFUSED, "note": REFUSAL_COPY}
+    if state.get("e2e") is None:
         return status
     has_answer = "answer" in status
     has_answers = isinstance(status.get("answers"), dict) and bool(status.get("answers"))
