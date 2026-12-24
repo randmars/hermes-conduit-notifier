@@ -1000,9 +1000,10 @@ def propose(home: Path, store: work_store.Store, args: dict, session_id: Any, ch
             said += " Their free-text reply is not an approval for a gated action."
         return {"ok": True, "id": wanted, "status": status,
                 "note": f"Kept: the user {('answered «' if typed else 'picked «') + choice + '» for' if choice else status} {wanted}. {said}"}
-    text = _short(args.get("text"), PROPOSAL_CHARS)
+    text = _short(args.get("text") or args.get("question"), PROPOSAL_CHARS)
     if not text:
-        return {"ok": False, "error": "missing", "note": "Say what you ask in text, or give id and answer."}
+        return {"ok": False, "error": "missing",
+                "note": "text is required. Retry with text (not question), or give id and answer."}
     choices, recommended, refused = _choices(args)
     if refused is not None:
         return refused

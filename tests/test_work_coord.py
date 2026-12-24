@@ -601,6 +601,16 @@ def test_a_question_is_answered_with_a_tap_and_a_yes_is_the_users_turn(on, herme
     assert f"- {second} (about W2), declined by the user just now" in work.digest(BOT_CHAT)
 
 
+def test_work_propose_accepts_question_alias_and_names_text_for_a_retry(on, hermes, home):
+    """Wrong-field calls make the user-visible proposal, or give the exact retry field."""
+    accepted = call("work_propose", {"question": "Use question as an alias."})
+    assert accepted["ok"]
+    assert on.proposal(accepted["id"])["text"] == "Use question as an alias."
+    refused = call("work_propose", {"question": ""})
+    assert refused == {"ok": False, "error": "missing",
+                       "note": "text is required. Retry with text (not question), or give id and answer."}
+
+
 def test_a_question_about_resolved_work_is_withdrawn(on, hermes, home):
     """Nothing is left to decide once every workstream a question is about
     is resolved, so it stops waiting on the user; one with other open work,
