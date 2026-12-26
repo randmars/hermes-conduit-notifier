@@ -113,6 +113,14 @@ def push_event(
     slot: str = "",
     place: str = "",
 ) -> dict[str, Any]:
+    if kind in ("call.requested", "room.invite"):
+        # Check the original display fields, before the wire size limits clip them.
+        if __package__:
+            from .credential_refusal import CredentialInputRefused, notification_detail_has_credential
+        else:  # Standalone event-builder tests.
+            from credential_refusal import CredentialInputRefused, notification_detail_has_credential
+        if notification_detail_has_credential(kind, call=call, room=room):
+            raise CredentialInputRefused()
     event: dict[str, Any] = {
         "event_id": identifier,
         "type": kind,

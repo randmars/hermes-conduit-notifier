@@ -37,6 +37,22 @@ def _store(tmp_path, clock=None, **settings):
     return store
 
 
+@pytest.mark.parametrize("write", [
+    lambda store, text: store.add_watch(["123456"], text),
+    lambda store, text: store.add_tool_watch("123456", text, asked=True),
+    lambda store, text: store.add_alert("123456", "question", text),
+    lambda store, text: store.alert_now("123456", "failed", text),
+])
+def test_call_watch_display_is_refused_before_storage_or_clipping(tmp_path, write):
+    store = _store(tmp_path, enabled=True, alerts=True)
+    before = store.path.read_bytes()
+    marker = "Ordinary words " * 20 + "password: inert_fixture-001"
+    with pytest.raises(ValueError, match="approved sign-in flow"):
+        write(store, marker)
+    assert store.path.read_bytes() == before
+    assert write(store, "Ordinary watch")
+
+
 def test_calls_start_off_with_the_agreed_defaults(tmp_path):
     assert _store(tmp_path).settings() == {
         "enabled": False,

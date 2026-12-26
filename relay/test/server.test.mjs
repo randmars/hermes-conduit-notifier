@@ -975,6 +975,18 @@ const roomInviteBody = {
 };
 const inviteCopy = { title: 'Room invite', body: "Someone you've linked with invited you to a room." };
 
+for (const [body, key, fields] of [[callBody, 'call', ['title', 'reason']], [roomInviteBody, 'room', ['name', 'from']]]) {
+  for (const field of fields) {
+    test(`preview-enabled ${body.type} refuses ${field} before clipping or rendering`, () => {
+      const render = (input) => notificationFor(validateEvent(input), { show_previews: true }, { id: 'gw-1' }).payload;
+      const plain = { ...body, [key]: { ...body[key], [field]: 'Ordinary words' } };
+      assert.deepEqual(render(plain).body.conduit[key], plain[key]);
+      const marker = `${'Ordinary words '.repeat(20)}password: inert_fixture-001`;
+      assert.throws(() => render({ ...plain, [key]: { ...plain[key], [field]: marker } }), /credential_input_refused/);
+    });
+  }
+}
+
 test('validateEvent accepts a room invite and keeps its room', () => {
   const event = validateEvent(roomInviteBody);
   assert.equal(event.type, 'room.invite');

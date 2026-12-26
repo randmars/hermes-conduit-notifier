@@ -1746,6 +1746,7 @@ function validateRoom(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   if (typeof value.link !== 'string' || !ROOM_LINK_PATTERN.test(value.link)) return undefined;
   if (typeof value.id !== 'string' || !ROOM_ID_PATTERN.test(value.id)) return undefined;
+  refuseNotificationText([value.name, value.from]);
   const name = cleanText(value.name, 120);
   const from = cleanText(value.from, 64);
   return { link: value.link, id: value.id, ...(name ? { name } : {}), ...(from ? { from } : {}) };
@@ -1776,6 +1777,7 @@ function validateCall(value) {
   }
   // A call with no session has no chat to open; the plugin never sends one.
   if (!sessionIds.length) return undefined;
+  refuseNotificationText([value.title, value.reason]);
   const title = cleanText(value.title, 120);
   const reason = cleanText(value.reason, 200);
   return { id: value.id, kind: value.kind, session_ids: sessionIds.slice(0, 4), ...(title ? { title } : {}), ...(reason ? { reason } : {}) };

@@ -52,3 +52,12 @@ def is_credential_input(value: Any, *, sign_in_context: bool = False) -> bool:
 
 def refuse_if_credential_input(value: Any, *, sign_in_context: bool = False) -> dict[str, Any] | None:
     return refusal() if is_credential_input(value, sign_in_context=sign_in_context) else None
+
+
+def notification_detail_has_credential(kind: Any, *, call: Any = None, room: Any = None) -> bool:
+    """Call and invite display fields only; leave routing fields untouched."""
+    if kind == "call.requested" and isinstance(call, dict):
+        return any(is_credential_input(call.get(field)) for field in ("title", "reason"))
+    if kind == "room.invite" and isinstance(room, dict):
+        return any(is_credential_input(room.get(field)) for field in ("name", "from"))
+    return False

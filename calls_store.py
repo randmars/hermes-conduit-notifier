@@ -410,6 +410,8 @@ class CallStore:
         a correction into the job, which goes on in a new turn. Raises ValueError("calls_off") unless calls and "call when I ask" are
         on."""
         ids = _session_ids(session_ids)
+        if credential_refusal.is_credential_input(title):
+            raise credential_refusal.CredentialInputRefused()
         clean_title = _title(title)
         hold = _seconds(hold_s, "hold_s", MAX_HOLD_S)
         within = None if ended_within_s is None else _seconds(ended_within_s, "ended_within_s", RECENT_END_TTL_S)
@@ -449,6 +451,8 @@ class CallStore:
         taking the reason if it had none. Raises ValueError("calls_off") when
         calls, or this kind of call, are off, or ("too_many")."""
         ids = _session_ids([session_id])
+        if credential_refusal.is_credential_input(reason):
+            raise credential_refusal.CredentialInputRefused()
         clean_reason = _reason(reason)
         with self._locked() as state:
             settings = state["settings"]
@@ -478,6 +482,8 @@ class CallStore:
         still call."""
         if kind not in ALERT_KINDS:
             raise ValueError(f"unknown alert {kind}")
+        if credential_refusal.is_credential_input(reason):
+            raise credential_refusal.CredentialInputRefused()
         named = session_id if isinstance(session_id, list) else [session_id]
         ids = _session_ids([value for value in named if isinstance(value, str) and _session_key(value.strip())])
         delay = _seconds(delay_s, "delay_s", MAX_HOLD_S)
@@ -528,6 +534,8 @@ class CallStore:
         decision without counting again. ``at_screen``: the user follows the
         turn on a screen (calls.py), so it doesn't call (``limited``, reason
         ``screen``, not counted), and a replay that can't tell agrees."""
+        if credential_refusal.is_credential_input(reason):
+            raise credential_refusal.CredentialInputRefused()
         ids = _session_ids([session_id])
         settings = self.settings()
         if not settings["enabled"] or not settings["alerts"]:

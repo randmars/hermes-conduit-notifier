@@ -38,7 +38,9 @@ from hermes_constants import get_hermes_home
 
 from . import e2e, link_status
 from .credential_refusal import ERROR as CREDENTIAL_INPUT_REFUSED
-from .credential_refusal import CredentialInputRefused, REFUSAL_COPY, is_credential_answer, is_credential_input
+from .credential_refusal import (
+    CredentialInputRefused, REFUSAL_COPY, is_credential_answer, is_credential_input, notification_detail_has_credential,
+)
 from .events import PLUGIN_VERSION, redact_event
 from . import push_proxy
 from .keep_alive import KeepAliveHTTPSHandler
@@ -650,6 +652,8 @@ def set_redact_content(enabled: bool) -> bool:
 def _notification_has_credential(event: dict[str, Any]) -> bool:
     fields = ("title", "body", "session_title", "profile", "profile_name", "place", "headline", "title_label")
     if any(is_credential_input(event.get(field)) for field in fields):
+        return True
+    if notification_detail_has_credential(event.get("type"), call=event.get("call"), room=event.get("room")):
         return True
     decision = event.get("decision")
     if not isinstance(decision, dict):

@@ -153,6 +153,38 @@ def _invite(**changes):
             "title_label": "room.invite", "room": dict(ROOM), **changes}
 
 
+@pytest.mark.parametrize("kind,key,fields,details", [
+    ("call.requested", "call", ("title", "reason"),
+     {"id": "0123456789abcdef", "kind": "approval", "session_ids": ["123456"]}),
+    ("room.invite", "room", ("name", "from"), {"link": ROOM["link"], "id": ROOM["id"]}),
+])
+def test_notification_display_refused_before_clipping_and_sealing(kind, key, fields, details):
+    from conduit_push.events import push_event
+
+    clean = {**details, **dict.fromkeys(fields, "Ordinary words")}
+    kwargs = {"identifier": "notice:1234567890", "title": "Ordinary notification"}
+    control = push_event(kind, **kwargs, **{key: clean})
+    sealed = client.build_outgoing(control, _state())
+    inner = e2e.open_event(sealed, _keys(), installation_id=INSTALLATION, gateway_id=GATEWAY)
+    assert inner[key] == clean
+
+    for field in fields:
+        marked = {**clean, field: "Ordinary words " * 20 + "password: inert_fixture-001"}
+        with pytest.raises(client.CredentialInputRefused, match="approved sign-in flow"):
+            push_event(kind, **kwargs, **{key: marked})
+
+
+@pytest.mark.parametrize("kind,key,field", [
+    ("call.requested", "call", "title"), ("call.requested", "call", "reason"),
+    ("room.invite", "room", "name"), ("room.invite", "room", "from"),
+])
+def test_raw_notification_display_is_refused_before_sealing(kind, key, field, monkeypatch):
+    monkeypatch.setattr(e2e, "seal_event", lambda *args, **kwargs: pytest.fail("refused display reached the sealer"))
+    event = {"type": kind, "event_id": "notice:1234567890", key: {field: "password: inert_fixture-001"}}
+    with pytest.raises(client.CredentialInputRefused, match="approved sign-in flow"):
+        client.build_outgoing(event, _state())
+
+
 def test_a_sealed_room_invite_carries_its_room_inside():
     keys = _keys()
     sealed = e2e.seal_event(_invite(), keys, installation_id=INSTALLATION, gateway_id=GATEWAY, now=1_760_000_000)

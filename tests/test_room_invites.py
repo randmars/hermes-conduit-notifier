@@ -508,6 +508,21 @@ def test_a_new_invite_tells_the_phone_once(rooms):
     assert len(rooms.notified["laifu"]) == 1, "an invite sent again is the first one"
 
 
+def test_invite_display_is_refused_before_storage_or_notification(rooms):
+    draft(rooms)
+    [original] = rooms.wire.bodies("room.invite", "link1")
+    room_id = "conduit-offline-invite"
+    rooms.notified["laifu"].clear()
+    before = rooms.laifu.invites()
+    room = {**original, "room_id": room_id, "name": "password: inert_fixture-001"}
+    rooms.laifu.on_invite(_received(rooms, "furina", "link1", "room.invite", room))
+    assert rooms.laifu.invites() == before
+    assert rooms.notified["laifu"] == []
+    rooms.laifu.on_invite(_received(rooms, "furina", "link1", "room.invite", {**room, "name": "Zoo trip"}))
+    assert invite_of(rooms, "laifu", room_id)["name"] == "Zoo trip"
+    assert [notice["room_id"] for notice in rooms.notified["laifu"]] == [room_id]
+
+
 def test_an_invite_dropped_as_it_comes_tells_no_one(rooms):
     draft(rooms)
     [to_laifu] = rooms.wire.bodies("room.invite", "link1")

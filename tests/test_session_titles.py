@@ -85,7 +85,12 @@ def sent(monkeypatch):
     events = []
     from conduit_push import hermes_store
 
-    monkeypatch.setattr(hermes_store, "open_store", lambda home, **_: FakeSessionDB(db_path=home / "state.db"))
+    # Stub the legacy class, not the shared opener: the latter also services
+    # unrelated read-only lookups in the reply hook and inflates the title count.
+    monkeypatch.setattr(hermes_store, "has_storage_interface", lambda: False)
+    state = types.ModuleType("hermes_state")
+    state.SessionDB = FakeSessionDB
+    monkeypatch.setitem(sys.modules, "hermes_state", state)
     monkeypatch.setattr(plugin, "enqueue", events.append)
     FakeSessionDB.opened.clear()
     titles._cache.clear()
