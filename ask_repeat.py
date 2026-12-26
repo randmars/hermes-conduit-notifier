@@ -64,6 +64,26 @@ def climb(profile: str) -> list:
     return out
 
 
+def ownership_target(text: str, choices: list[str], bots: set[str]) -> str | None:
+    """Match the Stud bridge's conservative ownership policy (#3600)."""
+    who = r"\b(who|which (?:bot|agent|profile))\b[^?.!]{0,40}\b(should|will|can|must|does|handles?|owns?|places?|accepts?|signs?|gives?)\b"
+    person = r"\bwho (?:should|can|do|does|will)\b[^?.!]{0,25}\b(ask|give|provide|contact|tell|name)\b"
+    if not re.search(who, text, re.I) or re.search(person, text, re.I):
+        return None
+    if any(re.search(r"\b(approv\w*|authori[sz]e\w*)\b", choice, re.I) for choice in choices):
+        return None
+    words = f"{text} {' '.join(choices)}"
+    if not bots or not re.search(r"\b(?:" + "|".join(re.escape(n) for n in sorted(bots)) + r")\b", words, re.I):
+        return None
+    areas = [owner for owner, terms in (
+        ("junkie", r"shopping|purchas\w*|buy\w*|sell\w*|resale|donat\w*|back ?market|ebay|depop|quote"),
+        ("nellie", r"stripe|forum"),
+    ) if re.search(rf"\b(?:{terms})\b", words, re.I)]
+    if not areas and re.search(r"\b(sign[- ]?in|log[- ]?in|logins?|password|1password|vault|totp|authenticator)\b", words, re.I):
+        areas = ["op"]
+    return areas[0] if len(areas) == 1 else None
+
+
 def words(text: str) -> set[str]:
     """What a question or an answer is about: its words without the card prefix, earlier question numbers,
     one-time codes and filler, so "after your P684 tap ... fresh code M5P2" reads the same as the last one."""

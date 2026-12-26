@@ -1017,7 +1017,23 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
     if not choices or len(choices) < 2:
         return {"ok": False, "error": "missing",
                 "note": "Give 2-4 choices, recommended first: his tap on one is the approval for exactly that action."}
-    who = (work_broker.profile_of(home) if home is not None else "") or os.environ.get("HERMES_PROFILE", "") or "bot"
+    stud_profile = home is not None and work_coord.stud_home(home)
+    who = (work_broker.profile_of(home) if stud_profile else
+           os.environ.get("HERMES_PROFILE") or (work_broker.profile_of(home) if home and home.parent.name == "profiles" else "bot"))
+    if (stud_profile or work_coord.stud_home(_guard_home())) and who != ask_repeat.COS:
+        shown = _as_shown(choices, recommended)
+        soft = _soft_check("worker", who, "task:" + task, text, shown, None, args)
+        if soft is not None:
+            return soft
+        target = ask_repeat.supervisor_of(who)
+        if _gate_asked(args):
+            return {"ok": False, "error": "escalation_required", "target": target,
+                    "note": f"Nothing was posted to Rand. Hand the exact action and choices to {target} via the "
+                            "owner route. Use the native approval route where required; handoff is not approval."}
+        reason = "Ask Rand: " + text + " " + " ".join(f"({label}) {choice}" for label, choice in zip("abcd", shown))
+        return {"ok": False, "error": "escalation_required", "target": target, "block_reason": reason,
+                "note": f"Nothing was posted to Rand. Block as needs_input with block_reason so the "
+                        f"Needs-you bridge can screen this and route it to {target}."}
     target = _needs_you_home(who, _gate_asked(args))
     store_name = work_broker.profile_of(target) if target.name != ".hermes" else "default"
     fallback = (f"Couldn't write to Rand's Needs you store. Block the card as needs_input with reason "
@@ -1261,6 +1277,36 @@ def _report_chat_ask(home: Path, args: dict) -> Optional[dict]:
         return None
 
 
+def _post_chat_proposal(home: Path, store: work_store.Store, args: dict, session_id: Any, chat: str = "") -> dict:
+    sent_back = _report_chat_ask(home, args)
+    if sent_back:
+        return sent_back
+    who = work_broker.profile_of(home)
+    if not work_coord.stud_home(home) or who == ask_repeat.COS or any(args.get(k) for k in ("id", "answer", "withdraw")):
+        return work_coord.propose(home, store, args, session_id, chat=chat)
+    denied = work_coord.chat_answer_refusal(home, args)
+    if denied:
+        return denied
+    if str(args.get("replaces") or "").strip():
+        return {"ok": False, "error": "escalation_required", "note": "Withdraw the old question if obsolete. "
+                "Raise the revised question without replaces so it goes through the escalation ladder."}
+    text = str(args.get("text") or "").strip()
+    refused = work_coord.too_long_refusal(text)
+    choices, recommended, invalid_choices = work_coord._choices(args)
+    if refused or invalid_choices or not text:
+        return refused or invalid_choices or {"ok": False, "error": "missing", "note": "Say what to ask."}
+    shown = _as_shown(choices, recommended)
+    target = ask_repeat.ownership_target(text, shown, {who, *(profile for profile, _, _ in _bots(home))})
+    if target == who:
+        return {"ok": False, "error": "not_rands_step", "target": who,
+                "note": "The roster assigns this to you. Do the permitted work; escalate only a remaining blocker."}
+    target = target or ask_repeat.supervisor_of(who)
+    question = (f"Needs-you screening from {who}: {text}\nChoices (recommended first): {' / '.join(shown)}\n"
+                "Resolve this with the roster owner or pass it up the escalation ladder. Only the Chief of Staff asks Rand. "
+                "This handoff is not approval for any action.")
+    return _ask(home, store, {"bot": target, "text": question}, str(session_id).strip(), include_user_words=False)
+
+
 def _handle(name: str, args: dict, session_id: Any) -> dict:
     home = _home()
     if name == "work_propose" and (home is None or work_broker.unavailable_reason()):
@@ -1304,10 +1350,7 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
             answered = _answer_for_another_chat(home, args, session_id, chat)
             if answered:
                 return answered
-            sent_back = _report_chat_ask(home, args)
-            if sent_back:
-                return sent_back
-            return work_coord.propose(home, work_store.Store(home), args, session_id, chat=chat)
+            return _post_chat_proposal(home, work_store.Store(home), args, session_id, chat=chat)
         if room is None and name in WORKER_READS and chat and not _is_child(chat) and not _from_a_peer(chat):
             # Reading is open to any chat of the bot's own (Rand, 2026-12-18: Hermes could not read its
             # own asks outside its Bot Chat). Starting, sending, stopping and asking stay the Bot Chat's.
@@ -1323,10 +1366,7 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
         answered = _answer_for_another_chat(home, args, session_id, "")
         if answered:
             return answered
-        sent_back = _report_chat_ask(home, args)
-        if sent_back:
-            return sent_back
-        return work_coord.propose(home, store, args, session_id)
+        return _post_chat_proposal(home, store, args, session_id)
     if name == "work_list":
         _sweep(home, store)
         return _list(store, args)
@@ -2571,7 +2611,7 @@ def _busy_note(target_home: Path, target_chat: str, name: str) -> str:
             "holds up everything sent to it.")
 
 
-def _ask(home: Path, store: work_store.Store, args: dict, coordinator: str) -> dict:
+def _ask(home: Path, store: work_store.Store, args: dict, coordinator: str, *, include_user_words: bool = True) -> dict:
     text = str(args.get("text") or args.get("question") or "").strip()
     if not text:
         return {"ok": False, "error": "missing", "note": "Say what to ask."}
@@ -2646,7 +2686,7 @@ def _ask(home: Path, store: work_store.Store, args: dict, coordinator: str) -> d
     # the asking Bot Chat reaches the bot asked (notifier issue 857), as
     # work_send's do for a workstream. Read from the state.db, never from the
     # ask: '' when the user didn't start this turn (a work update's).
-    words = _users_words(home, coordinator)
+    words = _users_words(home, coordinator) if include_user_words else ""
     target_store = work_store.Store(target_home)
     try:
         theirs = target_store.add(
