@@ -2523,6 +2523,19 @@ test('encrypted clarify: question ids parked, card flag drives deliverability, s
   const tooBigPoll = await api(baseUrl, '/v1/decisions/conduit-push-e2e000000002', { credential: gatewayCredential });
   assert.equal(tooBigPoll.json.deliverable, false);
 
+  const decisionPath = '/v1/decisions/conduit-push-e2e000000001';
+  const refused = await api(baseUrl, `${decisionPath}/respond`, {
+    method: 'POST', credential: deviceCredential,
+    body: { gateway_id: claimed.json.gateway_id, answer: '482619', question_id: 'q0' },
+  });
+  assert.equal(refused.status, 400);
+  const refusal = {
+    error: 'sealed_answer_required',
+    message: "Open this question in Conduit to reply. Don't share passwords, sign-in codes, or keys here. Use the approved sign-in flow.",
+  };
+  assert.deepEqual(refused.json, refusal);
+  assert.deepEqual((await api(baseUrl, decisionPath, { credential: gatewayCredential })).json, poll.json);
+
   // A sealed answer longer than the plaintext cap is stored and returned whole.
   const sealed = `e2e1.${kid}.AAAAAAAAAAAAAAAA.${'C'.repeat(5000)}`;
   const answered = await api(baseUrl, '/v1/decisions/conduit-push-e2e000000001/respond', {
@@ -2534,18 +2547,40 @@ test('encrypted clarify: question ids parked, card flag drives deliverability, s
   const afterAnswer = await api(baseUrl, '/v1/decisions/conduit-push-e2e000000001', { credential: gatewayCredential });
   assert.equal(afterAnswer.json.answers.q0, sealed);
 
-  // Text that only looks like a sealed answer is an ordinary answer (so a
-  // keyless pairing can still answer "e2e1.…"); the plugin of an encrypted
-  // pairing rejects it because it doesn't open.
+  // The old route and device payload without gateway_id resolve the same
+  // parked record. A lookalike and a normalized envelope are not envelopes.
   const lookalike = `e2e1.${kid}.short.payload`;
-  const plain = await api(baseUrl, '/v1/decisions/conduit-push-e2e000000001/respond', {
-    method: 'POST',
-    credential: deviceCredential,
-    body: { answer: lookalike, question_id: 'q1' },
+  const legacyReply = (answer) => api(baseUrl, decisionPath, {
+    method: 'POST', credential: deviceCredential, body: { answer, question_id: 'q1' },
   });
-  assert.equal(plain.status, 200);
-  const afterPlain = await api(baseUrl, '/v1/decisions/conduit-push-e2e000000001', { credential: gatewayCredential });
-  assert.equal(afterPlain.json.answers.q1, lookalike);
+  const shortSeal = `e2e1.${kid}.AAAAAAAAAAAAAAAA.${'C'.repeat(30)}`;
+  for (const plaintext of [lookalike, ` ${shortSeal} `]) {
+    assert.deepEqual(await legacyReply(plaintext), { status: 400, json: refusal });
+  }
+  assert.deepEqual((await api(baseUrl, decisionPath, { credential: gatewayCredential })).json, afterAnswer.json);
+  assert.deepEqual(await legacyReply(''), { status: 200, json: { status: 'answered', remaining: [] } });
+  const afterSkip = await api(baseUrl, decisionPath, { credential: gatewayCredential });
+  assert.deepEqual(afterSkip.json.answers, { q0: sealed, q1: '' });
+
+  // Keep the same legacy route available to unsealed decisions, including
+  // plaintext that looks like a seal and ordinary numeric routing/choices.
+  const plainId = 'conduit-push-e2e-plain';
+  assert.equal((await api(baseUrl, '/v1/events', {
+    method: 'POST', credential: gatewayCredential,
+    body: {
+      type: 'input.needed', event_id: 'input:e2e-plain-control',
+      decision: { kind: 'clarify', request_id: plainId, question: 'Pick an order reference', choices: [],
+        questions: [{ qid: '628155', question: 'Pick an order reference', choices: ['482619'] },
+          { qid: 'q1', question: 'Any follow-up?', choices: [] }] },
+    },
+  })).status, 202);
+  for (const [qid, answer] of [['628155', '482619'], ['q1', lookalike]]) {
+    assert.equal((await api(baseUrl, `/v1/decisions/${plainId}`, {
+      method: 'POST', credential: deviceCredential, body: { answer, question_id: qid },
+    })).status, 200);
+  }
+  assert.deepEqual((await api(baseUrl, `/v1/decisions/${plainId}`, { credential: gatewayCredential })).json.answers,
+    { '628155': '482619', q1: lookalike });
 
   // An answer the relay can't keep whole is refused, never cut: a cut sealed
   // answer no longer opens (the plugin would drop the whole poll after the
@@ -2570,15 +2605,50 @@ test('encrypted clarify: question ids parked, card flag drives deliverability, s
   const stillOpen = await api(baseUrl, '/v1/decisions/conduit-push-e2e000000003', { credential: gatewayCredential });
   assert.deepEqual(stillOpen.json.remaining, ['q0', 'q1']);
   assert.equal(stillOpen.json.answers?.q0, undefined);
-  // At the bound, and with surrounding whitespace trimmed first, it fits.
+  // The plaintext limit alone does not admit a same-sized unsealed answer.
   const atBound = await respond(`  ${'x'.repeat(2000)}\n`, 'q1');
-  assert.equal(atBound.status, 200);
-  const afterBound = await api(baseUrl, '/v1/decisions/conduit-push-e2e000000003', { credential: gatewayCredential });
-  assert.equal(afterBound.json.answers.q1, 'x'.repeat(2000));
+  assert.deepEqual(atBound, { status: 400, json: refusal });
+  assert.deepEqual((await api(baseUrl, '/v1/decisions/conduit-push-e2e000000003', { credential: gatewayCredential })).json, stillOpen.json);
 
   // The relay advertises the envelope protocol.
   const meta = await api(baseUrl, '/v1/meta', { credential: deviceCredential });
   assert.ok(meta.json.capabilities.includes('e2e-v1'));
+});
+
+test('a single sealed decision parked before the format flag stays protected after reload', async () => {
+  const aPort = await closedPort();
+  const isolatedPath = join(dir, 'relay-data-legacy-sealed.json');
+  const fixture = new RelayStore(isolatedPath);
+  const created = fixture.createInstallation({ bundleId: 'com.milim.relay', deviceToken: 'd'.repeat(64), environment: 'production' });
+  const installationId = created.installation.id;
+  const pairing = fixture.createPairing(installationId);
+  const claim = fixture.claimPairing(pairing.code, 'legacy seal target');
+  const id = 'conduit-push-legacy-sealed';
+  fixture.savePendingDecision({ id, installationId, gatewayId: claim.gatewayId, question: '[encrypted]', choices: [], questions: [] });
+  fixture.flush();
+  const key = RelayStore.decisionKey(installationId, claim.gatewayId, id);
+  const persisted = JSON.parse(readFileSync(isolatedPath, 'utf8'));
+  persisted.pendingDecisions[key].sealed = undefined; // Exact pre-upgrade row, without the flag.
+  writeFileSync(isolatedPath, JSON.stringify(persisted));
+  const child = await startRelay(aPort, 'accept', isolatedPath);
+  children.push(child);
+  const base = `http://127.0.0.1:${aPort}`;
+  const path = `/v1/decisions/${id}`;
+  const device = `${installationId}.${created.deviceSecret}`;
+  const gateway = `${installationId}.${claim.gatewayId}.${claim.gatewaySecret}`;
+  const respond = (answer) => api(base, path, { method: 'POST', credential: device, body: { answer } });
+  const inert = '271828';
+  const refused = await respond(inert);
+  assert.equal(refused.status, 400);
+  assert.equal(refused.json.error, 'sealed_answer_required');
+  assert.equal(JSON.stringify(refused.json).includes(inert), false);
+  assert.deepEqual((await api(base, path, { credential: gateway })).json, { status: 'pending', deliverable: true });
+  const readRow = () => JSON.parse(readFileSync(isolatedPath, 'utf8')).pendingDecisions[key];
+  assert.equal(readRow().answer, undefined);
+  const sealed = `e2e1.${'a'.repeat(32)}.${'A'.repeat(16)}.${'B'.repeat(22)}`;
+  assert.equal((await respond(sealed)).status, 200);
+  await waitFor(() => readRow()?.answer === sealed, 'only the retried envelope reaches disk');
+  assert.deepEqual((await api(base, path, { credential: gateway })).json, { status: 'answered', answer: sealed });
 });
 
 test('a location request is a silent location push to the phone, never a notification', async () => {
