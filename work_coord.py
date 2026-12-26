@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import stamps, work_store
+from .credential_refusal import refuse_if_credential_input
 from .sqlite_reads import bounded_read, reader_slot
 
 logger = logging.getLogger(__name__)
@@ -984,6 +985,9 @@ def propose(home: Path, store: work_store.Store, args: dict, session_id: Any, ch
         if not status:
             return {"ok": False, "id": wanted, "error": "missing", "note": "Give a non-empty answer of up to 3000 characters."}
         typed = status == "answered" and is_text_answer(asked, choice, args.get("as_text") is True)
+        blocked = refuse_if_credential_input(given if typed else None) or refuse_if_credential_input(args.get("note"))
+        if blocked:
+            return {**blocked, "id": wanted}
         note = _short(args.get("note"), PROPOSAL_CHARS)
         done = store.proposal_answer(wanted, status, choice if status == "answered" and not note
                                      else (f"{choice}: {note}" if choice else note))
@@ -1113,6 +1117,7 @@ def answer_tapped(store: work_store.Store, item: str, answer: str, coordinator: 
         return {"ok": False, "id": item, "error": "not_now",
                 "note": f"{item} isn't waiting on an answer any more."}
     choices = work_store.proposal_choices(row)
+    raw_choice = choice
     if as_text:
         if answer != "answered" or not choice.strip() or len(choice) > REPLY_TEXT_CHARS:
             return {"ok": False, "id": item, "error": "missing", "note": "Give a non-empty reply of up to 3000 characters."}
@@ -1129,6 +1134,11 @@ def answer_tapped(store: work_store.Store, item: str, answer: str, coordinator: 
             return {"ok": False, "id": item, "error": "unknown_choice", "note": f"{item} is answered in words."}
     elif answer not in ("approved", "declined"):
         return {"ok": False, "id": item, "error": "unknown_action", "note": f"{item} is a yes or no."}
+
+    typed = answer == "answered" and is_text_answer(row, choice, as_text)
+    blocked = refuse_if_credential_input(raw_choice if typed else None) or refuse_if_credential_input(note)
+    if blocked:
+        return {**blocked, "id": item}
 
     def line(done: dict) -> str:
         refs = work_store.proposal_refs(done)

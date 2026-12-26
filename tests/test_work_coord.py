@@ -821,6 +821,35 @@ def test_another_chat_asks_with_choices_and_the_tapped_answer_goes_back_there(on
     assert on.proposal(item)["status"] == "answered" and on.proposal(item)["answer"] == "Keep diagnosing"
 
 
+def test_native_credential_reply_is_not_kept_or_forwarded(on, hermes, home, monkeypatch):
+    monkeypatch.setattr(work, "WAKE_BATCH_S", 3600.0)
+    on.set_coordination("ask")
+    asked(home)
+    _chat_db(home, [(OTHER_CHAT, "user", "Check the branch.", None)])
+    item = call("work_propose", {"text": "Which branch?", "choices": ["Main", "Fix"]},
+                session_id=OTHER_CHAT)["id"]
+    denied = work.app_act(on.home, item, "reply_text", {"text": "password: INERT-CANARY"})
+    assert denied.get("error") == "credential_input_refused"
+    assert "INERT-CANARY" not in str(denied)
+    assert on.proposal(item)["status"] == "open" and not on.proposal(item)["answer"]
+    assert not on.outbox_rows("", "line_answer") and not batched()
+    assert work.app_act(on.home, item, "answer", {"choice": "main"})["answer"] == "Main"
+
+
+def test_proposal_answer_note_is_checked_before_truncation(on, hermes, home, monkeypatch):
+    monkeypatch.setattr(work, "WAKE_BATCH_S", 3600.0)
+    asked(home)
+    item = call("work_propose", {"text": "Which branch?", "choices": ["Main", "Fix"]},
+                session_id=OTHER_CHAT)["id"]
+    _chat_db(home, [(OTHER_CHAT, "user", "Use Main.", None)])
+    note = "ordinary words " * 35 + "password: INERT-CANARY"
+    denied = call("work_propose", {"id": item, "answer": "Main", "note": note}, session_id=OTHER_CHAT)
+    assert denied.get("error") == "credential_input_refused"
+    assert "INERT-CANARY" not in str(denied)
+    assert on.proposal(item)["status"] == "open" and not on.proposal(item)["answer"]
+    assert not on.outbox_rows("", "line_answer")
+
+
 def test_a_question_dismissed_without_an_answer_is_told_as_no_answer(on, hermes, home, monkeypatch):
     """Dismiss takes an open question off the user's list with no answer
     (issue 3105): the chat that asked is told it was dismissed, never a
