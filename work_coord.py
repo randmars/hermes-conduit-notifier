@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import stamps, work_store
-from .credential_refusal import refuse_if_credential_input
+from .credential_refusal import is_credential_answer, refusal as credential_refusal
 from .sqlite_reads import bounded_read, reader_slot
 
 logger = logging.getLogger(__name__)
@@ -985,15 +985,14 @@ def propose(home: Path, store: work_store.Store, args: dict, session_id: Any, ch
         if not status:
             return {"ok": False, "id": wanted, "error": "missing", "note": "Give a non-empty answer of up to 3000 characters."}
         typed = status == "answered" and is_text_answer(asked, choice, args.get("as_text") is True)
-        blocked = refuse_if_credential_input(given if typed else None) or refuse_if_credential_input(args.get("note"))
-        if blocked:
-            return {**blocked, "id": wanted}
+        prompt = asked["text"]
+        if (typed and is_credential_answer(given, prompt)) or is_credential_answer(args.get("note"), prompt):
+            return {**credential_refusal(), "id": wanted}
         note = _short(args.get("note"), PROPOSAL_CHARS)
         done = store.proposal_answer(wanted, status, choice if status == "answered" and not note
-                                     else (f"{choice}: {note}" if choice else note))
+                                     else (f"{choice}: {note}" if choice else note), checked=asked)
         if done is None:
-            return {"ok": False, "id": wanted, "error": "no_such_proposal",
-                    "note": f"There's no open {wanted}. Your note lists the open ones."}
+            return {"ok": False, "id": wanted, "error": "not_now", "note": "Refresh the card before replying."}
         said = ("Act on it now." if status in ("approved", "answered")
                 else "It stays on your board for a day, so you don't ask again unless something new came up.")
         if asked.get("going_ahead") and choice and choice != asked.get("recommended"):
@@ -1136,9 +1135,9 @@ def answer_tapped(store: work_store.Store, item: str, answer: str, coordinator: 
         return {"ok": False, "id": item, "error": "unknown_action", "note": f"{item} is a yes or no."}
 
     typed = answer == "answered" and is_text_answer(row, choice, as_text)
-    blocked = refuse_if_credential_input(raw_choice if typed else None) or refuse_if_credential_input(note)
-    if blocked:
-        return {**blocked, "id": item}
+    prompt = row["text"]
+    if (typed and is_credential_answer(raw_choice, prompt)) or is_credential_answer(note, prompt):
+        return {**credential_refusal(), "id": item}
 
     def line(done: dict) -> str:
         refs = work_store.proposal_refs(done)
@@ -1160,10 +1159,9 @@ def answer_tapped(store: work_store.Store, item: str, answer: str, coordinator: 
     note = _short(note, PROPOSAL_CHARS)
     kept = (f"{choice}: {note}" if choice else note) if note else choice
     done = store.proposal_answer(item, answer, kept, target=coordinator if told else "",
-                                 line=line if told else None)
+                                 line=line if told else None, checked=row)
     if done is None:
-        return {"ok": False, "id": item, "error": "not_now",
-                "note": f"{item} isn't waiting on an answer any more."}
+        return {"ok": False, "id": item, "error": "not_now", "note": "Refresh the card before replying."}
     out = {"ok": True, "id": item, "status": answer}
     if choice:
         out["answer"] = choice
