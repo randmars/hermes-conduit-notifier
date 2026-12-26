@@ -380,6 +380,9 @@ def _first_answer_wins(
     # A batch's answers locked so far, from the last pending poll: a card
     # that times out half answered still hands Hermes those answers.
     locked_answers: dict[str, Any] = {}
+    prompts = {entry["qid"]: entry["question"] for entry in batch}
+    # A legacy collapsed batch answer also targets the first question.
+    prompts[""] = batch[0]["question"]
     while True:
         if time.monotonic() >= deadline:
             if not unattended or last_look:
@@ -417,7 +420,7 @@ def _first_answer_wins(
             # push was dropped, and polling would only hammer the refusal.
             break
         try:
-            status = client.poll_decision(request_id)
+            status = client.poll_decision(request_id, prompts=prompts)
         except Exception:
             # Transport failure (relay down, DNS, throttled). Counted against
             # the same grace as unknowns: a persistently unreachable relay
@@ -502,7 +505,8 @@ def _first_answer_wins(
             # successful answer or be persisted/forwarded by this wait.
             calls.forget_waiting_card(request_id)
             _release_decision(request_id, relay_won)
-            return _format_batch_result(batch, {}, outcome="timed_out", notice=REFUSAL_COPY)
+            kept = {**(status.get("answers") or {}), **locked_answers} if batch_protocol else {}
+            return _format_batch_result(batch, kept, outcome="timed_out", notice=REFUSAL_COPY)
         elif state == "rejected":
             # An answer for an end-to-end encrypted pairing that the paired
             # phone did not seal (client.opened_answers). It never answers

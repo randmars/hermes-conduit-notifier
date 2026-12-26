@@ -1935,7 +1935,7 @@ const CREDENTIAL_REFUSAL = "Don't share passwords, sign-in codes, or keys here. 
 // Mirrors credential_refusal.py (the reference): high-confidence labelled
 // secrets only, so ordinary IDs, numeric choices and labels still pass.
 const LABELED_SECRET = new RegExp(
-  '\\b(?:password|passcode|passphrase|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|'
+  '\\b(?:password|passcode|passphrase|api[ _-]?key|access[ _-]?(?:key|token)|secret(?:[ _-]?key)?|'
   + 'private[ _-]?key|auth(?:entication)?[ _-]?token|bearer[ _-]?token|session[ _-]?token|'
   + 'sign[ _-]?in[ _-]?(?:code|token)|verification[ _-]?code|one[ _-]?time[ _-]?(?:code|password)|otp)\\b'
   + '(?:[ \\t]*[:=][ \\t]*|[ \\t]+is[ \\t]+)[`"\']?'
@@ -1956,7 +1956,7 @@ function credentialText(value, { signInContext = false } = {}) {
 // (never the submitted body) is a sign-in prompt. Sealed answers are opaque
 // and a sealed decision stores no question text, so neither is inspected.
 function answerNeedsRefusal(answer, promptContext) {
-  if (answer === '' || answer.startsWith(E2E_ANSWER_PREFIX)) return false;
+  if (answer === '' || E2E_ANSWER_PATTERN.test(answer)) return false;
   return credentialText(answer, { signInContext: SIGN_IN_CONTEXT.test(promptContext ?? '') });
 }
 

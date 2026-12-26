@@ -769,7 +769,7 @@ def _redact_key(state: dict[str, Any]) -> str:
     return str(key)
 
 
-def poll_decision(request_id: str) -> dict[str, Any]:
+def poll_decision(request_id: str, *, prompts: dict[str, str] | None = None) -> dict[str, Any]:
     """Poll the relay for a push-delivered clarify answer by plugin-minted id.
 
     Returns {"status": "answered", "answer": str} once the device responded
@@ -798,7 +798,7 @@ def poll_decision(request_id: str) -> dict[str, Any]:
                 method="GET",
                 credential=state["credential"],
             )
-            opened = opened_answers(status, state, request_id)
+            opened = opened_answers(status, state, request_id, prompts=prompts)
         except Exception as failure:  # noqa: BLE001 - another device may still answer
             error = error or failure
             continue
@@ -884,7 +884,14 @@ def _cancel_with(state: dict[str, Any], request_id: str) -> bool:
         return False
 
 
-def opened_answers(status: dict[str, Any], state: dict[str, Any], request_id: str) -> dict[str, Any]:
+_SIGN_IN_PROMPT = re.compile(
+    r"\b(?:sign[ -]?in|log[ -]?in|login|verification|one[ -]?time|two[ -]?factor|2fa|mfa|auth(?:entication)?)\b",
+    re.I,
+)
+
+
+def opened_answers(status: dict[str, Any], state: dict[str, Any], request_id: str, *,
+                   prompts: dict[str, str] | None = None) -> dict[str, Any]:
     """Decrypts the answers in a relay poll result for an E2E pairing.
 
     A pairing that provisioned a key only accepts answers sealed with it and
@@ -896,21 +903,26 @@ def opened_answers(status: dict[str, Any], state: dict[str, Any], request_id: st
     """
     if not isinstance(status, dict):
         return status
-    # Refuse credential-like ingress before it can be decrypted, retained, or
-    # returned as a successful relay answer. Bare 6–8 digit codes need a
-    # sign-in context, so ordinary identifiers and choice labels remain valid.
-    context = str(status.get("question") or status.get("prompt") or "")
-    sign_in_context = bool(re.search(
-        r"\b(?:sign[ -]?in|log[ -]?in|login|verification|one[ -]?time|two[ -]?factor|2fa|mfa|auth(?:entication)?)\b",
-        context,
-        re.I,
-    ))
+    # The poll has no question text. Use the caller's original per-question
+    # prompts, never text supplied by the respondent or returned by the relay.
+    def refused(value, qid):
+        prompt = (prompts or {}).get(qid, "")
+        return refuse_if_credential_input(value, sign_in_context=bool(_SIGN_IN_PROMPT.search(prompt))) is not None
+
     def checked(data):
+        blocked = refused(data.get("answer"), "")
+        kept = {}
         values = data.get("answers")
-        texts = [data.get("answer"), *(values.values() if isinstance(values, dict) else ())]
-        if any(refuse_if_credential_input(value, sign_in_context=sign_in_context) for value in texts):
-            return {"status": CREDENTIAL_INPUT_REFUSED, "error": CREDENTIAL_INPUT_REFUSED, "note": REFUSAL_COPY}
-        return data
+        if isinstance(values, dict):
+            for qid, value in values.items():
+                if refused(value, qid):
+                    blocked = True
+                else:
+                    kept[qid] = value
+        if not blocked:
+            return data
+        return {"status": CREDENTIAL_INPUT_REFUSED, "error": CREDENTIAL_INPUT_REFUSED, "note": REFUSAL_COPY,
+                **({"answers": kept} if kept else {})}
 
     answers = status.get("answers")
     if state.get("e2e") is None:

@@ -51,6 +51,9 @@ if "conduit_push.clarify_loop" not in sys.modules:
 import conduit_push.clarify_loop as loop  # noqa: E402
 
 
+_REAL_POLL_DECISION = loop.client.poll_decision
+
+
 class _FakeState:
     """Stand-in for client.load_state / poll_decision / enqueue / cancel_decision."""
 
@@ -68,7 +71,7 @@ class _FakeState:
     def notifications_paused(self):
         return self.paused
 
-    def poll_decision(self, request_id):
+    def poll_decision(self, request_id, *, prompts=None):
         self.poll_ids.append(request_id)
         if self.poll_results:
             result = self.poll_results.pop(0)
@@ -521,7 +524,9 @@ def test_credential_like_answer_is_refused_before_client_success():
     assert loop.client.opened_answers({"status": "answered", "answer": "123456"}, {"e2e": None},
                                       "conduit-push-test")["answer"] == "123456"
     assert loop.client.opened_answers({"status": "answered", "answer": "123456", "question": "Sign-in code?"},
-                                      {"e2e": None}, "conduit-push-test")["error"] == "credential_input_refused"
+                                      {"e2e": None}, "conduit-push-test")["answer"] == "123456"
+    assert loop.client.opened_answers({"status": "answered", "answer": "123456"}, {"e2e": None},
+                                      "conduit-push-test", prompts={"": "Sign-in code?"})["error"] == "credential_input_refused"
 
 
 def test_credential_like_ingress_is_refused_without_a_success(monkeypatch):
@@ -1557,7 +1562,7 @@ def test_an_answer_locked_during_the_last_sleep_of_the_unattended_wait_still_cou
     returned = threading.Event()
     polled = fake.poll_decision
 
-    def poll_after_original(request_id):
+    def poll_after_original(request_id, *, prompts=None):
         if not fake.poll_ids:
             returned.wait(5)
             time.sleep(0.02)
@@ -1583,7 +1588,7 @@ def test_a_real_ordinary_chat_session_keeps_the_card_waiting(monkeypatch, tmp_pa
 def _first_poll_after_original(fake, returned):
     polled = fake.poll_decision
 
-    def poll(request_id):
+    def poll(request_id, *, prompts=None):
         if not fake.poll_ids:
             returned.wait(5)
             time.sleep(0.02)
@@ -1829,3 +1834,55 @@ def test_two_new_questions_with_the_same_wording_are_left_alone(monkeypatch):
     batch = [{"question": "Which color?"}, {"question": "Which size?"}]
     loop._close_hermes_prompt(None, frozenset(), batch, loop.RESOLVED)
     assert resolved == ["c"]
+
+
+def test_sealed_sign_in_code_uses_local_question_and_keeps_safe_batch_siblings(monkeypatch):
+    for batch_protocol in (False, True):
+        e2e = loop.client.e2e
+        kid = "abcdabcdabcdabcdabcdabcdabcdabcd"
+        secret = bytes(range(32))
+        context = {"installation_id": "fixture-installation", "gateway_id": "fixture-gateway"}
+        state = {**context, "relay_url": "http://127.0.0.1:1", "credential": "fixture",
+                 "e2e": {"kid": kid, "secret": e2e.b64u(secret)}}
+        keys = e2e.derive_keys(kid, secret)
+        sign_in = {"question": "Sign-in code?", "choices": ["Use approved sign-in"]}
+        args = ({"questions": [{"question": "Ticket number?"}, {"question": "Pick a color", "choices": ["Blue"]}, sign_in]}
+                if batch_protocol else sign_in)
+        fake = _FakeState([])
+        _install(fake)
+        polled = []
+
+        def request(url, *, method, credential):
+            assert method == "GET" and url.startswith("http://127.0.0.1:1/v1/decisions/")
+            request_id = url.rsplit("/", 1)[1]
+
+            def sealed(qid, answer):
+                return e2e.seal_answer(answer, keys, request_id=request_id, question_id=qid, **context)
+
+            polled.append(request_id)
+            # Relay store's real wire shape has no prompt/question field.
+            if not batch_protocol:
+                return {"status": "answered", "answer": sealed("", "876543")}
+            if len(polled) == 1:
+                return {"status": "pending", "deliverable": True, "answers": {"q0": sealed("q0", "123456")},
+                        "remaining": ["q1", "q2"]}
+            # The first device isn't reporting on this poll. Its earlier
+            # safe answer still counts, along with the new safe sibling.
+            return {"status": "answered", "answers": {"q1": sealed("q1", "Blue"), "q2": sealed("q2", "876543")},
+                    "remaining": []}
+
+        with monkeypatch.context() as patch:
+            patch.setattr(loop.client, "poll_decision", _REAL_POLL_DECISION)
+            patch.setattr(loop.client, "_decision_devices", lambda **kwargs: [("fixture", state)])
+            patch.setattr(loop.client, "request_json", request)
+            original, release = _blocking_original()
+            try:
+                answer = loop.middleware(**_kwargs(original, args))
+            finally:
+                release.set()
+        assert "876543" not in answer
+        result = json.loads(answer)
+        assert result["outcome"] == "timed_out"
+        assert result["notice"] == loop.REFUSAL_COPY
+        assert [row["user_response"] for row in result["responses"]] == (
+            ["123456", "Blue", None] if batch_protocol else [None])
