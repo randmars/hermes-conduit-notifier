@@ -2751,3 +2751,67 @@ test("room invites: a paired gateway reads that the relay takes them, and an inv
     await stopRelay(child);
   }
 });
+
+test('credential refusal on the real answer path uses stored prompt context, single and batch', async () => {
+  const aPort = await closedPort();
+  const child = await startRelay(aPort, 'accept', join(dir, 'relay-data-refusal.json'));
+  children.push(child);
+  const baseUrl = `http://127.0.0.1:${aPort}`;
+  try {
+  const registered = await api(baseUrl, '/v1/installations', {
+    method: 'POST',
+    body: { bundle_id: 'com.milim.relay', device_token: 'd'.repeat(64), environment: 'production', preferences: { enabled: true, decision_cards: true } },
+  });
+  const deviceCredential = registered.json.credential;
+  const installationId = registered.json.installation.id;
+  const pairing = await api(baseUrl, `/v1/installations/${installationId}/pairings`, { method: 'POST', credential: deviceCredential });
+  const claimed = await api(baseUrl, '/v1/pairings/claim', { method: 'POST', body: { pairing_code: pairing.json.pairing_code, gateway_name: 'refusal gateway' } });
+  const gatewayCredential = claimed.json.credential;
+  const gatewayId = claimed.json.gateway_id ?? claimed.json.gatewayId;
+  const push = (requestId, eventId, decision) => api(baseUrl, '/v1/events', {
+    method: 'POST', credential: gatewayCredential,
+    body: { type: 'input.needed', event_id: eventId, session_id: 'sess-refusal', profile: 'default', decision: { kind: 'clarify', request_id: requestId, ...decision } },
+  });
+  const respond = (id, body) => api(baseUrl, `/v1/decisions/${id}/respond`, { method: 'POST', credential: deviceCredential, body: { gateway_id: gatewayId, ...body } });
+  const assertRefused = (result, ...secrets) => {
+    assert.equal(result.status, 400);
+    assert.equal(result.json.error, 'credential_input_refused');
+    for (const secret of secrets) assert.ok(!JSON.stringify(result.json).includes(secret), 'no preview leak');
+  };
+
+  // Single sign-in question: a bare code is refused, the decision stays
+  // pending, the refusal echoes nothing, and a corrected retry is accepted.
+  const single = await push('conduit-push-refuse001', 'input:refuse0000001', { question: 'Enter the sign-in code we sent you', choices: [] });
+  assert.equal(single.status, 202);
+  assertRefused(await respond('conduit-push-refuse001', { answer: '482913', prompt: 'Which ticket?' }), '482913');
+  const pending = await api(baseUrl, '/v1/decisions/conduit-push-refuse001', { credential: gatewayCredential });
+  assert.equal(pending.json.status, 'pending');
+  assert.ok(!JSON.stringify(pending.json).includes('482913'));
+  assertRefused(await respond('conduit-push-refuse001', { answer: 'session token: INERT-0x7f_marker' }), 'INERT-0x7f_marker');
+  assertRefused(await respond('conduit-push-refuse001', { answer: '-----BEGIN PRIVATE KEY-----\nINERTMARKER\n-----END PRIVATE KEY-----' }), 'INERTMARKER');
+  assert.equal((await respond('conduit-push-refuse001', { answer: 'skip it' })).status, 200);
+
+  // The submit prompt is never trusted: an ordinary numeric answer to an
+  // ordinary question passes even when the device claims a sign-in prompt.
+  await push('conduit-push-refuse002', 'input:refuse0000002', { question: 'Which ticket number?', choices: [] });
+  assert.equal((await respond('conduit-push-refuse002', { answer: '123456', prompt: 'Enter your sign-in code' })).status, 200);
+
+  // Batch: context is per stored question.
+  const batch = await push('conduit-push-refuse003', 'input:refuse0000003', {
+    question: 'Which ticket number?', choices: [],
+    questions: [
+      { qid: 'q0', question: 'Which ticket number?', choices: ['123456', '2'], multi_select: false },
+      { qid: 'q1', question: 'Enter your verification code', choices: [], multi_select: false },
+    ],
+  });
+  assert.equal(batch.status, 202);
+  assertRefused(await respond('conduit-push-refuse003', { question_id: 'q1', answer: '654321' }), '654321');
+  assertRefused(await respond('conduit-push-refuse003', { question_id: 'q0', answer: 'api key: INERT-0x1f_marker' }), 'INERT-0x1f_marker');
+  assert.equal((await respond('conduit-push-refuse003', { question_id: 'q0', answer: '123456', prompt: 'sign in code' })).status, 200);
+  assert.equal((await respond('conduit-push-refuse003', { question_id: 'q1', answer: 'no code' })).status, 200);
+  const done = await api(baseUrl, '/v1/decisions/conduit-push-refuse003', { credential: gatewayCredential });
+  assert.equal(done.json.status, 'answered');
+  } finally {
+    await stopRelay(child);
+  }
+});

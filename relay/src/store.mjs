@@ -728,6 +728,18 @@ export class RelayStore {
     return !Object.hasOwn(answers, target);
   }
 
+  // The stored original question text the answer targets (never anything the
+  // answering device submitted). Empty when unknown or sealed (placeholder).
+  decisionPromptContext(installationId, gatewayId, id, questionId = '') {
+    const decision = this.liveDecision(installationId, gatewayId, id);
+    if (!decision) return '';
+    const questions = decisionQuestions(decision);
+    const text = questions.length
+      ? (questions.find((question) => question.qid === (questionId || questions[0].qid))?.question ?? '')
+      : decision.question;
+    return typeof text === 'string' && text !== '[encrypted]' ? text : '';
+  }
+
   respondPendingDecision(installationId, gatewayId, id, answer, questionId = '') {
     const decision = this.liveDecision(installationId, gatewayId, id);
     if (!decision) return { outcome: 'unknown' };

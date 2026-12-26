@@ -901,9 +901,6 @@ async function route(request, response) {
     // from other batches and doesn't try: which questions may be left
     // blank is Conduit's to say (ClarifyActivity.isForm), and a blank
     // anywhere else still reads as skipped.
-    if (credentialText(body.answer)) {
-      return sendJson(response, 400, { error: 'credential_input_refused', message: CREDENTIAL_REFUSAL });
-    }
     const answer = validAnswer(body.answer, { blank: Boolean(questionId) });
     // gateway_id is the relay decision-routing discriminator: two gateways
     // on one installation can park SAME-id decisions, so the device names
@@ -913,6 +910,16 @@ async function route(request, response) {
     // resolution path for pre-discriminator clients.
     let result;
     const responseGatewayId = cleanIdentifier(body.gateway_id, 80);
+    // Trusted prompt context comes from the decision the relay stored, for
+    // the targeted question; refuse before anything is stored or budgeted.
+    let contextGatewayId = responseGatewayId;
+    if (!contextGatewayId) {
+      const resolved = store.resolveLegacyRespond(installation.id, id);
+      if (resolved.resolution === 'unique') contextGatewayId = resolved.gatewayId;
+    }
+    if (contextGatewayId && answerNeedsRefusal(answer, store.decisionPromptContext(installation.id, contextGatewayId, id, questionId))) {
+      return sendJson(response, 400, { error: 'credential_input_refused', message: CREDENTIAL_REFUSAL });
+    }
     if (responseGatewayId) {
       if (store.wouldRespondPendingDecision(installation.id, responseGatewayId, id, questionId, answer)) enforceDecisionBudget();
       result = store.respondPendingDecision(installation.id, responseGatewayId, id, answer, questionId);
@@ -1925,8 +1932,32 @@ function validatedToken(value, error) {
 //   unless `blank` allows it: one question of a batch left blank.
 const CREDENTIAL_REFUSAL = "Don't share passwords, sign-in codes, or keys here. Use the approved sign-in flow.";
 
-function credentialText(value) {
-  return typeof value === 'string' && /\b(?:password|passcode|passphrase|api[ _-]?key|access[ _-]?token|sign[ _-]?in[ _-]?code|verification[ _-]?code|one[ _-]?time[ _-]?code|otp)(?:[ \t]*[:=][ \t]*|[ \t]+is[ \t]+)[`"']?(?=[^\s`"']{4,})(?=[^\s`"']*[0-9_@!#$%+./-])[^\s`"']+/i.test(value);
+// Mirrors credential_refusal.py (the reference): high-confidence labelled
+// secrets only, so ordinary IDs, numeric choices and labels still pass.
+const LABELED_SECRET = new RegExp(
+  '\\b(?:password|passcode|passphrase|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|'
+  + 'private[ _-]?key|auth(?:entication)?[ _-]?token|bearer[ _-]?token|session[ _-]?token|'
+  + 'sign[ _-]?in[ _-]?(?:code|token)|verification[ _-]?code|one[ _-]?time[ _-]?(?:code|password)|otp)\\b'
+  + '(?:[ \\t]*[:=][ \\t]*|[ \\t]+is[ \\t]+)[`"\']?'
+  + '(?=[^\\s`"\']{4,})(?=[^\\s`"\']*[0-9_@!#$%+./-])[^\\s`"\']+',
+  'i',
+);
+const PEM_PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const BARE_CODE = /^\s*\d{6,8}\s*$/;
+const SIGN_IN_CONTEXT = /\b(?:sign[ -]?in|log[ -]?in|login|verification|one[ -]?time|two[ -]?factor|2fa|mfa|auth(?:entication)?)\b/i;
+
+function credentialText(value, { signInContext = false } = {}) {
+  if (typeof value !== 'string') return false;
+  if (LABELED_SECRET.test(value) || PEM_PRIVATE_KEY.test(value)) return true;
+  return signInContext && BARE_CODE.test(value);
+}
+
+// A bare 6-8 digit code is refused only when the STORED original question
+// (never the submitted body) is a sign-in prompt. Sealed answers are opaque
+// and a sealed decision stores no question text, so neither is inspected.
+function answerNeedsRefusal(answer, promptContext) {
+  if (answer === '' || answer.startsWith(E2E_ANSWER_PREFIX)) return false;
+  return credentialText(answer, { signInContext: SIGN_IN_CONTEXT.test(promptContext ?? '') });
 }
 
 function validAnswer(value, { blank = false } = {}) {
