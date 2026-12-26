@@ -147,6 +147,11 @@ def test_first_party_http_only_and_same_event_readback(on, hermes, monkeypatch, 
     spec.loader.exec_module(api)
     monkeypatch.setattr(api.core, "_calls_home", lambda: on.home)
     monkeypatch.setattr(api.core, "_plugin_package_module", lambda name: decisions if name == "item_decisions" else work)
+    # The first-party gate is tested here as an admission predicate; the
+    # fixture deliberately avoids importing the installed host package.
+    monkeypatch.setattr(api.waiting, "_native_admitted", lambda request: bool(
+        getattr(request.state, "native_http_principal", None)
+        or getattr(request.state, "session", None)))
     def no_execute(*args, **kwargs):
         raise AssertionError("record-only reached an executor")
     monkeypatch.setattr(work, "app_act", no_execute)
