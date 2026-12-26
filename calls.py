@@ -40,6 +40,7 @@ from hermes_constants import get_hermes_home
 
 from . import chat_on_screen, client, location_profiles, reply_sources, session_titles, turn_surface
 from .calls_store import ALERT_DELAY_S, MAX_HOLD_S, CallStore, _settled_signature
+from .credential_refusal import CredentialInputRefused
 from .location_store import LocationStore
 from .events import push_event
 
@@ -453,9 +454,12 @@ def taken_answers(request_id: str) -> dict[str, str] | None:
 def answer_in_writing(home: Any, session_id: str, words: str, asked_before: float | None = None) -> bool:
     """The user's written answer, passed on from outside the chat, to the
     question Hermes waits on in ``session_id`` (``CallStore.answer_in_writing``):
-    True when it answered one. Never raises."""
+    True when it answered one. Credential refusals must not fall through
+    to ordinary chat delivery."""
     try:
         return _store(home).answer_in_writing(session_id, words, asked_before=asked_before)
+    except CredentialInputRefused:
+        raise
     except Exception:  # noqa: BLE001
         logger.warning("Conduit could not pass on an answer to a question", exc_info=True)
         return False

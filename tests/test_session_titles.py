@@ -2,6 +2,7 @@
 import os
 import importlib.util
 import itertools
+import json
 import pathlib
 import sys
 import time
@@ -82,6 +83,11 @@ class FakeSessionDB:
 @pytest.fixture
 def sent(monkeypatch):
     events = []
+    from conduit_push import hermes_store
+
+    # Stub the legacy class, not the shared opener: the latter also services
+    # unrelated read-only lookups in the reply hook and inflates the title count.
+    monkeypatch.setattr(hermes_store, "has_storage_interface", lambda: False)
     state = types.ModuleType("hermes_state")
     state.SessionDB = FakeSessionDB
     monkeypatch.setitem(sys.modules, "hermes_state", state)
@@ -112,11 +118,12 @@ def test_a_clarify_question_is_titled_on_the_middleware_path(sent, monkeypatch):
     queued = []
     monkeypatch.setattr(loop.client, "load_state", lambda: {"credential": "x"})
     monkeypatch.setattr(loop.client, "enqueue", lambda event: queued.append(event) or True)
-    monkeypatch.setattr(loop.client, "poll_decision", lambda request_id: {"status": "answered", "answer": "Red"})
+    monkeypatch.setattr(loop.client, "poll_decision", lambda request_id, *, prompts=None: {"status": "answered", "answer": "Red"})
     monkeypatch.setattr(loop.client, "cancel_decision", lambda request_id: True)
     monkeypatch.setattr(loop, "POLL_INTERVAL_SECONDS", 0.01)
-    loop.middleware(tool_name="clarify", args={"question": "Which color?", "choices": ["Red", "Blue"]},
+    result = loop.middleware(tool_name="clarify", args={"question": "Which color?", "choices": ["Red", "Blue"]},
                     next_call=lambda args: time.sleep(5), session_id="s1")
+    assert json.loads(result)["user_response"] == "Red"
     assert queued[0]["type"] == "input.needed"
     assert queued[0]["title"] == "Input needed · Infra"
 
@@ -128,11 +135,12 @@ def test_a_coordinated_workstreams_question_is_named_by_its_ref_on_the_middlewar
     monkeypatch.setattr(work_tool, "wait_title", lambda session_id: "W3 · Login bug" if session_id == "s1" else "")
     monkeypatch.setattr(loop.client, "load_state", lambda: {"credential": "x"})
     monkeypatch.setattr(loop.client, "enqueue", lambda event: queued.append(event) or True)
-    monkeypatch.setattr(loop.client, "poll_decision", lambda request_id: {"status": "answered", "answer": "Red"})
+    monkeypatch.setattr(loop.client, "poll_decision", lambda request_id, *, prompts=None: {"status": "answered", "answer": "Red"})
     monkeypatch.setattr(loop.client, "cancel_decision", lambda request_id: True)
     monkeypatch.setattr(loop, "POLL_INTERVAL_SECONDS", 0.01)
-    loop.middleware(tool_name="clarify", args={"question": "Which color?", "choices": ["Red", "Blue"]},
+    result = loop.middleware(tool_name="clarify", args={"question": "Which color?", "choices": ["Red", "Blue"]},
                     next_call=lambda args: time.sleep(5), session_id="s1")
+    assert json.loads(result)["user_response"] == "Red"
     assert (queued[0]["title"], queued[0]["session_title"]) == ("Input needed · W3 · Login bug", "W3 · Login bug")
 
 

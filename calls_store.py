@@ -56,6 +56,18 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+if __package__:
+    from . import credential_refusal
+else:
+    # The dashboard loads this store by path without importing plugin hooks.
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    _guard_spec = spec_from_file_location("conduit_call_credential_guard", Path(__file__).with_name("credential_refusal.py"))
+    if _guard_spec is None or _guard_spec.loader is None:
+        raise ImportError("Conduit's credential guard is missing")
+    credential_refusal = module_from_spec(_guard_spec)
+    _guard_spec.loader.exec_module(credential_refusal)
+
 try:
     import fcntl
 except ImportError:  # Windows
@@ -398,6 +410,8 @@ class CallStore:
         a correction into the job, which goes on in a new turn. Raises ValueError("calls_off") unless calls and "call when I ask" are
         on."""
         ids = _session_ids(session_ids)
+        if credential_refusal.is_credential_input(title):
+            raise credential_refusal.CredentialInputRefused()
         clean_title = _title(title)
         hold = _seconds(hold_s, "hold_s", MAX_HOLD_S)
         within = None if ended_within_s is None else _seconds(ended_within_s, "ended_within_s", RECENT_END_TTL_S)
@@ -437,6 +451,8 @@ class CallStore:
         taking the reason if it had none. Raises ValueError("calls_off") when
         calls, or this kind of call, are off, or ("too_many")."""
         ids = _session_ids([session_id])
+        if credential_refusal.is_credential_input(reason):
+            raise credential_refusal.CredentialInputRefused()
         clean_reason = _reason(reason)
         with self._locked() as state:
             settings = state["settings"]
@@ -466,6 +482,8 @@ class CallStore:
         still call."""
         if kind not in ALERT_KINDS:
             raise ValueError(f"unknown alert {kind}")
+        if credential_refusal.is_credential_input(reason):
+            raise credential_refusal.CredentialInputRefused()
         named = session_id if isinstance(session_id, list) else [session_id]
         ids = _session_ids([value for value in named if isinstance(value, str) and _session_key(value.strip())])
         delay = _seconds(delay_s, "delay_s", MAX_HOLD_S)
@@ -516,6 +534,8 @@ class CallStore:
         decision without counting again. ``at_screen``: the user follows the
         turn on a screen (calls.py), so it doesn't call (``limited``, reason
         ``screen``, not counted), and a replay that can't tell agrees."""
+        if credential_refusal.is_credential_input(reason):
+            raise credential_refusal.CredentialInputRefused()
         ids = _session_ids([session_id])
         settings = self.settings()
         if not settings["enabled"] or not settings["alerts"]:
@@ -737,6 +757,8 @@ class CallStore:
             entry = item["questions"][index]
             if entry["answer"] is not None:
                 return {"status": "answered", "message": f"Question {index + 1} is answered already."}
+            if credential_refusal.is_credential_answer(answer, entry["question"]):
+                return {"status": "refused", "error": credential_refusal.ERROR, "message": credential_refusal.REFUSAL_COPY}
             result: dict[str, Any] = {"status": "answered", "question": index + 1}
             # A choice named whole ("Pass") is picked; other words that
             # leave it blank do, even with a choice's name in them ("leave
@@ -762,7 +784,8 @@ class CallStore:
         or not a call follows the wait. True when the batch is answered now,
         for the clarify loop to take (``take_answers``); False when no
         question waits there (an approval, or nothing), or only one asked
-        after ``asked_before`` (when the user wrote the words)."""
+        after ``asked_before`` (when the user wrote the words). A credential
+        refusal raises before any question in the batch is changed."""
         if not isinstance(session_id, str) or not session_id.strip() or not isinstance(words, str) \
                 or not words.strip() or not self.path.exists():
             return False
@@ -778,13 +801,14 @@ class CallStore:
             if item["kind"] != "question" or not item["questions"] \
                     or (asked_before is not None and item["at"] >= asked_before):
                 return False
-            filled = False
-            for entry in item["questions"]:
-                if entry["answer"] is None:
-                    entry["answer"] = text
-                    filled = True
-            # Already answered, and not taken yet: these words aren't its answer.
-            return filled
+            open_entries = [entry for entry in item["questions"] if entry["answer"] is None]
+            # This adapter applies one reply to all open questions. Check the
+            # whole original reply against each prompt before making any write.
+            if any(credential_refusal.is_credential_answer(words, entry["question"]) for entry in open_entries):
+                raise credential_refusal.CredentialInputRefused()
+            for entry in open_entries:
+                entry["answer"] = text
+            return bool(open_entries)
 
     def answers_ready(self, request_id: Any) -> bool:
         """Whether a call has answered every question of the clarify loop's

@@ -700,6 +700,14 @@ def paired(monkeypatch):
     monkeypatch.setattr(notify_tool, "_taken", {})
 
 
+def test_conduit_notify_refuses_credential_text_before_it_is_kept(paired):
+    result = json.loads(notify_tool.handle({"title": "Done", "body": "API key: fake-key-value"}, session_id="s"))
+    assert result == {"ok": False, "error": "credential_input_refused",
+                      "note": "Don't share passwords, sign-in codes, or keys here. Use the approved sign-in flow."}
+    assert "fake-key-value" not in json.dumps(result)
+    assert notify_tool.take("s", "turn") is None
+
+
 def test_a_written_notification_replaces_the_replys_opening(pushed, paired):
     answer = notify_tool.handle({"title": "Report finished", "body": "All  150 products\nanalysed."}, session_id="s")
     assert '"ok": true' in answer

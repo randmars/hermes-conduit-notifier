@@ -821,6 +821,109 @@ def test_another_chat_asks_with_choices_and_the_tapped_answer_goes_back_there(on
     assert on.proposal(item)["status"] == "answered" and on.proposal(item)["answer"] == "Keep diagnosing"
 
 
+def test_native_credential_reply_is_not_kept_or_forwarded(on, hermes, home, monkeypatch):
+    monkeypatch.setattr(work, "WAKE_BATCH_S", 3600.0)
+    on.set_coordination("ask")
+    asked(home)
+    _chat_db(home, [(OTHER_CHAT, "user", "Check the branch.", None)])
+    item = call("work_propose", {"text": "Which branch?", "choices": ["Main", "Fix"]},
+                session_id=OTHER_CHAT)["id"]
+    denied = work.app_act(on.home, item, "reply_text", {"text": "password: INERT-CANARY"})
+    assert denied.get("error") == "credential_input_refused"
+    assert "INERT-CANARY" not in str(denied)
+    assert on.proposal(item)["status"] == "open" and not on.proposal(item)["answer"]
+    assert not on.outbox_rows("", "line_answer") and not batched()
+    assert work.app_act(on.home, item, "answer", {"choice": "main"})["answer"] == "Main"
+
+
+def test_proposal_answer_note_is_checked_before_truncation(on, hermes, home, monkeypatch):
+    monkeypatch.setattr(work, "WAKE_BATCH_S", 3600.0)
+    asked(home)
+    item = call("work_propose", {"text": "Which branch?", "choices": ["Main", "Fix"]},
+                session_id=OTHER_CHAT)["id"]
+    _chat_db(home, [(OTHER_CHAT, "user", "Use Main.", None)])
+    note = "ordinary words " * 35 + "password: INERT-CANARY"
+    denied = call("work_propose", {"id": item, "answer": "Main", "note": note}, session_id=OTHER_CHAT)
+    assert denied.get("error") == "credential_input_refused"
+    assert "INERT-CANARY" not in str(denied)
+    assert on.proposal(item)["status"] == "open" and not on.proposal(item)["answer"]
+    assert not on.outbox_rows("", "line_answer")
+
+
+@pytest.mark.parametrize("route", ["tap", "kept-clarify", "local-reply", "local-note", "forwarded-note"])
+def test_native_answer_uses_stored_sign_in_prompt(on, hermes, home, monkeypatch, route):
+    monkeypatch.setattr(work, "WAKE_BATCH_S", 3600.0)
+    on.set_coordination("ask")
+    _chat_db(home, [(BOT_CHAT, "user", "Use the approved flow.", None),
+                    (OTHER_CHAT, "user", "Use the approved flow.", None)])
+    local = route in {"local-reply", "local-note"}
+    kept = route == "kept-clarify"
+    item = on.proposal_add([], "What is the sign-in code?", chat=OTHER_CHAT,
+                           choices=[] if kept else ["Use approved flow", "Wait"],
+                           source="clarify" if kept else "")
+    code_shape = "000000"  # Inert numeric fixture; never a provider-issued code.
+    if route == "tap":
+        denied = work.app_act(on.home, item, "reply_text", {"text": code_shape, "prompt": "Order number?"})
+    elif kept:
+        denied = work.app_act(on.home, item, "answer", {"choice": code_shape})
+    else:
+        fields = ({"answer": code_shape, "as_text": True} if route == "local-reply"
+                  else {"answer": "Use approved flow", "note": code_shape})
+        denied = call("work_propose", {"id": item, **fields}, session_id=OTHER_CHAT if local else BOT_CHAT)
+    assert {k: denied.get(k) for k in ("ok", "id", "error", "note")} == {
+        "ok": False, "id": item, "error": "credential_input_refused",
+        "note": "Don't share passwords, sign-in codes, or keys here. Use the approved sign-in flow.",
+    }
+    assert code_shape not in str(denied)
+    assert on.proposal(item)["status"] == "open" and not on.proposal(item)["answer"]
+    assert not on.outbox_rows("", "line_answer") and not batched()
+
+    if local or route == "forwarded-note":
+        accepted = call("work_propose", {"id": item, "answer": "Use approved flow"},
+                        session_id=OTHER_CHAT if local else BOT_CHAT)
+    else:
+        accepted = work.app_act(on.home, item, "answer", {"choice": "Use approved flow"})
+    assert accepted["ok"] and accepted["id"] == item
+    assert on.proposal(item)["answer"] == "Use approved flow"
+    if not local:
+        queued, = on.outbox_rows("", "line_answer")
+        assert queued["target"] == OTHER_CHAT and code_shape not in queued["text"]
+
+
+@pytest.mark.parametrize("action,prompt,field,choices", [
+    ("reply_text", "Which order number?", "text", []),
+    ("answer", "How should we handle sign-in?", "choice", ["000000", "Wait"]),
+])
+def test_native_answer_preserves_numeric_ids_and_structured_choices(on, hermes, monkeypatch,
+                                                            action, prompt, field, choices):
+    monkeypatch.setattr(work, "WAKE_BATCH_S", 3600.0)
+    item = on.proposal_add([], prompt, chat=OTHER_CHAT, choices=choices)
+    result = work.app_act(on.home, item, action, {field: "000000"})
+    assert result["ok"] and result["id"] == item and result["answer"] == "000000"
+    assert on.proposal(item)["answer"] == "000000"
+
+
+@pytest.mark.parametrize("route", ["tap", "local-reply"])
+def test_native_answer_does_not_commit_after_prompt_reword(on, hermes, home, monkeypatch, route):
+    monkeypatch.setattr(work, "WAKE_BATCH_S", 3600.0)
+    _chat_db(home, [(OTHER_CHAT, "user", "Use the approved flow.", None)])
+    item = on.proposal_add([], "Which order number?", chat=OTHER_CHAT)
+    original = store_mod.Store.proposal_answer
+
+    def revise_before_write(store, *args, **kwargs):
+        assert store.proposal_reword(item, [], "What is the sign-in code?", choices=[])
+        return original(store, *args, **kwargs)
+
+    monkeypatch.setattr(store_mod.Store, "proposal_answer", revise_before_write)
+    if route == "tap":
+        result = work.app_act(on.home, item, "reply_text", {"text": "000000"})
+    else:
+        result = call("work_propose", {"id": item, "answer": "000000"}, session_id=OTHER_CHAT)
+    assert not result["ok"] and result["error"] == "not_now"
+    assert on.proposal(item)["status"] == "open" and not on.proposal(item)["answer"]
+    assert not on.outbox_rows("", "line_answer") and not batched()
+
+
 def test_a_question_dismissed_without_an_answer_is_told_as_no_answer(on, hermes, home, monkeypatch):
     """Dismiss takes an open question off the user's list with no answer
     (issue 3105): the chat that asked is told it was dismissed, never a

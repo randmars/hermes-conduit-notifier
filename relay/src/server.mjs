@@ -11,7 +11,7 @@ import { limitsFromEnv } from './limits.mjs';
 import { LIVE_ACTIVITIES_CAPABILITY, LiveActivities, validateRegistration, validateReport, validateToken } from './live-activities.mjs';
 import { MAPS_TOKEN_ROUTE, MAPS_TOKENS_CAPABILITY, mapsTokensFromEnv } from './maps-tokens.mjs';
 import { RING_CONTROL_ROUTE, RING_CONTROL_WAIT_MAX_MS, RING_ROUTE, RING_SESSION_MAX_CHARS, RING_SESSION_ROUTE, RING_SESSION_WAIT_MAX_MS, Rings, ringBearer, validControl, validSessionStore, validSettle } from './rings.mjs';
-import { normalizeDashboardId, preferenceDefault, RelayStore, sanitizeBatchQuestions } from './store.mjs';
+import { E2E_QUESTION_PLACEHOLDER, normalizeDashboardId, preferenceDefault, RelayStore, sanitizeBatchQuestions } from './store.mjs';
 import { TOKEN_PROOF_CAPABILITY, TokenChallenges, tokenChallengePush, tokenProofModeFromEnv } from './token-proof.mjs';
 import { CLOSE_GRANT_CLOSED, WATCH_AUDIO_CAPABILITY, WatchAudioBridges, watchAudioUpgrade } from './watch-audio.mjs';
 import { WATCH_TOOLS_CAPABILITY, WatchToolGrants, watchToolRoutes } from './watch-tools.mjs';
@@ -75,9 +75,6 @@ const E2E_ANSWER_PATTERN = new RegExp(`^${E2E_ANSWER_PREFIX.replace(/[.*+?^${}()
 const E2E_ANSWER_SHAPE = new RegExp(`^${E2E_ANSWER_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[0-9a-f]{32}\\.[A-Za-z0-9_-]{16}\\.[A-Za-z0-9_-]+$`);
 // Plaintext clarify answers, in characters (UTF-16 units) after trimming.
 const MAX_ANSWER_CHARS = 2000;
-// Stands in for question text the relay can't read, so a parked batch keeps
-// its qids (the store sanitizer drops questions without text).
-const E2E_QUESTION_PLACEHOLDER = '[encrypted]';
 
 // Hermes calls you (#449): a call request is a notification Conduit shows
 // with a Talk action (this category), about one job: `call` names it.
@@ -298,7 +295,7 @@ function main() {
       const status = Number(error?.status ?? 500);
       const code = status < 500 && error instanceof Error ? error.message : 'internal_error';
       if (status >= 500) console.error(JSON.stringify({ level: 'error', message: 'request failed', error: error instanceof Error ? error.message : String(error) }));
-      sendJson(response, status, { error: code });
+      sendJson(response, status, { error: code, ...(code === 'credential_input_refused' ? { message: CREDENTIAL_REFUSAL } : {}) });
     } finally {
       console.log(JSON.stringify({ level: 'info', method: request.method, path: safePath(request.url), status: response.statusCode, duration_ms: Date.now() - startedAt }));
     }
@@ -806,6 +803,7 @@ async function route(request, response) {
             choices: [],
             questions: event.clarify.qids.map((qid) => ({ qid, question: E2E_QUESTION_PLACEHOLDER, choices: [] })),
             deliverable: decisionDeliverable,
+            sealed: true,
           }
         : {
             id: parkedDecisionId,
@@ -908,17 +906,12 @@ async function route(request, response) {
     // payload, which the relay stamped from the AUTHENTICATED gateway —
     // never from the plugin event body). Omitting it takes the legacy
     // resolution path for pre-discriminator clients.
-    let result;
-    const responseGatewayId = cleanIdentifier(body.gateway_id, 80);
-    if (responseGatewayId) {
-      if (store.wouldRespondPendingDecision(installation.id, responseGatewayId, id, questionId, answer)) enforceDecisionBudget();
-      result = store.respondPendingDecision(installation.id, responseGatewayId, id, answer, questionId);
-    } else {
+    let targetGatewayId = cleanIdentifier(body.gateway_id, 80);
+    if (!targetGatewayId) {
       // Legacy: resolve {installation, request id} without a discriminator.
       const legacy = store.resolveLegacyRespond(installation.id, id);
       if (legacy.resolution === 'unique') {
-        if (store.wouldRespondPendingDecision(installation.id, legacy.gatewayId, id, questionId, answer)) enforceDecisionBudget();
-        result = store.respondPendingDecision(installation.id, legacy.gatewayId, id, answer, questionId);
+        targetGatewayId = legacy.gatewayId;
       } else if (legacy.resolution === 'ambiguous') {
         return sendJson(response, 400, { error: 'ambiguous_decision' });
       } else if (legacy.resolution === 'released') {
@@ -926,9 +919,25 @@ async function route(request, response) {
       } else if (legacy.resolution === 'already_answered') {
         return sendJson(response, 409, { error: 'already_answered' });
       } else {
-        result = { outcome: 'unknown' };
+        return sendJson(response, 404, { error: 'unknown_decision' });
       }
     }
+    const { sealed, prompt } = store.decisionAnswerContext(installation.id, targetGatewayId, id, questionId);
+    if (answerNeedsRefusal(answer, prompt)) {
+      return sendJson(response, 400, { error: 'credential_input_refused', message: CREDENTIAL_REFUSAL });
+    }
+    if (store.wouldRespondPendingDecision(installation.id, targetGatewayId, id, questionId, answer)) {
+      // Only the original wire envelope qualifies, not text normalized by
+      // validAnswer. The gateway still opens/authenticates it; an explicit
+      // blank batch skip contains no answer text and needs no envelope.
+      if (sealed && answer !== '' && !(body.answer === answer && E2E_ANSWER_PATTERN.test(body.answer))) {
+        return sendJson(response, 400, {
+          error: 'sealed_answer_required', message: 'Open this question in Conduit to reply. ' + CREDENTIAL_REFUSAL,
+        });
+      }
+      enforceDecisionBudget();
+    }
+    const result = store.respondPendingDecision(installation.id, targetGatewayId, id, answer, questionId);
     if (result.outcome === 'unknown') return sendJson(response, 404, { error: 'unknown_decision' });
     // Distinct from 404: the decision is live but the sender addressed a qid
     // it does not contain — the request is malformed, not the decision gone.
@@ -1673,6 +1682,7 @@ function validateEvent(body) {
         : undefined,
     };
   }
+  refuseNotificationText([body.title, body.body, body.session_title, body.profile, body.profile_name, body.place]);
   return {
     eventId,
     type: body.type,
@@ -1735,6 +1745,7 @@ function validateRoom(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   if (typeof value.link !== 'string' || !ROOM_LINK_PATTERN.test(value.link)) return undefined;
   if (typeof value.id !== 'string' || !ROOM_ID_PATTERN.test(value.id)) return undefined;
+  refuseNotificationText([value.name, value.from]);
   const name = cleanText(value.name, 120);
   const from = cleanText(value.from, 64);
   return { link: value.link, id: value.id, ...(name ? { name } : {}), ...(from ? { from } : {}) };
@@ -1765,6 +1776,7 @@ function validateCall(value) {
   }
   // A call with no session has no chat to open; the plugin never sends one.
   if (!sessionIds.length) return undefined;
+  refuseNotificationText([value.title, value.reason]);
   const title = cleanText(value.title, 120);
   const reason = cleanText(value.reason, 200);
   return { id: value.id, kind: value.kind, session_ids: sessionIds.slice(0, 4), ...(title ? { title } : {}), ...(reason ? { reason } : {}) };
@@ -1835,10 +1847,20 @@ function validateClarifyRouting(value, boundRequestId) {
 //   deliberately not vocabulary-whitelisted.
 // Anything malformed degrades to undefined and the notification ships as a
 // routing stub.
+function refuseNotificationText(fields) {
+  if (fields.some((field) => credentialText(field))) throw httpError(400, 'credential_input_refused');
+}
+
+function decisionTextFields(value) {
+  const labels = Array.isArray(value.choices) ? value.choices : [];
+  return [value.question, value.description, ...labels];
+}
+
 function validateDecision(value, eventType) {
   if (!value || typeof value !== 'object') return undefined;
   const kind = cleanText(value.kind, 40);
   if (kind === 'approval' && eventType === 'approval.needed') {
+    refuseNotificationText(decisionTextFields(value));
     const sessionKey = cleanSessionKey(value.session_key);
     const description = cleanText(value.description, 500);
     if (!sessionKey || !description) return undefined;
@@ -1852,6 +1874,12 @@ function validateDecision(value, eventType) {
     return { kind: 'approval', session_key: sessionKey, description, choices };
   }
   if (kind === 'clarify' && eventType === 'input.needed') {
+    refuseNotificationText(decisionTextFields(value));
+    if (Array.isArray(value.questions)) {
+      for (const entry of value.questions) {
+        if (entry && typeof entry === 'object') refuseNotificationText(decisionTextFields(entry));
+      }
+    }
     const requestId = typeof value.request_id === 'string' && /^[A-Za-z0-9_-]{4,128}$/.test(value.request_id)
       ? value.request_id
       : undefined;
@@ -1867,6 +1895,7 @@ function validateDecision(value, eventType) {
     // every pushed batch to its collapsed first question. Deduplication and
     // bounds are inside the shared sanitizer.
     const questions = sanitizeBatchQuestions(value.questions);
+    for (const entry of questions) refuseNotificationText(decisionTextFields(entry));
     return {
       kind: 'clarify',
       request_id: requestId,
@@ -1913,10 +1942,40 @@ function validatedToken(value, error) {
 //   long is `413 answer_too_large`; one whose ciphertext is too short to
 //   hold its tag is `400 invalid_answer`.
 // - Anything else, including plaintext that merely starts like one, is an
-//   ordinary answer (the plugin of an encrypted pairing rejects it): control
+//   ordinary answer (not accepted on sealed decisions): control
 //   characters become spaces and it is trimmed; over MAX_ANSWER_CHARS it is
 //   `413 answer_too_large`. Empty once trimmed, it is `400 invalid_answer`,
 //   unless `blank` allows it: one question of a batch left blank.
+const CREDENTIAL_REFUSAL = "Don't share passwords, sign-in codes, or keys here. Use the approved sign-in flow.";
+
+// Mirrors credential_refusal.py (the reference): high-confidence labelled
+// secrets only, so ordinary IDs, numeric choices and labels still pass.
+const LABELED_SECRET = new RegExp(
+  '\\b(?:password|passcode|passphrase|api[ _-]?key|access[ _-]?(?:key|token)|secret(?:[ _-]?key)?|'
+  + 'private[ _-]?key|auth(?:entication)?[ _-]?token|bearer[ _-]?token|session[ _-]?token|'
+  + 'sign[ _-]?in[ _-]?(?:code|token)|verification[ _-]?code|one[ _-]?time[ _-]?(?:code|password)|otp)\\b'
+  + '(?:[ \\t]*[:=][ \\t]*|[ \\t]+is[ \\t]+)[`"\']?'
+  + '(?=[^\\s`"\']{4,})(?=[^\\s`"\']*[0-9_@!#$%+./-])[^\\s`"\']+',
+  'i',
+);
+const PEM_PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const BARE_CODE = /^\s*\d{6,8}\s*$/;
+const SIGN_IN_CONTEXT = /\b(?:sign[ -]?in|log[ -]?in|login|verification|one[ -]?time|two[ -]?factor|2fa|mfa|auth(?:entication)?)\b/i;
+
+function credentialText(value, { signInContext = false } = {}) {
+  if (typeof value !== 'string') return false;
+  if (LABELED_SECRET.test(value) || PEM_PRIVATE_KEY.test(value)) return true;
+  return signInContext && BARE_CODE.test(value);
+}
+
+// A bare 6-8 digit code is refused only when the STORED original question
+// (never the submitted body) is a sign-in prompt. Sealed answers are opaque
+// and a sealed decision stores no question text, so neither is inspected.
+function answerNeedsRefusal(answer, promptContext) {
+  if (answer === '' || E2E_ANSWER_PATTERN.test(answer)) return false;
+  return credentialText(answer, { signInContext: SIGN_IN_CONTEXT.test(promptContext ?? '') });
+}
+
 function validAnswer(value, { blank = false } = {}) {
   if (typeof value !== 'string') throw httpError(400, 'invalid_answer');
   if (E2E_ANSWER_SHAPE.test(value)) {

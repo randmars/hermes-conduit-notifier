@@ -21,6 +21,7 @@ import time
 from typing import Any, Callable
 
 from . import call_watches, calls, client
+from .credential_refusal import CredentialInputRefused, refusal
 
 logger = logging.getLogger("hermes.plugins.conduit_push")
 
@@ -162,6 +163,8 @@ def _handle(args: Any, session_id: Any, is_child: Callable[[Any], bool],
                              "put the news in your reply.")}
     try:
         calls.tool_watch(session, reason, asked=asked)
+    except CredentialInputRefused:
+        return refusal()
     except ValueError as error:
         if str(error) == "calls_off":
             # Off as a whole ("Hermes can call me") or only this kind of call.

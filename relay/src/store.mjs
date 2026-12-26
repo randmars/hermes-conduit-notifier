@@ -667,7 +667,7 @@ export class RelayStore {
     return anyReleased ? { resolution: 'released' } : { resolution: 'already_answered' };
   }
 
-  savePendingDecision({ id, installationId, gatewayId, question, choices, questions, deliverable = true }) {
+  savePendingDecision({ id, installationId, gatewayId, question, choices, questions, deliverable = true, sealed = false }) {
     const key = RelayStore.decisionKey(installationId, gatewayId, id);
     this.assertPendingDecisionCapacity(installationId, key);
     if (this.data.pendingDecisions[key]) return false;
@@ -680,6 +680,7 @@ export class RelayStore {
       gatewayId,
       question: String(question ?? ''),
       choices: Array.isArray(choices) ? choices.map(String) : [],
+      sealed,
       // Shared sanitizer (also applied at the relay trust boundary): a
       // malformed push must never park an oversized or malformed batch.
       questions: sanitizeBatchQuestions(questions),
@@ -726,6 +727,22 @@ export class RelayStore {
     if (!batchQuestions.some((question) => question.qid === target)) return false;
     const answers = decision.answers ?? {};
     return !Object.hasOwn(answers, target);
+  }
+
+  // Answer requirements come from the parked decision, never the device.
+  decisionAnswerContext(installationId, gatewayId, id, questionId = '') {
+    const decision = this.liveDecision(installationId, gatewayId, id);
+    if (!decision) return {};
+    const questions = decisionQuestions(decision);
+    // Rows parked before the flag existed used this exact placeholder shape.
+    const sealed = decision.sealed ?? (decision.question === E2E_QUESTION_PLACEHOLDER
+      && decision.choices?.length === 0
+      && questions.every((entry) => entry.question === E2E_QUESTION_PLACEHOLDER && entry.choices?.length === 0));
+    if (sealed) return { sealed: true };
+    const text = questions.length
+      ? (questions.find((question) => question.qid === (questionId || questions[0].qid))?.question ?? '')
+      : decision.question;
+    return { prompt: text };
   }
 
   respondPendingDecision(installationId, gatewayId, id, answer, questionId = '') {
@@ -926,6 +943,9 @@ export function preferenceDefault(key) {
 function preferencesEqual(left, right) {
   return Object.keys(defaultPreferences).every((key) => left?.[key] === right?.[key]);
 }
+
+// The relay parks sealed question IDs with this text, not the real prompt.
+export const E2E_QUESTION_PLACEHOLDER = '[encrypted]';
 
 // Batch decision bounds — mirror the plugin's sanitizer so a malformed push
 // can never park an oversized batch. Protocol/store maximum only: an
