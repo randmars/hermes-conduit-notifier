@@ -277,6 +277,23 @@ def test_provisioned_pairings_always_encrypt(monkeypatch):
     assert "e2e" in sent[0]
 
 
+def test_sensitive_nested_notification_is_refused_before_queue_or_sealing(monkeypatch):
+    sent = _capture(monkeypatch, _state())
+    questions = [{"qid": "12345678", "question": "Color?", "choices": ["Red", "Blue"]},
+                 {"qid": "q2", "question": "Size?", "choices": ["Small"]}]
+    ordinary = _clarify_event(questions=questions)
+    client.send_now(ordinary)
+    inner = e2e.open_event(sent[0], _keys(), installation_id=INSTALLATION, gateway_id=GATEWAY)
+    assert inner["decision"] == ordinary["decision"]
+    blocked = _clarify_event(questions=[questions[0], {**questions[1], "question": "private key: INERT-CANARY"}])
+    monkeypatch.setattr(client, "paired_devices", lambda: pytest.fail("must refuse before queueing"))
+    assert client.enqueue(blocked) is False
+    with pytest.raises(ValueError, match="approved sign-in flow") as error:
+        client.send_now(blocked)
+    assert "INERT-CANARY" not in str(error.value)
+    assert len(sent) == 1
+
+
 def test_redaction_still_applies_before_encryption(monkeypatch):
     sent = _capture(monkeypatch, _state(redact_content=True, redact_key="k"))
     client.send_now(_clarify_event())

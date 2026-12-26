@@ -783,6 +783,41 @@ def test_a_written_answer_answers_a_question_no_call_follows(tmp_path):
     assert store.take_answers("conduit-push-a") == {"q1": "B, and call it Den", "q2": "B, and call it Den"}
 
 
+@pytest.mark.parametrize("answer", ["session token: INERT-CANARY", "12345678"])
+def test_spoken_and_written_sign_in_answers_leave_call_store_open(tmp_path, answer):
+    store = _store(tmp_path, enabled=True, alerts=True)
+    store.note_waiting("s1", "question", request_id="conduit-push-a", questions=[
+        {"qid": "12345678", "question": "Which job?", "choices": ["A", "B"]},
+        {"qid": "q2", "question": "Sign-in code?", "choices": ["Use browser"]}])
+    before = store.path.read_bytes()
+    refused = store.answer_waiting("s1", answer=answer, question=2)
+    assert refused["status"] == "refused"
+    assert "approved sign-in flow" in refused["message"] and answer not in refused["message"]
+    with pytest.raises(ValueError, match="approved sign-in flow") as error:
+        store.answer_in_writing("s1", answer)
+    assert answer not in str(error.value)
+    assert store.path.read_bytes() == before
+    assert store.take_answers("conduit-push-a") is None
+    assert store.answer_waiting("s1", answer="12345678", question=1)["answer"] == "12345678"
+    assert store.answer_in_writing("s1", "Use browser")
+    assert store.take_answers("conduit-push-a") == {"12345678": "12345678", "q2": "Use browser"}
+
+
+def test_refused_written_answer_does_not_fall_back_to_the_work_outbox(tmp_path):
+    from types import SimpleNamespace
+    from conduit_push import calls, work_tool
+
+    store = calls._store(tmp_path)
+    store.note_waiting("s1", "question", request_id="conduit-push-a", questions=[
+        {"qid": "q0", "question": "Sign-in code?", "choices": ["Use browser"]}])
+    work = SimpleNamespace(status="needs_you", session_id="s1", ref="W1", title="Test decision")
+    # Only the home is available: any attempt at outbox or broker activity fails.
+    result = work_tool._deliver(SimpleNamespace(home=tmp_path), None, work, "12345678", "auto", answer="12345678")
+    assert result["error"] == "credential_input_refused"
+    assert "approved sign-in flow" in result["note"] and "12345678" not in str(result)
+    assert store.take_answers("conduit-push-a") is None
+
+
 def test_a_written_answer_leaves_approvals_and_other_chats_alone(tmp_path):
     store = _store(tmp_path)
     store.note_waiting("s1", "approval", description="Delete the backups", command="rm -rf /backups")

@@ -490,6 +490,23 @@ def test_a_batch_completed_across_devices_releases_a_paused_pairing_too(home, mo
     assert ("DELETE", f"{PHONE}.gw-1.secret") in calls
 
 
+def test_a_credential_refusal_keeps_safe_siblings_across_pairings(home, monkeypatch):
+    _write_pairings(home)
+    released = []
+
+    def relay(url, *, method, credential):
+        assert method == "GET"
+        if credential.startswith(PHONE):
+            return {"status": "pending", "answers": {"q0": "Red", "q1": "12345678"}, "remaining": ["q2"]}
+        return {"status": "pending", "answers": {"q2": "Small"}, "remaining": ["q0", "q1"]}
+
+    monkeypatch.setattr(client, "request_json", relay)
+    monkeypatch.setattr(client, "_release_elsewhere", lambda *args: released.append(args))
+    result = client.poll_decision("clarify:9", prompts={"q0": "Color?", "q1": "Sign-in code?", "q2": "Size?"})
+    assert result == {"status": "pending", "answers": {"q0": "Red", "q2": "Small"}, "remaining": ["q1"]}
+    assert not released
+
+
 def test_a_hand_pairing_stands_when_its_removed_mark_cannot_be_cleared(home, monkeypatch):
     tried = []
 

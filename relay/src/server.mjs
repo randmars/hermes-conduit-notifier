@@ -298,7 +298,7 @@ function main() {
       const status = Number(error?.status ?? 500);
       const code = status < 500 && error instanceof Error ? error.message : 'internal_error';
       if (status >= 500) console.error(JSON.stringify({ level: 'error', message: 'request failed', error: error instanceof Error ? error.message : String(error) }));
-      sendJson(response, status, { error: code });
+      sendJson(response, status, { error: code, ...(code === 'credential_input_refused' ? { message: CREDENTIAL_REFUSAL } : {}) });
     } finally {
       console.log(JSON.stringify({ level: 'info', method: request.method, path: safePath(request.url), status: response.statusCode, duration_ms: Date.now() - startedAt }));
     }
@@ -1683,9 +1683,7 @@ function validateEvent(body) {
         : undefined,
     };
   }
-  if ([body.title, body.body, body.session_title].some(credentialText)) {
-    throw httpError(400, 'credential_input_refused');
-  }
+  refuseNotificationText([body.title, body.body, body.session_title, body.profile, body.profile_name, body.place]);
   return {
     eventId,
     type: body.type,
@@ -1848,10 +1846,20 @@ function validateClarifyRouting(value, boundRequestId) {
 //   deliberately not vocabulary-whitelisted.
 // Anything malformed degrades to undefined and the notification ships as a
 // routing stub.
+function refuseNotificationText(fields) {
+  if (fields.some((field) => credentialText(field))) throw httpError(400, 'credential_input_refused');
+}
+
+function decisionTextFields(value) {
+  const labels = Array.isArray(value.choices) ? value.choices : [];
+  return [value.question, value.description, ...labels];
+}
+
 function validateDecision(value, eventType) {
   if (!value || typeof value !== 'object') return undefined;
   const kind = cleanText(value.kind, 40);
   if (kind === 'approval' && eventType === 'approval.needed') {
+    refuseNotificationText(decisionTextFields(value));
     const sessionKey = cleanSessionKey(value.session_key);
     const description = cleanText(value.description, 500);
     if (!sessionKey || !description) return undefined;
@@ -1865,6 +1873,12 @@ function validateDecision(value, eventType) {
     return { kind: 'approval', session_key: sessionKey, description, choices };
   }
   if (kind === 'clarify' && eventType === 'input.needed') {
+    refuseNotificationText(decisionTextFields(value));
+    if (Array.isArray(value.questions)) {
+      for (const entry of value.questions) {
+        if (entry && typeof entry === 'object') refuseNotificationText(decisionTextFields(entry));
+      }
+    }
     const requestId = typeof value.request_id === 'string' && /^[A-Za-z0-9_-]{4,128}$/.test(value.request_id)
       ? value.request_id
       : undefined;
@@ -1880,6 +1894,7 @@ function validateDecision(value, eventType) {
     // every pushed batch to its collapsed first question. Deduplication and
     // bounds are inside the shared sanitizer.
     const questions = sanitizeBatchQuestions(value.questions);
+    for (const entry of questions) refuseNotificationText(decisionTextFields(entry));
     return {
       kind: 'clarify',
       request_id: requestId,

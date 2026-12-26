@@ -29,6 +29,20 @@ const approvalDecision = {
   choices: ['once', 'deny'],
 };
 
+test('blocks nested decision content before preview rendering and keeps ordinary routing', () => {
+  const event = { type: 'input.needed', event_id: 'input:12345678', title: 'Decision', body: 'Choose a color' };
+  const questions = [{ qid: '12345678', question: 'Color?', choices: ['Red', 'Blue'] },
+    { qid: 'q2', question: 'Size?', choices: ['Small'] }];
+  const preview = (items) => notificationFor(validateEvent({ ...event,
+    decision: { ...clarifyDecision, questions: items } }), preferences).payload.body.conduit.decision;
+  assert.equal(preview(questions).request_id, clarifyDecision.request_id);
+  assert.equal(preview(questions).questions[0].qid, '12345678');
+  assert.deepEqual(preview(questions).questions[0].choices, ['Red', 'Blue']);
+  for (const extra of [{ question: 'private key: INERT-CANARY' }, { choices: ['session token: INERT-CANARY'] }]) {
+    assert.throws(() => preview([questions[0], { ...questions[1], ...extra }]), /credential_input_refused/);
+  }
+});
+
 test('notificationFor embeds the decision in body.conduit only; top-level stays routing-only', () => {
   const event = {
     eventId: 'approval:12345678',

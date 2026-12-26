@@ -2776,8 +2776,23 @@ test('credential refusal on the real answer path uses stored prompt context, sin
     const assertRefused = (result, ...secrets) => {
       assert.equal(result.status, 400);
       assert.equal(result.json.error, 'credential_input_refused');
+      assert.match(result.json.message, /approved sign-in flow/);
       for (const secret of secrets) assert.ok(!JSON.stringify(result.json).includes(secret), 'no preview leak');
     };
+
+    const nestedId = 'conduit-push-refuse-nested';
+    const nestedEvent = 'input:refuse-nested001';
+    const nested = { question: 'Which color?', questions: [
+      { qid: '12345678', question: 'Which color?', choices: ['Red', 'Blue'] },
+      { qid: 'q1', question: 'private key: INERT-CANARY' },
+    ] };
+    assertRefused(await push(nestedId, nestedEvent, nested), 'INERT-CANARY');
+    const notParked = await api(baseUrl, `/v1/decisions/${nestedId}`, { credential: gatewayCredential });
+    assert.notEqual(notParked.json?.status, 'pending');
+    nested.questions[1].question = 'Which size?';
+    assert.equal((await push(nestedId, nestedEvent, nested)).status, 202);
+    const cleanRetry = await api(baseUrl, `/v1/decisions/${nestedId}`, { credential: gatewayCredential });
+    assert.deepEqual(cleanRetry.json.remaining, ['12345678', 'q1']);
 
     // Single sign-in question: a bare code is refused, the decision stays
     // pending, the refusal echoes nothing, and a corrected retry is accepted.

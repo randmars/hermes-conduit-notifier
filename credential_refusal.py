@@ -18,9 +18,22 @@ _LABELED_SECRET = re.compile(
     r"(?=[^\s`\"']{4,})(?=[^\s`\"']*[0-9_@!#$%+./-])[^\s`\"']+",
     re.IGNORECASE,
 )
+_SIGN_IN_PROMPT = re.compile(
+    r"\b(?:sign[ -]?in|log[ -]?in|login|verification|one[ -]?time|two[ -]?factor|2fa|mfa|auth(?:entication)?)\b",
+    re.I,
+)
 _BARE_CODE = re.compile(r"^\s*[0-9]{6,8}\s*$")
 _PEM_PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 
+
+
+class CredentialInputRefused(ValueError):
+    def __init__(self) -> None:
+        super().__init__(REFUSAL_COPY)
+
+
+def is_credential_answer(value: Any, prompt: Any) -> bool:
+    return is_credential_input(value, sign_in_context=isinstance(prompt, str) and bool(_SIGN_IN_PROMPT.search(prompt)))
 
 
 def refusal() -> dict[str, Any]:

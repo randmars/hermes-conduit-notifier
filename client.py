@@ -37,7 +37,8 @@ except ImportError:  # everything but Windows
 from hermes_constants import get_hermes_home
 
 from . import e2e, link_status
-from .credential_refusal import ERROR as CREDENTIAL_INPUT_REFUSED, REFUSAL_COPY, refuse_if_credential_input
+from .credential_refusal import ERROR as CREDENTIAL_INPUT_REFUSED
+from .credential_refusal import CredentialInputRefused, REFUSAL_COPY, is_credential_answer, is_credential_input
 from .events import PLUGIN_VERSION, redact_event
 from . import push_proxy
 from .keep_alive import KeepAliveHTTPSHandler
@@ -544,7 +545,7 @@ def enqueue(event: dict[str, Any]) -> bool:
     on this event, so a drop has to fall back to the native clarify path
     instead of polling an answer that can never arrive.
     """
-    if _stopped.is_set():
+    if _stopped.is_set() or _notification_has_credential(event):
         return False
     # Every device the profile is paired with gets it (hermes-conduit#2758),
     # each through its own pairing; MAIN_ONLY events only the main one. A
@@ -646,8 +647,30 @@ def set_redact_content(enabled: bool) -> bool:
     return update_state(switch)
 
 
+def _notification_has_credential(event: dict[str, Any]) -> bool:
+    fields = ("title", "body", "session_title", "profile", "profile_name", "place", "headline", "title_label")
+    if any(is_credential_input(event.get(field)) for field in fields):
+        return True
+    decision = event.get("decision")
+    if not isinstance(decision, dict):
+        return False
+    batch = decision.get("questions")
+    entries = [decision, *(batch if isinstance(batch, list) else [])]
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if any(is_credential_input(entry.get(field)) for field in ("question", "description")):
+            return True
+        choices = entry.get("choices")
+        if isinstance(choices, list) and any(is_credential_input(choice) for choice in choices):
+            return True
+    return False
+
+
 def build_outgoing(event: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     """The event exactly as it is sent to the relay for this pairing."""
+    if _notification_has_credential(event):
+        raise CredentialInputRefused()
     # Redaction (the user's explicit choice) applies first, then a pairing
     # that provisioned end-to-end encryption seals whatever content is left.
     return _sealed(_redacted(event, _with_profile_privacy(state)), state)
@@ -811,25 +834,31 @@ def poll_decision(request_id: str, *, prompts: dict[str, str] | None = None) -> 
     if not found:
         raise error or RuntimeError("No pairing answered.")
     pending = [status for status in found if isinstance(status, dict) and status.get("status") == "pending"]
+    refused = [status for status in found if isinstance(status, dict) and status.get("status") == CREDENTIAL_INPUT_REFUSED]
+    # Refused answers supply only their validated siblings, never a relay's
+    # remaining list (it may already have consumed the invalid response).
+    safe_siblings = {qid: value for status in refused for qid, value in status.get("answers", {}).items()}
     if not pending:
-        return found[0]
-    combined = _combined_pending(pending)
+        if refused and safe_siblings:
+            return {**refused[0], "answers": safe_siblings}
+        return refused[0] if refused else found[0]
+    combined = _combined_pending(pending, safe_siblings)
     if combined.get("status") == "answered":
         _release_elsewhere(request_id, _decision_devices(include_paused=True))
     return combined
 
 
-def _combined_pending(pending: list[dict[str, Any]]) -> dict[str, Any]:
+def _combined_pending(pending: list[dict[str, Any]], siblings: dict[str, Any]) -> dict[str, Any]:
     """One wait from every device that has the question pending
     (hermes-conduit#2758): a device whose card can be answered speaks for
     them over one whose can't, and a batch answered partly on one device and
     partly on another keeps every answer, completing once together they
     cover every question."""
-    if len(pending) == 1:
+    if len(pending) == 1 and not siblings:
         return pending[0]
     base = next((status for status in pending if status.get("deliverable") is not False), pending[0])
     combined = dict(base)
-    answers: dict[str, Any] = {}
+    answers = dict(siblings)
     remaining: list[Any] | None = None
     for status in pending:
         if isinstance(status.get("answers"), dict):
@@ -884,12 +913,6 @@ def _cancel_with(state: dict[str, Any], request_id: str) -> bool:
         return False
 
 
-_SIGN_IN_PROMPT = re.compile(
-    r"\b(?:sign[ -]?in|log[ -]?in|login|verification|one[ -]?time|two[ -]?factor|2fa|mfa|auth(?:entication)?)\b",
-    re.I,
-)
-
-
 def opened_answers(status: dict[str, Any], state: dict[str, Any], request_id: str, *,
                    prompts: dict[str, str] | None = None) -> dict[str, Any]:
     """Decrypts the answers in a relay poll result for an E2E pairing.
@@ -907,7 +930,7 @@ def opened_answers(status: dict[str, Any], state: dict[str, Any], request_id: st
     # prompts, never text supplied by the respondent or returned by the relay.
     def refused(value, qid):
         prompt = (prompts or {}).get(qid, "")
-        return refuse_if_credential_input(value, sign_in_context=bool(_SIGN_IN_PROMPT.search(prompt))) is not None
+        return is_credential_answer(value, prompt)
 
     def checked(data):
         blocked = refused(data.get("answer"), "")
