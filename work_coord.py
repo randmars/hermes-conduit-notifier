@@ -29,7 +29,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import stamps, work_store
+from . import item_decisions, stamps, work_store
 from .sqlite_reads import bounded_read, reader_slot
 
 logger = logging.getLogger(__name__)
@@ -759,6 +759,10 @@ SCHEMA = {
                     "description": "Required: two to four short, specific options (a yes or no written out); "
                                    "the user can also type their own answer."},
         "recommended": {"type": "string", "description": "The choice you recommend, one of choices."},
+        "decision_scope": {"type": "object", "additionalProperties": False,
+                           "description": "Bot Chat only. Record-only exact decision, never approval. Supply stable source identifiers, not labels or guessed revisions. A recorded result must not be asked again or treated as authorization.",
+                           "properties": {key: {"type": "string"} for key in item_decisions.FIELDS},
+                           "required": list(item_decisions.FIELDS)},
         "going_ahead": {"type": "boolean",
                         "description": "You carry on with your recommendation until they answer (Auto only, "
                                        "never for a step that can't be undone)."},
@@ -1063,7 +1067,8 @@ def _asked_lines(rows: list[dict], ago: Callable[[float], str], chat_titles: Opt
     return "\n".join([head, *lines, rule])
 
 
-def propose(home: Path, store: work_store.Store, args: dict, session_id: Any, chat: str = "") -> dict:
+def propose(home: Path, store: work_store.Store, args: dict, session_id: Any, chat: str = "", *,
+            before_create=lambda: None) -> dict:
     """work_propose, from the Bot Chat or, with ``chat`` (its session),
     from another chat of the bot's, whose question is about no workstream
     and whose answer goes back to that chat."""
@@ -1071,6 +1076,18 @@ def propose(home: Path, store: work_store.Store, args: dict, session_id: Any, ch
     if denied:
         return denied
     withdraw = str(args.get("withdraw") or "").strip().upper()
+    if "decision_scope" in args:
+        if chat or any(key in args for key in ("id", "answer", "withdraw", "replaces", "going_ahead", "ref", "refs", "new", "note", "as_text")):
+            return {"ok": False, "error": "invalid", "note": "Exact decisions are record-only Bot Chat questions."}
+        refused = too_long_refusal(args.get("text"))
+        if refused is not None:
+            return refused
+        text = _short(args.get("text"), PROPOSAL_CHARS)
+        choices, recommended, refused = _choices(args)
+        if refused or not text or not choices or len(set(choices)) != len(choices):
+            return refused or {"ok": False, "error": "invalid", "note": "Supply a question and distinct options."}
+        return item_decisions.propose(store, args["decision_scope"], text, choices, recommended,
+                                      before_create=before_create, max_open=MAX_OPEN_QUESTIONS_PER_CHAT)
     if withdraw:
         if not _PROPOSAL.fullmatch(withdraw):
             return {"ok": False, "error": "missing", "note": "withdraw is the open question's id (P1)."}
@@ -1145,7 +1162,8 @@ def propose(home: Path, store: work_store.Store, args: dict, session_id: Any, ch
         if not _PROPOSAL.fullmatch(replaces):
             return {"ok": False, "error": "missing", "note": "replaces is the open question's id (P1)."}
         asked = store.proposal(replaces)
-        if asked is None or asked["status"] != "open" or (asked.get("chat") or "") != chat:
+        if (asked is None or asked["status"] != "open" or (asked.get("chat") or "") != chat
+                or asked.get("decision_binding")):
             return {"ok": False, "id": replaces, "error": "no_such_proposal",
                     "note": f"There's no open {replaces}. Your note lists the open ones."}
         # A reworded question keeps the work it covered; work it adds is held
@@ -1351,6 +1369,9 @@ def question_card(row: dict, titles: Optional[dict[str, str]] = None) -> dict:
     actions = (([APP_DISMISS] if notice else
                 ([APP_PICK] if choices or free_answer(row) else list(APP_ANSWERS)) + [APP_TEXT, APP_DISMISS])
                if row["status"] == "open" else [])
+    decision = row.get("decision_binding") and row.get("source") == item_decisions.SOURCE
+    if decision:
+        actions = ["record_decision"] if row["status"] in ("open", "recorded") else []
     # Older apps read ref and title: the first workstream, and every title.
     return {"id": row["id"], "kind": "proposal", "ref": row["ref"], "refs": refs,
             "title": " · ".join(title for title in (titles.get(ref, "") for ref in refs) if title),
@@ -1358,7 +1379,9 @@ def question_card(row: dict, titles: Optional[dict[str, str]] = None) -> dict:
             "answer": row["answer"], "answered_at": row["answered_at"], "why": [], "actions": actions,
             "choices": choices, "recommended": row.get("recommended") or "",
             "going_ahead": bool(row.get("going_ahead")), "chat": row.get("chat") or "",
-            "source": row.get("source") or "", **({"notice": True} if notice else {})}
+            "source": row.get("source") or "", **({"notice": True} if notice else {}),
+            **({"decision_scope": json.loads(row["source_id"]), "decision_binding": row["decision_binding"],
+                "decision_profile": row["decision_profile"], "authorizes_execution": False} if decision else {})}
 
 
 def app_items(store: work_store.Store, titles: Optional[dict[str, str]] = None,

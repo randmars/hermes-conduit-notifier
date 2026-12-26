@@ -316,7 +316,7 @@ def _unexpected(route: str, exc: Exception, feature: str = "Gemini Live") -> HTT
                          headers={"Cache-Control": "no-store"})
 
 
-async def _read_json_body(request: Request, max_bytes: int = SEARCH_MAX_BODY_BYTES) -> Any:
+async def _read_json_body(request: Request, max_bytes: int = SEARCH_MAX_BODY_BYTES, *, unique_keys: bool = False) -> Any:
     no_store = {"Cache-Control": "no-store"}
     # Read with a hard cap, chunked bodies included, so an oversized body is
     # refused without buffering it.
@@ -332,6 +332,13 @@ async def _read_json_body(request: Request, max_bytes: int = SEARCH_MAX_BODY_BYT
         if len(raw) > max_bytes:
             raise HTTPException(status_code=413, detail="Request body is too large", headers=no_store)
     try:
+        if unique_keys:
+            def unique(pairs):
+                obj = dict(pairs)
+                if len(obj) != len(pairs):
+                    raise ValueError("duplicate JSON member")
+                return obj
+            return json.loads(bytes(raw), object_pairs_hook=unique)
         if len(raw) > 1_000_000:
             # A file upload's body: parse it off the event loop.
             return await asyncio.to_thread(json.loads, bytes(raw))

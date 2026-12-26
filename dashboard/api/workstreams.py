@@ -12,12 +12,14 @@ copy of work_tool Hermes loaded for that bot, whose hooks see its turns.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
-from . import core
+from . import core, waiting
 
 router = core.router
 
@@ -190,6 +192,51 @@ async def post_workstreams_call_ended(request: Request, response: Response, prof
         _workstream_actions_limiter)
 
 
+def _decision_operator(request: Request) -> str:
+    # Broad dashboard/IPC admission alone is not a first-party operator event.
+    # Only the verified native principal or the dashboard's signed-in owner.
+    grant = getattr(request.state, "native_http_principal", None)
+    session = getattr(request.state, "session", None)
+    provider = getattr(session, "provider", "")
+    user = getattr(session, "user_id", "")
+    if isinstance(grant, dict) and grant.get("purpose") == "native-http" and grant.get("profile_id"):
+        actor = "native-http-owner"  # same-user, profile-bound grant issued by Hermes
+    elif not grant and provider and provider != "session-token" and user:
+        actor = json.dumps([provider, getattr(session, "issuer", ""), user], separators=(",", ":"))
+    else:
+        actor = ""
+    if not actor or not waiting._native_admitted(request):
+        raise HTTPException(status_code=401, detail="First-party operator required", headers={"Cache-Control": "no-store"})
+    if request.headers.get("content-type", "").split(";", 1)[0].lower() != "application/json":
+        raise HTTPException(status_code=415, detail="Expected JSON", headers={"Cache-Control": "no-store"})
+    return actor
+
+
+def _decision_call(request: Request, body: Any, ref: Optional[str] = None, *, actor: str) -> dict:
+    home = core._calls_home()
+    binding = core._native_ticket_home(request)
+    if binding is not None and (not binding or Path(binding).resolve() != home.resolve()):
+        raise core.TokenError(403, core.CONDUIT_PROFILE_TICKET_REASON)
+    decisions = core._plugin_package_module("item_decisions")
+    store = decisions.work_store.Store(home)
+    if ref is not None:
+        return decisions.record(store, ref, body, actor=actor)
+    if not isinstance(body, dict) or set(body) != {"scope", "profile"}:
+        return {"ok": False, "error": "invalid"}
+    if body["profile"] != decisions.work_broker.profile_of(home):
+        return {"ok": False, "error": "not_now"}
+    return decisions.status(store, body["scope"])
+
+
+@router.post("/workstreams/item-decision-status")
+async def post_item_decision_status(request: Request, response: Response, profile: Optional[str] = None):
+    response.headers["Cache-Control"] = "no-store"
+    actor = _decision_operator(request)
+    profile = await core._conduit_route_profile_no_store(request, profile)
+    body = await core._read_json_body(request, 8192, unique_keys=True)
+    return await _workstreams_route("item decision status", profile, lambda: _decision_call(request, body, actor=actor))
+
+
 @router.post("/workstreams/{ref}/{action}")
 async def post_workstream_action(ref: str, action: str, request: Request, response: Response,
                                  profile: Optional[str] = None) -> Any:
@@ -213,6 +260,12 @@ async def post_workstream_action(ref: str, action: str, request: Request, respon
     (the Bot Chat, or the question's ``chat``) as a work update it acts on;
     the answer has ``id`` and ``status``."""
     response.headers["Cache-Control"] = "no-store"
+    if action == "record_decision":
+        actor = _decision_operator(request)
+        profile = await core._conduit_route_profile_no_store(request, profile)
+        body = await core._read_json_body(request, 8192, unique_keys=True)
+        return await _workstreams_route("record item decision", profile, lambda: _decision_call(request, body, ref, actor=actor),
+                                        _workstream_actions_limiter)
     profile = await core._conduit_route_profile_no_store(request, profile)
     body = await core._read_json_body(request, WORKSTREAMS_MAX_BODY_BYTES)
     if not isinstance(body, dict):

@@ -180,6 +180,18 @@ CREATE TABLE IF NOT EXISTS proposals (
     created_at REAL NOT NULL,
     answered_at REAL NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS item_decision_events (
+    event_id TEXT PRIMARY KEY,
+    proposal_id TEXT NOT NULL REFERENCES proposals(id),
+    profile TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    choice TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    replaces_event_id TEXT UNIQUE REFERENCES item_decision_events(event_id),
+    recorded_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS item_decision_events_proposal ON item_decision_events(proposal_id);
+CREATE INDEX IF NOT EXISTS item_decision_events_scope ON item_decision_events(scope);
 CREATE TABLE IF NOT EXISTS live_questions (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -214,7 +226,8 @@ _ADDED_PROPOSAL_COLUMNS = (("also", "TEXT NOT NULL DEFAULT ''"), ("new", "TEXT N
                            ("going_ahead", "INTEGER NOT NULL DEFAULT 0"),
                            # "clarify": a clarify question that ran out unanswered, kept;
                            # ``source_id`` is its card's request id.
-                           ("source", "TEXT NOT NULL DEFAULT ''"), ("source_id", "TEXT NOT NULL DEFAULT ''"))
+                           ("source", "TEXT NOT NULL DEFAULT ''"), ("source_id", "TEXT NOT NULL DEFAULT ''"),
+                           ("decision_binding", "TEXT NOT NULL DEFAULT ''"), ("decision_profile", "TEXT NOT NULL DEFAULT ''"))
 # Who can start a job of their own that's kept here too (M5): a call's
 # job runs as the call says, never under the coordinator's limit.
 CALL_VIA = ("phone", "watch")
@@ -978,6 +991,15 @@ class Store:
 
     # What the Bot Chat asked the user (work_propose)
 
+    @staticmethod
+    def _allocate_proposal_id(con: sqlite3.Connection, number: Optional[int]) -> str:
+        if number is None:
+            row = con.execute("SELECT value FROM meta WHERE key = 'next_P'").fetchone()
+            number = int(row["value"]) if row else 1
+            con.execute("INSERT INTO meta (key, value) VALUES ('next_P', ?) ON CONFLICT(key) DO UPDATE SET value = ?",
+                        (str(number + 1), str(number + 1)))
+        return "P" + str(number)
+
     def proposal_add(self, refs: Any, text: str, new: str = "", *, chat: str = "",
                      choices: Optional[list[str]] = None, recommended: str = "", going_ahead: bool = False,
                      source: str = "", source_id: str = "") -> str:
@@ -989,11 +1011,7 @@ class Store:
         refs = [refs] if isinstance(refs, str) else list(refs or ())
         number = _fleet_number(self.home)
         with self._db() as con:
-            if number is None:
-                row = con.execute("SELECT value FROM meta WHERE key = 'next_P'").fetchone()
-                number = int(row["value"]) if row else 1
-                con.execute("INSERT INTO meta (key, value) VALUES ('next_P', ?) ON CONFLICT(key) DO UPDATE SET value = ?",
-                            (str(number + 1), str(number + 1)))
+            item = self._allocate_proposal_id(con, number)
             # Concurrent retries of a normal question share the open row. Do not
             # combine separate jobs, held approvals or authenticated continuations.
             if not source or source in ('kanban', 'kanban-ready-needs-you', 'kanban-reviewed-decision'):
@@ -1006,9 +1024,9 @@ class Store:
                     return same["id"]
             con.execute("INSERT INTO proposals (id, ref, also, text, new, created_at, chat, choices, recommended, "
                         "going_ahead, source, source_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (f"P{number}", refs[0] if refs else "", " ".join(refs[1:]), text, new, time.time(), chat,
+                        (item, refs[0] if refs else "", " ".join(refs[1:]), text, new, time.time(), chat,
                          json.dumps(list(choices or [])), recommended, int(bool(going_ahead)), source, source_id))
-        return f"P{number}"
+        return item
 
     def proposal_reword(self, item: str, refs: list[str], text: str, new: Optional[str] = None, *,
                         choices: list[str], recommended: str = "",
@@ -1024,7 +1042,7 @@ class Store:
                                   "also = CASE WHEN ? THEN ? ELSE also END, text = ?, "
                                   "new = CASE WHEN ? THEN ? ELSE new END, "
                                   "choices = ?, recommended = ?, going_ahead = ? "
-                                  "WHERE id = ? AND status = 'open'",
+                                  "WHERE id = ? AND status = 'open' AND decision_binding = ''",
                                   (bool(refs), refs[0] if refs else "", bool(refs), " ".join(refs[1:]), text,
                                    new is not None, new or "",
                                    json.dumps(choices or [], ensure_ascii=False), recommended or "",
@@ -1063,7 +1081,7 @@ class Store:
             raise ValueError(f"unknown answer {status}")
         with self._db() as con:
             changed = con.execute("UPDATE proposals SET status = ?, answer = ?, answered_at = ? WHERE id = ? AND "
-                                  "status = 'open'", (status, answer, time.time(), item)).rowcount
+                                  "status = 'open' AND decision_binding = ''", (status, answer, time.time(), item)).rowcount
             row = con.execute("SELECT * FROM proposals WHERE id = ?", (item,)).fetchone() if changed else None
             done = dict(row) if row else None
             if done is not None and record is not None:
@@ -1076,13 +1094,32 @@ class Store:
                             (done["outbox"], target, done["line"], time.time(), host_stamp()))
         return done
 
+    def _legacy_proposals(self, where: str, order: str, args: tuple) -> list[dict]:
+        """Exclude exact decisions before sorting/limits, including on older schemas."""
+        if not self.path.is_file():
+            return []
+        try:
+            with self._db(write=False) as con:
+                columns = {row[1] for row in con.execute("PRAGMA table_info(proposals)")}
+                fence = ["status != 'recorded'"]
+                if "source" in columns:
+                    fence.append("COALESCE(source, '') != 'bot-chat-item-decision-v1'")
+                for column in ("decision_binding", "decision_profile"):
+                    if column in columns:
+                        fence.append(f"{column} = ''")
+                safe = " AND ".join(fence)
+                return [dict(row) for row in con.execute(
+                    f"SELECT * FROM proposals WHERE ({where}) AND {safe} ORDER BY {order}", args)]
+        except sqlite3.OperationalError:
+            return []
+
     def proposals(self, *, since: float = 0.0, limit: int = 20, chat: Optional[str] = None) -> list[dict]:
         """The open ones, and those the user answered since then, oldest
         first; only one chat's when ``chat`` is given ("" the Bot Chat's)."""
         where = "" if chat is None else " AND COALESCE(chat, '') = ?"
-        rows = self._read("SELECT * FROM proposals WHERE (status = 'open' OR (status != 'withdrawn' AND "
-                          f"answered_at >= ?)){where} ORDER BY status = 'open' DESC, created_at DESC LIMIT ?",
-                          (since, *(() if chat is None else (chat,)), limit))
+        rows = self._legacy_proposals(
+            f"(status = 'open' OR (status != 'withdrawn' AND answered_at >= ?)){where}",
+            "status = 'open' DESC, created_at DESC LIMIT ?", (since, *(() if chat is None else (chat,)), limit))
         return sorted(rows, key=lambda row: row["created_at"])
 
     def proposals_answered(self, *, since: float = 0.0, limit: int = 20, refused_in: str | None = None) -> list[dict]:
@@ -1094,57 +1131,12 @@ class Store:
         where, args = "status NOT IN ('open', 'withdrawn')", [since]
         if refused_in is not None:
             where, args = "status IN ('declined', 'dismissed') AND COALESCE(chat, '') = ?", [since, refused_in]
-        rows = self._read(f"SELECT * FROM proposals WHERE answered_at >= ? AND {where} "
-                          "ORDER BY answered_at DESC LIMIT ?", (*args, limit))
+        rows = self._legacy_proposals(f"answered_at >= ? AND {where}", "answered_at DESC LIMIT ?", (*args, limit))
         return sorted(rows, key=lambda row: row["created_at"])
 
-    # A question a chat's turn is waiting on (clarify_journal), by the process that asked it
-
-    def question_add(self, item: str, *, session_id: str, request_id: str, tool_call_id: str, batch: list,
-                     host: str) -> None:
-        with self._db() as con:
-            con.execute("INSERT INTO live_questions (id, session_id, request_id, tool_call_id, batch, host, created_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)", (item, session_id, request_id, tool_call_id,
-                                                         json.dumps(batch, ensure_ascii=False), host, time.time()))
-
-    def questions(self, *, session_id: str = "") -> list[dict]:
-        if not self.path.is_file():
-            return []
-        try:
-            rows = self._read("SELECT * FROM live_questions WHERE ? IN ('', session_id) ORDER BY created_at", (session_id,))
-        except sqlite3.OperationalError:
-            return []  # a registry from before the table: no question was kept in it
-        return [{**row, "batch": json.loads(row["batch"]), "answers": json.loads(row["answers"])} for row in rows]
-
-    def question(self, item: str) -> Optional[dict]:
-        return next((row for row in self.questions() if row["id"] == item), None)
-
-    def question_answered(self, item: str, answers: dict, batch: list) -> None:
-        """Its answers, and the questions it still stands for (``batch``)."""
-        with self._db() as con:
-            con.execute("UPDATE live_questions SET answers = ?, batch = ? WHERE id = ?",
-                        (json.dumps(answers, ensure_ascii=False), json.dumps(batch, ensure_ascii=False), item))
-
-    def question_claim(self, item: str, host: str, taker: str) -> bool:
-        """The question passes from the process ``host`` to ``taker``: False when another took it."""
-        with self._db() as con:
-            return con.execute("UPDATE live_questions SET host = ? WHERE id = ? AND host = ?",
-                               (taker, item, host)).rowcount == 1
-
-    def question_drop(self, item: str) -> None:
-        with self._db() as con:
-            con.execute("DELETE FROM live_questions WHERE id = ?", (item,))
-
-    def proposal_from(self, source: str, source_id: str) -> Optional[str]:
-        """The id of the question kept from ``source_id``."""
-        rows = self._read("SELECT id FROM proposals WHERE source = ? AND source_id = ? LIMIT 1", (source, source_id))
-        return rows[0]["id"] if rows else None
-
     def proposals_open(self) -> list[dict]:
-        """Every question still waiting on the user, oldest first."""
-        if not self.path.is_file():
-            return []
-        return self._read("SELECT * FROM proposals WHERE status = 'open' ORDER BY created_at")
+        """Every ordinary question still waiting on the user, oldest first."""
+        return self._legacy_proposals("status = 'open'", "created_at", ())
 
     def proposals_withdraw(self, items: list[str]) -> None:
         """Open questions that need no answer any more (their work was

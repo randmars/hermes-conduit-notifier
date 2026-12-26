@@ -1309,6 +1309,9 @@ def _post_chat_proposal(home: Path, store: work_store.Store, args: dict, session
 
 def _handle(name: str, args: dict, session_id: Any) -> dict:
     home = _home()
+    scoped = name == "work_propose" and "decision_scope" in args
+    if scoped and (home is None or work_broker.unavailable_reason()):
+        return {"ok": False, "error": "unavailable", "status": "unavailable", "authorizes_execution": False}
     if name == "work_propose" and (home is None or work_broker.unavailable_reason()):
         posted = _headless_propose(args, home)
         if posted is not None:
@@ -1325,6 +1328,8 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
     if reason:
         return {"ok": False, "error": "unavailable", "note": reason}
     room = None
+    if scoped and not is_bot_chat(session_id, home):
+        return {"ok": False, "error": "not_bot_chat", "authorizes_execution": False}
     if not is_bot_chat(session_id, home):
         inside = _workstream(session_id, home)[1]
         if inside is not None and name in WORKER_READS:
@@ -1363,6 +1368,9 @@ def _handle(name: str, args: dict, session_id: Any) -> dict:
         return _note(home, args)
     store = work_store.Store(home)
     if name == "work_propose":
+        if scoped:
+            return work_coord.propose(home, store, args, session_id,
+                                      before_create=lambda: _report_chat_ask(home, args))
         answered = _answer_for_another_chat(home, args, session_id, "")
         if answered:
             return answered
@@ -6762,6 +6770,8 @@ def _app_answer(home: Path, item: str, action: str, body: Optional[dict] = None,
     asked = store.proposal(item)
     if asked is None:
         return {"ok": False, "error": "no_such_work", "note": "That isn't one of this bot's questions."}
+    if asked.get("decision_binding"):
+        return {"ok": False, "error": "not_now", "note": "Use the exact record-only decision card."}
     headless = asked.get("source") in ("headless", "headless_free", "headless_notice")
     if headless:
         from . import headless_ingress
