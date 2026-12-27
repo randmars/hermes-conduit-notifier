@@ -181,6 +181,9 @@ def _confirm(store: PresentStore, args: dict[str, Any], session: str, profile: s
         wait = 0
     if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not 0 <= wait <= MAX_WAIT_SECONDS:
         return {"ok": False, "error": "invalid", "note": f"wait_seconds is 0 to {MAX_WAIT_SECONDS}."}
+    refused = _guard(store, args)
+    if refused is not None:
+        return {"ok": False, "error": refused[0], "note": refused[1]}
     try:
         prompt = store.confirm(args.get("title"), args.get("preview"), args.get("action_label"),
                                spoken_yes=args.get("spoken_yes"), session_id=session,
@@ -198,6 +201,19 @@ def _confirm(store: PresentStore, args: dict[str, Any], session: str, profile: s
     if earlier:
         answer["earlier_answers"] = [_with_note(item) for item in earlier]
     return answer
+
+
+def _guard(store: PresentStore, args: dict[str, Any]) -> tuple[str, str] | None:
+    """A screen step, a repeat or internal numbers never reach Needs you (present_guard)."""
+    from . import present_guard
+    from .present_store import _elsewhere
+
+    try:
+        recent = [prompt for prompt in store._load().get("prompts", []) if not _elsewhere(prompt)]
+    except Exception:  # noqa: BLE001 - an unreadable store only skips the repeat check
+        recent = []
+    return present_guard.refusal(args.get("title"), args.get("preview"), args.get("action_label"), recent,
+                                 float(store.clock()))
 
 
 def _wait(store: PresentStore, prompt: dict[str, Any], seconds: float, sleep: Callable[[float], None],
