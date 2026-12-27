@@ -147,7 +147,8 @@ CARD_DEVICE_RECENT_S = 30 * 24 * 3600
 FEATURE_DEVICE_RECENT_S = 3 * 24 * 3600
 # How often an unchanged phone's last-seen time is refreshed.
 SEEN_REFRESH_S = 60
-DEFAULT_TTL_MINUTES = 30
+LEGACY_TTL_MINUTES = 30
+DEFAULT_TTL_MINUTES = 24 * 60
 MAX_TTL_MINUTES = 24 * 60
 # Answered, expired and cancelled prompts are kept a week so the next chat can
 # still tell what happened.
@@ -308,10 +309,26 @@ class PresentStore:
         return self._keep(title, preview, action_label, spoken_yes=spoken_yes, session_id=session_id,
                           ttl_minutes=ttl_minutes, maps=maps, retry_once=retry_once)[0]
 
+    def desk_retry(self) -> None:
+        """Desk poll: advance only opted-in ordinary approvals, without a device or decision."""
+        with self._locked() as state:
+            _retry_expired(state, self.clock(), desk_only=True)
+
+    def confirm_executor(self, title: Any, preview: Any, *, board: Path, task_id: str,
+                         action_label: Any = None, session_id: Any = None, ttl_minutes: Any = None) -> dict:
+        """Trusted issuer only. Do not expose the binding as a model or HTTP parameter."""
+        from hermes_cli.kanban_db import capture_desk_wait
+        binding = capture_desk_wait(board, task_id)
+        if binding is None:
+            raise PresentError("stale_wait", "The card is not on an ordinary needs-input block.")
+        return self._keep(title, preview, action_label, session_id=session_id, ttl_minutes=ttl_minutes,
+                          retry_once=True, executor=binding)[0]
+
     def _keep(self, title: Any, preview: Any, action_label: Any = None, *, spoken_yes: Any = None,
               session_id: Any = None, ttl_minutes: Any = None, maps: Any = None,
               room: dict[str, str] | None = None, link: dict[str, Any] | None = None,
-              pc: dict[str, str] | None = None, retry_once: bool = False) -> tuple[dict[str, Any], bool]:
+              pc: dict[str, str] | None = None, retry_once: bool = False,
+              executor: list | None = None) -> tuple[dict[str, Any], bool]:
         """A prompt kept for the phone, and whether it's new: a room's ask
         whose question is still waiting in that room is returned instead.
         Everything is checked and kept under one lock."""
@@ -332,7 +349,7 @@ class PresentStore:
             raise PresentError("too_long", f"action_label is at most {MAX_ACTION_LABEL_CHARS} characters.")
         phrases = _spoken_yes(spoken_yes)
         if ttl_minutes is None:
-            ttl_minutes = DEFAULT_TTL_MINUTES
+            ttl_minutes = LEGACY_TTL_MINUTES if (maps is not None or room or link or pc) else DEFAULT_TTL_MINUTES
         if isinstance(ttl_minutes, bool) or not isinstance(ttl_minutes, (int, float)) \
                 or not 1 <= ttl_minutes <= MAX_TTL_MINUTES:
             raise PresentError("invalid", f"ttl_minutes is 1 to {MAX_TTL_MINUTES}.")
@@ -374,7 +391,7 @@ class PresentStore:
                 if sum(prompt["status"] == "waiting" and _elsewhere(prompt) for prompt in state["prompts"]) \
                         >= MAX_ROOM_ASKS_SHOWN:
                     raise PresentError("too_many", f"{MAX_ROOM_ASKS_SHOWN} asks are still waiting.")
-            elif not state["devices"]:
+            elif not state["devices"] and executor is None:
                 raise PresentError("no_device", "No Conduit that shows confirm prompts has connected to this "
                                                 "Hermes profile yet.")
             elif pc is not None:
@@ -405,7 +422,9 @@ class PresentStore:
             if navigate is not None:
                 prompt["maps"] = navigate
             if retry_once and not (navigate or room or link or pc):
-                prompt["retry_once"] = True
+                prompt.update(retry_once=True, desk_retry=True)
+            if executor is not None:
+                prompt["executor"] = executor
             if room is not None:
                 prompt["room"] = room
             if link is not None:
@@ -878,6 +897,9 @@ def _shown(prompt: dict[str, Any]) -> dict[str, Any]:
     for key in ("via", "edit_text", "device", "finished_at", "replacement_id"):
         if prompt.get(key) not in (None, ""):
             shown[key] = prompt[key]
+    if prompt.get("executor") is not None:
+        shown.update(executor_task=prompt["executor"][0], preview=prompt["preview"],
+                     authorization="Read the exact Desk action and outcome; readiness grants no permission.")
     if prompt["status"] == "expired" and prompt.get("retry_once") is True:
         shown["comes_back"] = True
     return shown
@@ -886,17 +908,19 @@ def _shown(prompt: dict[str, Any]) -> dict[str, Any]:
 def _retry_reserved(prompt: dict[str, Any], now: float) -> bool:
     """An expired approval still owed its one fresh copy."""
     return (prompt["status"] == "expired" and prompt.get("retry_once") is True
-            and not prompt.get("replacement_id") and 0 <= now - prompt["expires_at"] < RETRY_WINDOW_S)
+            and not prompt.get("replacement_id") and 0 <= now - prompt["expires_at"] < (
+                FINISHED_TTL_S if prompt.get("desk_retry") else RETRY_WINDOW_S))
 
 
-def _retry_expired(state: dict[str, Any], now: float) -> None:
+def _retry_expired(state: dict[str, Any], now: float, *, desk_only: bool = False) -> None:
     """Each expired approval marked for it gets one fresh copy, with a new id
     and the same time to answer. Called as a Conduit exchanges, so the copy
     starts its time while one is there to show it."""
     prompts = state["prompts"]
     waiting = sum(p["status"] == "waiting" and not _elsewhere(p) for p in prompts)
     for original in prompts[:]:
-        if original["status"] != "expired" or not original.get("retry_once"):
+        if (original["status"] != "expired" or not original.get("retry_once")
+                or (desk_only and not original.get("desk_retry"))):
             continue
         if not _retry_reserved(original, now):
             original.pop("retry_once")
@@ -908,6 +932,9 @@ def _retry_expired(state: dict[str, Any], now: float) -> None:
         retry = {key: original[key] for key in ("title", "preview", "action_label", "spoken_yes", "session_id")}
         retry.update(id=secrets.token_urlsafe(12), status="waiting", reported=False, created_at=int(now),
                      expires_at=int(now) + ttl, replaces_id=original["id"])
+        for key in ("desk_retry", "executor"):
+            if key in original:
+                retry[key] = original[key]
         original["replacement_id"] = retry["id"]
         prompts.append(retry)
         waiting += 1
@@ -970,7 +997,8 @@ def _trim_prompts(state: dict[str, Any], now: float) -> None:
     one or a room's answer its agent hasn't heard (it lasts its week, as one of the newest unheard: _trim_unheard)."""
     _trim_unheard(state)
     prompts = state["prompts"]
-    extra = len(prompts) - MAX_PROMPTS
+    notices = {p["id"] for p in prompts if p["status"] == "expired" and p.get("desk_retry") and p.get("replaces_id")}
+    extra = len(prompts) - len(notices) - MAX_PROMPTS
     if extra <= 0:
         return
     # A live retry still needs its original ID for status and withdrawal.
@@ -979,6 +1007,7 @@ def _trim_prompts(state: dict[str, Any], now: float) -> None:
     live_retries = {p["id"]: p["replaces_id"] for p in prompts
                     if p["status"] == "waiting" and p.get("replaces_id")}
     done = [prompt for prompt in prompts if prompt["status"] != "waiting" and not _retry_reserved(prompt, now)
+            and prompt["id"] not in notices
             and live_retries.get(prompt.get("replacement_id")) != prompt["id"]
             and not (_elsewhere(prompt) and not prompt["reported"])]
     finished = [prompt["id"] for prompt in sorted(done, key=lambda prompt: not prompt["reported"])][:extra]
@@ -1053,6 +1082,13 @@ def _prompt(raw: Any, now: float) -> dict[str, Any] | None:
         prompt["via"] = raw["via"]
     if raw.get("retry_once") is True and not (_elsewhere(prompt) or prompt.get("maps")):
         prompt["retry_once"] = True
+    if raw.get("desk_retry") is True and not (_elsewhere(prompt) or prompt.get("maps")):
+        prompt["desk_retry"] = True
+        binding = raw.get("executor")
+        if (isinstance(binding, list) and len(binding) == 4 and isinstance(binding[0], str)
+                and re.fullmatch(r"t_[a-f0-9]{8}", binding[0])
+                and all(type(x) is int and x >= 0 for x in binding[1:]) and binding[1] > 0):
+            prompt["executor"] = binding
     replacement = raw.get("replacement_id")
     if isinstance(replacement, str) and _PROMPT_ID.fullmatch(replacement):
         prompt["replacement_id"] = replacement

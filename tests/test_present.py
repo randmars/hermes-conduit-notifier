@@ -87,7 +87,7 @@ def store(tmp_path, clock):
 def test_a_prompt_waits_for_the_phone_and_its_answer_reaches_hermes_once(store):
     assert _exchange(store) == {"prompts": []}
     prompt = _confirm(store)
-    assert prompt["status"] == "waiting" and prompt["expires_at"] == prompt["created_at"] + 30 * 60
+    assert prompt["status"] == "waiting" and prompt["expires_at"] == prompt["created_at"] + 24 * 60 * 60
     [shown] = _exchange(store)["prompts"]
     assert shown == {"id": prompt["id"], "title": "Send to Mei?", "preview": "**To:** Mei\nRunning 10 minutes late, sorry!",
                      "action_label": "Send", "spoken_yes": ["send it"], "session_id": "s1",
@@ -642,9 +642,11 @@ def test_an_approval_comes_back_only_once(store, clock):
     assert sum(prompt["title"] == first["title"] for prompt in store._load()["prompts"]) == 2
 
 
-def test_an_approval_older_than_a_day_stays_expired(store, clock):
+def test_a_legacy_approval_older_than_a_day_stays_expired(store, clock):
     _exchange(store)
     first = _approval(store, ttl_minutes=1)
+    with store._locked() as state:
+        store_module._find(state, first["id"]).pop("desk_retry")
     clock.now += 60 + store_module.RETRY_WINDOW_S
     assert _exchange(store)["prompts"] == []
     assert "replacement_id" not in store.get(first["id"])
@@ -657,7 +659,7 @@ def test_an_answered_or_withdrawn_approval_does_not_come_back(store, clock):
     declined, withdrawn, late = _approval(store), _approval(store, title="Second?"), _approval(store, title="Third?")
     _exchange(store, results=[{"id": declined["id"], "outcome": "declined", "via": "tap"}])
     store.cancel(withdrawn["id"])
-    clock.now += 31 * 60
+    clock.now += 24 * 60 * 60 + 1
     assert store.cancel(late["id"])["status"] == "expired"  # taken back after it ran out: no fresh copy either
     assert _exchange(store)["prompts"] == []
     assert len(store._load()["prompts"]) == 3
@@ -666,7 +668,7 @@ def test_an_answered_or_withdrawn_approval_does_not_come_back(store, clock):
 def test_taking_back_the_original_takes_back_its_fresh_copy(store, clock):
     _exchange(store)
     first = _approval(store)
-    clock.now += 31 * 60
+    clock.now += 24 * 60 * 60 + 1
     [again] = _exchange(store)["prompts"]
     assert store.cancel(first["id"])["status"] == "cancelled"
     assert _exchange(store)["prompts"] == [] and store.get(again["id"])["status"] == "cancelled"
@@ -704,7 +706,7 @@ def test_the_tool_marks_every_approval_to_come_back_and_says_so(tool_home, pushe
     prompt = json.loads(tool.handle({"action": "confirm", "title": "Merge PR 1?", "preview": "Merge it",
                                      "action_label": "Merge"}, session_id=None))
     assert prompt["ok"] and prompt["status"] == "waiting"
-    clock.now += 31 * 60
+    clock.now += 24 * 60 * 60 + 1
     [expired] = json.loads(tool.handle({"action": "status"}, session_id="another-run"))["prompts"]
     assert expired["status"] == "expired" and "not a yes" in expired["note"] and "once more" in expired["note"]
     assert "comes_back" not in expired
