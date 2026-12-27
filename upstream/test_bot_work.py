@@ -239,7 +239,15 @@ async def _drive(port: int, run: Run, script: List[tuple]) -> None:
             future = asyncio.get_running_loop().create_future()
             pending[key] = future
             await ws.send(json.dumps({"jsonrpc": "2.0", "id": key, "method": method, "params": params}))
-            return await asyncio.wait_for(future, 60)
+            ready, _ = await asyncio.wait({future, task}, timeout=60, return_when=asyncio.FIRST_COMPLETED)
+            if future not in ready:
+                if task in ready:
+                    await task  # surface a relay close instead of waiting for an RPC timeout
+                    raise RuntimeError(f"dashboard socket ended before {method} replied")
+                raise TimeoutError(f"dashboard socket did not answer {method}")
+            frame = future.result()
+            assert "error" not in frame, f"{method} refused: {frame['error']}"
+            return frame["result"]
 
         for profile in PROFILES[1:]:
             # The first session Hermes builds on a secondary profile after the
@@ -248,26 +256,35 @@ async def _drive(port: int, run: Run, script: List[tuple]) -> None:
             # session takes that first build, so the ones under test are
             # ordinary.
             warm = await call("session.create", {"cols": 96, "source": "desktop", "title": "Warm-up", "profile": profile})
-            run.warm.append((warm.get("result") or {}).get("session_id", ""))
+            run.warm.append(warm["session_id"])
             await asyncio.sleep(2)
         for profile in PROFILES:
             for title, into in (("Bot Chat", run.chats), (f"Another chat {profile}", run.others)):
                 params: Dict[str, Any] = {"cols": 96, "source": "desktop", "title": title}
                 if profile != "launch":
                     params["profile"] = profile
-                created = (await call("session.create", params)).get("result") or {}
-                into[profile] = created.get("session_id", "")
+                created = await call("session.create", params)
+                into[profile] = created["session_id"]
                 if title == "Bot Chat":
                     run.stored[profile] = created.get("stored_session_id", "")
         for profile, which, text, done in script:
             target = (run.chats if which == "chat" else run.others)[profile]
+            route = {} if profile == "launch" else {"profile": profile}
+            # Subscribe in the authority that owns the session before submitting.
+            resumed = await call("session.resume", {"session_id": target, **route})
+            assert resumed["session_id"] == target
             before = len(run.completions(target))
-            await call("prompt.submit", {"session_id": target, "text": text})
+            await call("prompt.submit", {"session_id": target, "text": text, **route})
             deadline = time.monotonic() + DONE_TIMEOUT_S
             while time.monotonic() < deadline:
                 if any(t.startswith(done) for t in run.completions(target)[before:]):
                     break
+                if task.done():
+                    await task
+                    raise RuntimeError(f"dashboard socket ended while waiting for {profile}/{which}: {done}")
                 await asyncio.sleep(0.5)
+            else:
+                pytest.fail(f"{profile}/{which}: no {done!r} after {text!r}; got {run.completions(target)[before:]!r}")
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
@@ -279,7 +296,10 @@ def _run_dashboard(tmp: Path, isolation: str, script: List[tuple],
     hermes = _hermes_bin()
     home = tmp / "home"
     home.mkdir()
-    env = {**os.environ, "HERMES_HOME": str(home), "HERMES_DASHBOARD_SESSION_TOKEN": TOKEN, "NO_COLOR": "1"}
+    # These profiles receive the plugin under test explicitly and use local
+    # model servers. Do not fetch unrelated catalog defaults during setup.
+    env = {**os.environ, "HERMES_HOME": str(home), "HERMES_DASHBOARD_SESSION_TOKEN": TOKEN,
+           "HERMES_DISABLE_LAZY_INSTALLS": "1", "NO_COLOR": "1"}
     for profile in PROFILES[1:]:
         subprocess.run([hermes, "profile", "create", profile], env=env, check=True, capture_output=True, timeout=180)
     shutil.copytree(ROOT, home / "plugins" / PLUGIN, ignore=COPY_IGNORE)
@@ -305,16 +325,22 @@ def _run_dashboard(tmp: Path, isolation: str, script: List[tuple],
                                 env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         try:
             deadline = time.monotonic() + 150
+            relay = None
             while True:
                 if proc.poll() is not None:
                     raise RuntimeError(f"the dashboard exited ({proc.returncode}):\n{log_path.read_text()[-4000:]}")
                 if time.monotonic() > deadline:
-                    raise RuntimeError(f"the dashboard did not start:\n{log_path.read_text()[-4000:]}")
+                    raise RuntimeError(f"the dashboard did not become ready (relay: {relay!r}):\n"
+                                       f"{log_path.read_text()[-4000:]}")
                 try:
-                    request = urllib.request.Request(f"http://127.0.0.1:{port}/api/health",
+                    request = urllib.request.Request(f"http://127.0.0.1:{port}/api/status",
                                                      headers={"X-Hermes-Session-Token": TOKEN})
                     with urllib.request.urlopen(request, timeout=5) as response:
-                        if response.status == 200:
+                        # HTTP can answer before the relay keeper has installed its
+                        # gateway connection. Let the fixture finish booting it before
+                        # the first WebSocket's short dial, without a competing spawn.
+                        relay = json.load(response).get("session_relay")
+                        if relay is None or relay.get("state") in {"ready", "local"}:
                             break
                 except OSError:
                     pass
@@ -362,7 +388,12 @@ def test_a_bot_chat_starts_a_workstream_on_its_own_profile(coordinated: Run, pro
     sessions = {s["id"]: s for s in coordinated.sessions(profile)}
     worker = sessions.get(row.session_id)
     assert worker is not None, f"{row.session_id} isn't in {profile}'s state.db: {sorted(sessions)}"
-    assert worker.get("hidden") in (1, True) and worker.get("title") == f"Probe on {profile}"
+    assert worker.get("hidden") in (1, True)
+    title = f"Probe on {profile}"
+    # The authority bridge (gateway_chats.own_title) gives work sessions a
+    # deterministic suffix to keep equal human titles from reusing a session.
+    assert row.title == title
+    assert worker.get("title") in (title, f"{title} · {row.idempotency_key[-12:]}")
     if "model" in worker:
         assert worker["model"] == f"fake-{profile}"
     other = "second" if profile == "launch" else "launch"
