@@ -1,11 +1,9 @@
-"""Hermes asks the user to OK an action on their phone: the
+"""Hermes asks the user to OK an action in Needs you or Conduit: the
 ``conduit_present`` tool.
 
-Before something the user should approve (sending a message for them,
-buying, deleting), Hermes keeps a confirm prompt (present_store) and wakes
-the phone through the relay. Conduit shows a panel over everything, the call
-included, and the user confirms, edits or declines by tap or, during a call,
-by voice. The tool returns the answer, waiting for it up to ``wait_seconds``.
+Hermes saves the exact preview for Desk and nudges a paired phone if it has
+registered for panels. A Conduit user can also answer by voice during a call.
+The tool returns the answer, waiting for it up to ``wait_seconds``.
 Nothing here acts on the answer: the agent does the action itself, and only
 after a confirm.
 """
@@ -39,16 +37,16 @@ POLL_MAX_S = 1.0
 SCHEMA: dict[str, Any] = {
     "name": TOOL_NAME,
     "description": (
-        "Ask the user to OK an action on their phone before you do it. Use it before anything the user should "
+        "Ask the user to OK an action in Needs you before you do it. Use it before anything the user should "
         "approve: sending a message or email for them, buying or booking, deleting, posting, sharing their data, "
-        "anything sensitive or hard to undo. action \"confirm\" shows a panel in Conduit on the user's phone (over "
-        "everything, also during a voice call) with your title, a Markdown preview of exactly what will happen "
+        "anything sensitive or hard to undo. action \"confirm\" creates a panel for Needs you and paired Conduit "
+        "devices with your title, a Markdown preview of exactly what will happen "
         "and a button with action_label, plus Edit and Not now. The user answers by tap, or by voice during a "
         "live call (\"send it\"): give spoken_yes phrases that fit. Set wait_seconds to wait for the answer "
         "(up to 120); otherwise check later with status. Only \"confirmed\" means go ahead, and only with what "
         "the preview showed. \"declined\" means don't. \"waiting\" or \"expired\" is never a yes: don't act, and "
         "don't raise the same one again: an expired approval is shown once more by itself when the user next "
-        "opens Conduit (status then gives its replacement_id; cancel the original if it no longer matters). "
+        "opens Needs you or Conduit (status then gives its replacement_id; cancel the original if it no longer matters). "
         "Say in chat that it is waiting. On \"edit\" the user will send the corrected request "
         "themselves as a new message: don't act on the original and don't ask again, wait for it. cancel takes "
         "back a prompt you no longer need."
@@ -87,14 +85,14 @@ SCHEMA: dict[str, Any] = {
 }
 
 _NOTES = {
-    "waiting": ("Shown on the user's phone, not answered yet. Don't do the action: check with status (id) later, "
-                "or tell the user it's waiting on their phone."),
+    "waiting": ("Waiting in Needs you. Don't do the action: check with status (id) later, "
+                "or tell the user it's waiting in Needs you."),
     "confirmed": "The user confirmed. Go ahead with exactly what the preview showed, nothing more.",
     "declined": "The user said not now. Don't do it, and don't ask again unless they bring it up.",
     "edit": ("The user wants to change it and will send the corrected request themselves as a new message. Don't "
              "act on the original and don't ask again: wait for their message."),
     "expired": "Nobody answered before the prompt expired. That is not a yes: don't do it.",
-    "cancelled": "Taken back; the phone no longer shows it.",
+    "cancelled": "Taken back; it is no longer waiting.",
 }
 
 
@@ -107,7 +105,7 @@ def register(ctx: Any, *, is_child: Callable[[Any], bool] = lambda _: False,
     def handler(args: Any, session_id: Any = None, **_: Any) -> str:
         return handle(args, session_id=session_id, is_child=is_child, profile=profile())
 
-    tool = {"name": TOOL_NAME, "toolset": TOOLSET, "schema": SCHEMA, "handler": handler, "check_fn": available}
+    tool = {"name": TOOL_NAME, "toolset": TOOLSET, "schema": SCHEMA, "handler": handler}
     try:
         try:
             ctx.register_tool(**tool, description=SCHEMA["description"], emoji="✅")
@@ -119,15 +117,6 @@ def register(ctx: Any, *, is_child: Callable[[Any], bool] = lambda _: False,
 
 def _store() -> PresentStore:
     return PresentStore(get_hermes_home())
-
-
-def available() -> bool:
-    """Shown to the model only once a Conduit that shows confirm prompts
-    (present-v1) has exchanged with this profile."""
-    try:
-        return client.load_state() is not None and _store().has_device()
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def handle(args: Any, *, session_id: Any = None, is_child: Callable[[Any], bool] = lambda _: False,
@@ -193,7 +182,7 @@ def _confirm(store: PresentStore, args: dict[str, Any], session: str, profile: s
     # prompt is kept so a refused one leaves them for later.
     earlier = [item for item in store.unreported_outcomes() if item["id"] != prompt["id"]]
     # Cleaned as the store keeps it, so the notification shows what the panel will.
-    _nudge(prompt, clean_text(args.get("preview"), MAX_PREVIEW_CHARS), profile)
+    _nudge(store, prompt, clean_text(args.get("preview"), MAX_PREVIEW_CHARS), profile)
     if wait > 0:
         prompt = _wait(store, prompt, wait, sleep, monotonic)
     answer: dict[str, Any] = {"ok": True, **_with_note(prompt)}
@@ -223,10 +212,12 @@ def _wait(store: PresentStore, prompt: dict[str, Any], seconds: float, sleep: Ca
         prompt = current
 
 
-def _nudge(prompt: dict[str, Any], preview: Any, profile: str) -> None:
+def _nudge(store: PresentStore, prompt: dict[str, Any], preview: Any, profile: str) -> None:
     """Wakes the phone through the relay. Never fails the tool: a phone that
     misses it picks the prompt up on its next exchange."""
     try:
+        if not store.has_device():
+            return
         body = first_line(preview if isinstance(preview, str) else "")
         client.enqueue(push_event("phone.changes", identifier=f"present:{prompt['id']}", profile=profile,
                                   profile_name=session_titles.bot_name(),
@@ -241,7 +232,7 @@ def _with_note(prompt: dict[str, Any]) -> dict[str, Any]:
     if prompt["status"] == "expired" and prompt.get("replacement_id"):
         shown["note"] += " A fresh copy was shown: check status with replacement_id."
     elif prompt["status"] == "expired" and shown.pop("comes_back", False):
-        shown["note"] += (" It will be shown once more when the user next opens Conduit: check status later for "
+        shown["note"] += (" It will be shown once more in Needs you or Conduit: check status later for "
                           "replacement_id, don't raise it again, and cancel this id if it no longer matters.")
     if prompt["status"] == "edit" and prompt.get("edit_text"):
         shown["note"] += " What they typed is in edit_text."

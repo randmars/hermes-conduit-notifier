@@ -214,6 +214,18 @@ def test_no_prompt_without_a_capable_phone(store):
     assert store.has_device()
 
 
+@pytest.mark.parametrize("show", [
+    lambda s: s.confirm("Directions?", "Open Maps", maps={"to": "40,-74", "mode": "walking"}, retry_once=True),
+    lambda s: s.ask_room("Share?", "Harmless preview", room_id="zoo-trip", room_name="Zoo trip", session_id="s1"),
+    lambda s: s.ask_link("Share?", "Harmless preview", link={"id": "test-link", "name": "Test", "share": True}),
+    lambda s: s.ask_pc("Allow?", "Harmless preview", pc={"computer": "pc-test-0001", "request": "request-0001", "name": "Test"}),
+])
+def test_phone_specific_panels_still_need_a_device(store, show):
+    with pytest.raises(PresentError) as error:
+        show(store)
+    assert error.value.code == "no_device"
+
+
 def test_a_go_prompt_goes_only_to_a_conduit_that_can_open_maps(store, clock):
     # Conduit without maps-navigate (an older build, or another device) would
     # show a Go prompt as a plain confirm: a tap there never opens Maps.
@@ -335,16 +347,17 @@ CONFIRM = {"action": "confirm", "title": "Send to Mei?", "preview": PREVIEW, "ac
            "spoken_yes": ["send it", "yes send"]}
 
 
-def test_the_tool_is_hidden_until_a_phone_exchanges_with_present_v1(tool_home):
-    assert tool.available() is False
-    _exchange(PresentStore(tool_home))
-    assert tool.available() is True
-
-
-def test_the_tool_is_hidden_without_a_pairing(tool_home, monkeypatch):
-    _exchange(PresentStore(tool_home))
+def test_registered_tool_keeps_an_approval_without_a_device_or_pairing(tool_home, pushes, monkeypatch):
     monkeypatch.setattr(tool.client, "load_state", lambda: None)
-    assert tool.available() is False
+    registered = {}
+    tool.register(types.SimpleNamespace(register_tool=lambda **kwargs: registered.update(kwargs)))
+    answer = json.loads(registered["handler"](CONFIRM, session_id="s1"))
+    assert answer.get("status") == "waiting", answer
+    assert registered.get("check_fn", lambda: True)()
+    assert "Needs you" in answer["note"]
+    assert answer["expires_at"] - answer["created_at"] == 86400
+    assert not PresentStore(tool_home).has_device()
+    assert pushes == []
 
 
 def test_confirm_keeps_the_prompt_and_wakes_the_phone(tool_home, pushes):
@@ -469,10 +482,6 @@ def test_a_subagent_cannot_ask_the_user(tool_home, pushes):
         assert _call(args, session_id="child", is_child=child)["error"] == "subagent"
     assert pushes == []
     assert _exchange(PresentStore(tool_home)) == {"prompts": []}
-
-
-def test_no_phone_says_so(tool_home, pushes):
-    assert _call(CONFIRM)["error"] == "no_device"
 
 
 def test_a_bad_action_is_refused(tool_home):

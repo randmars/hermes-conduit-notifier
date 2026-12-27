@@ -304,8 +304,7 @@ class PresentStore:
     def confirm(self, title: Any, preview: Any, action_label: Any = None, *, spoken_yes: Any = None,
                 session_id: Any = None, ttl_minutes: Any = None, maps: Any = None,
                 retry_once: bool = False) -> dict[str, Any]:
-        """Keeps a confirm prompt for the phone. Raises PresentError when it
-        won't."""
+        """Keeps a confirm prompt. Retry-enabled ordinary approvals can appear in Desk without a phone."""
         return self._keep(title, preview, action_label, spoken_yes=spoken_yes, session_id=session_id,
                           ttl_minutes=ttl_minutes, maps=maps, retry_once=retry_once)[0]
 
@@ -359,6 +358,7 @@ class PresentStore:
             navigate = _maps(maps)
             if navigate is None:
                 raise PresentError("invalid", "maps is {to, mode} with a place and a travel mode.")
+        desk_approval = retry_once and not (navigate or room or link or pc)
         with self._locked() as state:
             now = self.clock()
             if room is not None:
@@ -391,7 +391,7 @@ class PresentStore:
                 if sum(prompt["status"] == "waiting" and _elsewhere(prompt) for prompt in state["prompts"]) \
                         >= MAX_ROOM_ASKS_SHOWN:
                     raise PresentError("too_many", f"{MAX_ROOM_ASKS_SHOWN} asks are still waiting.")
-            elif not state["devices"] and executor is None:
+            elif not state["devices"] and not desk_approval:
                 raise PresentError("no_device", "No Conduit that shows confirm prompts has connected to this "
                                                 "Hermes profile yet.")
             elif pc is not None:
@@ -421,7 +421,7 @@ class PresentStore:
             }
             if navigate is not None:
                 prompt["maps"] = navigate
-            if retry_once and not (navigate or room or link or pc):
+            if desk_approval:
                 prompt.update(retry_once=True, desk_retry=True)
             if executor is not None:
                 prompt["executor"] = executor
