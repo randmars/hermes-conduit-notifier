@@ -597,6 +597,8 @@ def _registration_url(state: dict[str, Any]) -> str:
 
 def pairing_registration(state: dict[str, Any], timeout: float = 5.0) -> dict[str, Any] | None:
     """Relay-confirmed iPhone registration, or ``None`` on old relays."""
+    if not relay_takes(state, "current-registration", timeout=timeout):
+        return None
     try:
         answer = request_json(_registration_url(state), method="GET", credential=state["credential"], timeout=timeout)
     except RelayRejected as error:
