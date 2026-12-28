@@ -247,12 +247,6 @@ def _not_the_holder(store: PcControlStore, computer: str, info: dict[str, Any], 
                             f"{owner} as one ready Kanban card: hermes kanban create --assignee {owner} "
                             "\"<what to do on the screen>\". In the card say which app or site, the exact steps and "
                             "what to report back, then carry on with other work.")
-    if not is_bot_chat(session):
-        store.log(computer, session, action, "not_bot_chat")
-        return _answer(ok=False, error="not_bot_chat", computer=name, owner=owner,
-                       note=f"Only {owner}'s Bot Chat and the workstreams it starts control the screen on {name}. No "
-                            "action or permission prompt was sent. Don't retry here: do the screen job from the "
-                            "Bot Chat or one of its workstreams.")
     return ""
 
 
