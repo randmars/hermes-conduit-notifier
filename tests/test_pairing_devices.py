@@ -45,6 +45,13 @@ def _pairing(installation, gateway, **extra):
             "relay_url": RELAY, **extra}
 
 
+def test_registration_read_is_capability_gated(monkeypatch):
+    state = _pairing(PHONE, "gateway")
+    monkeypatch.setattr(client, "relay_takes", lambda *args, **kwargs: False)
+    monkeypatch.setattr(client, "request_json", lambda *args, **kwargs: pytest.fail("must not probe an old relay"))
+    assert client.pairing_registration(state) is None
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setattr(api.core, "_pairing_state_path", lambda: tmp_path / "conduit-push.json")
