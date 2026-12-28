@@ -345,30 +345,15 @@ def dispatch(args: argparse.Namespace) -> int:
             title="Hermes Conduit",
             body="Push notifications are connected.",
         )
-        if getattr(args, "corrupt", False):
+        corrupt = getattr(args, "corrupt", False)
+        if corrupt:
             state = load_state()
             if not state:
                 print("This Hermes profile is not paired with Conduit.")
                 return 1
-            outgoing = build_outgoing(event, state)
-            if "e2e" not in outgoing:
+            if "e2e" not in build_outgoing(event, state):
                 print("End-to-end encryption is off for this profile; nothing to corrupt.")
                 return 1
-            def corrupted(paired: dict) -> dict:
-                broken = build_outgoing(event, paired)
-                broken["e2e"]["ct"] = _flipped(broken["e2e"]["ct"])
-                return broken
-
-            try:
-                post_event(corrupted)
-            except _RELAY_ERRORS as error:
-                if isinstance(error, RelayRejected) and error.status in (401, 403):
-                    record_relay_refusal(state, error)
-                print(f"The Conduit relay did not accept the test notification: {error}")
-                return 1
-            record_relay_accepted(state)
-            print("Broken encrypted test notification accepted by the Conduit relay. The phone should show only generic text.")
-            return 0
         failed = False
         for installation_id, state in paired_devices():
             try:
@@ -388,7 +373,7 @@ def dispatch(args: argparse.Namespace) -> int:
                 failed = True
                 continue
             try:
-                answer = _send_test_to_pairing(event, installation_id, state, corrupt=getattr(args, "corrupt", False))
+                answer = _send_test_to_pairing(event, installation_id, state, corrupt=corrupt)
             except _RELAY_ERRORS:
                 print(f"{label}: delivered=false reason=relay_unavailable")
                 failed = True

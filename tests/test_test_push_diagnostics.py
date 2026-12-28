@@ -52,7 +52,9 @@ def _state(installation: str) -> dict[str, str]:
 
 
 def _args(**extra: object) -> argparse.Namespace:
-    return argparse.Namespace(conduit_push_action="test", corrupt=False, **extra)
+    values = {"conduit_push_action": "test", "corrupt": False}
+    values.update(extra)
+    return argparse.Namespace(**values)
 
 
 def test_test_push_reports_every_current_pairing_even_after_a_failure(monkeypatch, capsys):
@@ -92,7 +94,7 @@ def test_test_push_reports_unavailable_when_relay_lacks_registration_api(monkeyp
         "iPhone (phone-old): registration=unavailable",
     ]
 
-
+def test_test_push_never_guesses_watch_from_a_saved_pairing_name(monkeypatch, capsys):
     pairings = [(None, {**_state("old-watch-name"), "gateway_name": "Apple Watch"})]
     monkeypatch.setattr(cli, "paired_devices", lambda: pairings)
     monkeypatch.setattr(cli, "pairing_registration", lambda state: {"iphone": {"registered": False}})
@@ -103,6 +105,26 @@ def test_test_push_reports_unavailable_when_relay_lacks_registration_api(monkeyp
         "iPhone (old-watch-name): delivered=false reason=not_registered",
     ]
 
+
+def test_test_push_corrupts_each_current_iphone_pairing(monkeypatch, capsys):
+    pairings = [(None, _state("phone-one")), ("phone-two", _state("phone-two"))]
+    calls: list[tuple[str, bool]] = []
+    monkeypatch.setattr(cli, "load_state", lambda: _state("phone-one"))
+    monkeypatch.setattr(cli, "build_outgoing", lambda event, state: {"e2e": {"ct": "sealed"}})
+    monkeypatch.setattr(cli, "paired_devices", lambda: pairings)
+    monkeypatch.setattr(cli, "pairing_registration", lambda state: {"iphone": {"registered": True}})
+
+    def send(event, installation, state, corrupt=False):
+        calls.append((installation or "main", corrupt))
+        return {"delivered": True}
+
+    monkeypatch.setattr(cli, "_send_test_to_pairing", send)
+    assert cli.dispatch(_args(corrupt=True)) == 0
+    assert calls == [("main", True), ("phone-two", True)]
+    assert capsys.readouterr().out.splitlines() == [
+        "iPhone (phone-one): delivered=true",
+        "iPhone (phone-two): delivered=true",
+    ]
 
 def test_status_prints_current_iphone_registration_only_when_supported(monkeypatch, capsys):
     state = _state("phone-current")

@@ -631,8 +631,13 @@ def send_now(event: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
 
 def post_outgoing_to_pairing(outgoing: dict[str, Any], installation_id: str | None, state: dict[str, Any]) -> dict[str, Any]:
     """Deliver a prepared diagnostic event under one explicit pairing."""
-    with for_device(installation_id):
-        answer = _post_outgoing(state, lambda: outgoing, 15.0)
+    try:
+        with for_device(installation_id):
+            answer = _post_outgoing(state, lambda: outgoing, 15.0)
+    except RelayRejected as error:
+        if error.status in (401, 403):
+            record_relay_refusal(state, error)
+        raise
     record_relay_accepted(state)
     return answer
 
