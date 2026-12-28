@@ -311,12 +311,11 @@ def test_status_warns_about_a_saved_plain_http_relay(monkeypatch, tmp_path, caps
     assert "not a usable https://" in capsys.readouterr().out
 
 
-def test_test_prints_one_line_for_a_broken_saved_pairing(monkeypatch, capsys):
-    def broken(event):
-        raise KeyError("relay_url")
-    monkeypatch.setattr(cli, "send_now", broken)
+def test_test_reports_unavailable_for_a_broken_saved_pairing(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "paired_devices", lambda: [(None, {"installation_id": "broken"})])
+    monkeypatch.setattr(cli, "pairing_registration", lambda state: (_ for _ in ()).throw(KeyError("relay_url")))
     assert cli.dispatch(types.SimpleNamespace(conduit_push_action="test", corrupt=False)) == 1
-    assert "did not accept" in capsys.readouterr().out
+    assert capsys.readouterr().out == "iPhone (broken): registration=unavailable\n"
 
 
 @pytest.mark.parametrize("url", ["https://metadata.google.internal", "https://169.254.169.254",

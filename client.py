@@ -591,6 +591,22 @@ def _pairing_of(state: dict[str, Any]) -> tuple[str, str, str]:
             str(state.get("installation_id") or ""), str(state.get("gateway_id") or ""))
 
 
+def _registration_url(state: dict[str, Any]) -> str:
+    return f"{state['relay_url'].rstrip('/')}/v1/registrations/current"
+
+
+def pairing_registration(state: dict[str, Any], timeout: float = 5.0) -> dict[str, Any] | None:
+    """Relay-confirmed iPhone registration, or ``None`` on old relays."""
+    try:
+        answer = request_json(_registration_url(state), method="GET", credential=state["credential"], timeout=timeout)
+    except RelayRejected as error:
+        if error.status == 404:
+            return None
+        raise
+    targets = answer.get("targets")
+    return targets if isinstance(targets, dict) else None
+
+
 def send_now(event: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
     state = load_state()
     if not state:
@@ -610,6 +626,14 @@ def send_now(event: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
         raise
     record_relay_accepted(state)
     _note_push(True)
+    return answer
+
+
+def post_outgoing_to_pairing(outgoing: dict[str, Any], installation_id: str | None, state: dict[str, Any]) -> dict[str, Any]:
+    """Deliver a prepared diagnostic event under one explicit pairing."""
+    with for_device(installation_id):
+        answer = _post_outgoing(state, lambda: outgoing, 15.0)
+    record_relay_accepted(state)
     return answer
 
 

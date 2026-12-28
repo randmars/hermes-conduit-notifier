@@ -18,7 +18,7 @@ import { WATCH_TOOLS_CAPABILITY, WatchToolGrants, watchToolRoutes } from './watc
 
 // Self-reported relay version/capabilities, surfaced via GET /v1/meta so the
 // app can show compatibility state (keep the version in sync with package.json).
-const RELAY_CAPABILITIES = ['decisions', 'decision-cards', 'meta', 'e2e-v1', WATCH_TOOLS_CAPABILITY, WATCH_AUDIO_CAPABILITY, 'calls', 'voip-calls', 'watch-calls', 'ring-sessions', 'ring-controls', 'location-push', 'phone-changes', MAPS_TOKENS_CAPABILITY, LIVE_ACTIVITIES_CAPABILITY, TOKEN_PROOF_CAPABILITY, 'clarify-skip', 'push-levels', 'room-invites', 'device-gateway-removal'];
+const RELAY_CAPABILITIES = ['decisions', 'decision-cards', 'meta', 'e2e-v1', WATCH_TOOLS_CAPABILITY, WATCH_AUDIO_CAPABILITY, 'calls', 'voip-calls', 'watch-calls', 'ring-sessions', 'ring-controls', 'location-push', 'phone-changes', MAPS_TOKENS_CAPABILITY, LIVE_ACTIVITIES_CAPABILITY, TOKEN_PROOF_CAPABILITY, 'clarify-skip', 'push-levels', 'room-invites', 'device-gateway-removal', 'current-registration'];
 const RELAY_INFO = (() => {
   try {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -697,6 +697,17 @@ async function route(request, response) {
       credential: `${claimed.installationId}.${claimed.gatewayId}.${claimed.gatewaySecret}`,
       relay_url: config.publicUrl,
     });
+  }
+
+  if (request.method === 'GET' && url.pathname === '/v1/registrations/current') {
+    const gateway = authenticatedGateway(request);
+    if (!gateway) return sendJson(response, 401, { error: 'unauthorized' });
+    enforceRateLimit(`registration:${gateway.installationId}:${gateway.gatewayId}`, 30, 60_000);
+    const installation = store.activeInstallation(gateway.installationId);
+    if (!installation || !installation.active) return sendJson(response, 404, { error: 'not_found' });
+    // Ordinary notifications only use the phone device token.  The Watch has
+    // a call-only PushKit route, so it is deliberately absent here.
+    return sendJson(response, 200, { targets: { iphone: { registered: Boolean(installation.deviceToken) } } });
   }
 
   if (request.method === 'POST' && url.pathname === '/v1/events') {

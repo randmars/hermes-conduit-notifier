@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import e2e, push_proxy, session_titles
-from .client import DEFAULT_RELAY_URL, RelayRejected, UnpairedLocally, build_outgoing, claim_pairing, e2e_status, load_state, other_devices, post_event, record_relay_accepted, record_relay_refusal, request_key_rotation, send_now, set_redact_content, state_path, unpair
+from .client import DEFAULT_RELAY_URL, RelayRejected, UnpairedLocally, build_outgoing, claim_pairing, e2e_status, load_state, other_devices, paired_devices, pairing_registration, post_event, post_outgoing_to_pairing, record_relay_accepted, record_relay_refusal, request_key_rotation, send_now, set_redact_content, state_path, unpair
 from .relay_urls import check_request_url
 from .events import event_id, plugin_hello, push_event
 
@@ -239,6 +239,16 @@ def _block_operator(relay_url: str) -> str:
     return "ask whoever runs the relay"
 
 
+def _send_test_to_pairing(event: dict[str, Any], installation_id: str | None, state: dict[str, Any], *, corrupt: bool = False) -> dict[str, Any]:
+    """One pairing's test outcome. The caller prints only sanitized fields."""
+    outgoing = build_outgoing(event, state)
+    if corrupt:
+        if "e2e" not in outgoing:
+            raise RuntimeError("encryption_off")
+        outgoing["e2e"]["ct"] = _flipped(outgoing["e2e"]["ct"])
+    return post_outgoing_to_pairing(outgoing, installation_id, state)
+
+
 def dispatch(args: argparse.Namespace) -> int:
     action = getattr(args, "conduit_push_action", None)
     if action == "pair":
@@ -296,6 +306,12 @@ def dispatch(args: argparse.Namespace) -> int:
                               for installation, other in others)
             print(f"Also notifying: {names} (calls ring the device paired first, or the one picked in Conduit)")
         print(f"Redact content: {'on' if state.get('redact_content') else 'off'}")
+        try:
+            registration = pairing_registration(state)
+        except _RELAY_ERRORS:
+            registration = None
+        if registration and isinstance(registration.get("iphone"), dict):
+            print("Current iPhone registration: " + ("registered" if registration["iphone"].get("registered") else "not registered"))
         encryption = e2e_status(state)
         if encryption["enabled"]:
             origin = {
@@ -353,17 +369,38 @@ def dispatch(args: argparse.Namespace) -> int:
             record_relay_accepted(state)
             print("Broken encrypted test notification accepted by the Conduit relay. The phone should show only generic text.")
             return 0
-        try:
-            send_now(event)
-        except _RELAY_ERRORS as error:
-            print(f"The Conduit relay did not accept the test notification: {error}")
-            if getattr(error, "edge_blocked", False):
-                relay_url = str((load_state() or {}).get("relay_url") or DEFAULT_RELAY_URL)
-                print("That empty 403 came from something in front of the relay blocking this host, not from the "
-                      f"relay, so pairing again won't help. To get it lifted, {_block_operator(relay_url)}.")
-            return 1
-        print("Test notification accepted by the Conduit relay.")
-        return 0
+        failed = False
+        for installation_id, state in paired_devices():
+            try:
+                registration = pairing_registration(state)
+            except _RELAY_ERRORS:
+                print(f"iPhone ({_printable(state.get('installation_id') or 'main')}): registration=unavailable")
+                failed = True
+                continue
+            target = registration.get("iphone") if registration else None
+            label = f"iPhone ({_printable(state.get('installation_id') or 'main')})"
+            if not isinstance(target, dict):
+                print(f"{label}: registration=unavailable")
+                failed = True
+                continue
+            if not target.get("registered"):
+                print(f"{label}: delivered=false reason=not_registered")
+                failed = True
+                continue
+            try:
+                answer = _send_test_to_pairing(event, installation_id, state, corrupt=getattr(args, "corrupt", False))
+            except _RELAY_ERRORS:
+                print(f"{label}: delivered=false reason=relay_unavailable")
+                failed = True
+                continue
+            delivered = answer.get("delivered") is True
+            line = f"{label}: delivered={'true' if delivered else 'false'}"
+            reason = answer.get("reason")
+            if not delivered and isinstance(reason, str) and reason.isprintable():
+                line += f" reason={reason}"
+            print(line)
+            failed |= not delivered
+        return int(failed)
     if action == "redact":
         if not set_redact_content(args.mode == "on"):
             print("This Hermes profile is not paired with Conduit.")
