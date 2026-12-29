@@ -38,14 +38,13 @@ import sqlite3
 import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pytest
 import yaml
 
-from conftest import COPY_IGNORE, PLUGIN, ROOT, TOKEN, _free_port, _hermes_bin
+from conftest import COPY_IGNORE, PLUGIN, ROOT, TOKEN, _free_port, _hermes_bin, own_host, wait_for_session_relay
 
 PROFILES = ("launch", "second")
 # How many steps a turn tries in a Bot Chat: one past the quick budget
@@ -298,7 +297,7 @@ def _run_dashboard(tmp: Path, isolation: str, script: List[tuple],
     home.mkdir()
     # These profiles receive the plugin under test explicitly and use local
     # model servers. Do not fetch unrelated catalog defaults during setup.
-    env = {**os.environ, "HERMES_HOME": str(home), "HERMES_DASHBOARD_SESSION_TOKEN": TOKEN,
+    env = {**os.environ, **own_host(home), "HERMES_HOME": str(home), "HERMES_DASHBOARD_SESSION_TOKEN": TOKEN,
            "HERMES_DISABLE_LAZY_INSTALLS": "1", "NO_COLOR": "1"}
     for profile in PROFILES[1:]:
         subprocess.run([hermes, "profile", "create", profile], env=env, check=True, capture_output=True, timeout=180)
@@ -324,27 +323,7 @@ def _run_dashboard(tmp: Path, isolation: str, script: List[tuple],
         proc = subprocess.Popen([hermes, "dashboard", "--no-open", "--skip-build", "--port", str(port)],
                                 env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            deadline = time.monotonic() + 150
-            relay = None
-            while True:
-                if proc.poll() is not None:
-                    raise RuntimeError(f"the dashboard exited ({proc.returncode}):\n{log_path.read_text()[-4000:]}")
-                if time.monotonic() > deadline:
-                    raise RuntimeError(f"the dashboard did not become ready (relay: {relay!r}):\n"
-                                       f"{log_path.read_text()[-4000:]}")
-                try:
-                    request = urllib.request.Request(f"http://127.0.0.1:{port}/api/status",
-                                                     headers={"X-Hermes-Session-Token": TOKEN})
-                    with urllib.request.urlopen(request, timeout=5) as response:
-                        # HTTP can answer before the relay keeper has installed its
-                        # gateway connection. Let the fixture finish booting it before
-                        # the first WebSocket's short dial, without a competing spawn.
-                        relay = json.load(response).get("session_relay")
-                        if relay is None or relay.get("state") in {"ready", "local"}:
-                            break
-                except OSError:
-                    pass
-                time.sleep(0.5)
+            wait_for_session_relay(proc, port, log_path, timeout=150)
             asyncio.run(_drive(port, run, script))
             time.sleep(1)
         finally:
@@ -753,7 +732,8 @@ out.write_text(json.dumps(seen))
 
 def test_a_workstreams_worktree_is_hermes_own(tmp_path: Path) -> None:
     """M4: a coding workstream's worktree is made with Hermes' own subagent
-    worktree code (tools/subagent_worktree.py) on its own branch, removed on
+    worktree code (agent/subagents/worktree.py, previously
+    tools/subagent_worktree.py) on its own branch, removed on
     resolve only when it holds nothing, made again at the same path when
     the workstream is sent words again, and refused outside a repository."""
     home = tmp_path / "home"
