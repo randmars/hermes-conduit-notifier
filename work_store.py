@@ -1181,6 +1181,10 @@ class Store:
             rows = con.execute("SELECT * FROM outbox WHERE accepted_at = 0 AND outcome = '' ORDER BY created_at").fetchall()
         return [dict(row) for row in rows]
 
+    def undelivered_answers(self) -> list[dict]:
+        """His answers no bot has heard yet, old ones included: listed for a person, never replayed."""
+        return [row for row in self.outbox_pending() if row["kind"] == "line_answer"]
+
 
 def host_stamp() -> str:
     """This Hermes process, as a workstream's or a pending send's host:

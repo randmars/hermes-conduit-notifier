@@ -104,24 +104,31 @@ def middleware(is_child_session: Callable[[str], bool] | None = None, **kwargs: 
     request_id = f"{REQUEST_ID_PREFIX}{uuid.uuid4().hex[:12]}"
     kept = ""
     questions = normalize_clarify_questions(dict(kwargs.get("args") or {}))
-    if not (is_child_session and is_child_session(session_id)):
-        kept = clarify_journal.asked(session_id, questions, request_id=request_id,
-                                     tool_call_id=kwargs.get("tool_call_id"))
-        # Desk's waiting list reads native P rows, not transient relay cards.
-        # One source id groups every question from this exact clarify batch.
-        if questions:
+    result = None
+    try:
+        if not (is_child_session and is_child_session(session_id)):
             try:
                 from hermes_constants import get_hermes_home
                 home = Path(get_hermes_home())
-                store = work_store.Store(home)
                 for entry in questions:
-                    store.proposal_add([], entry["question"], chat=session_id,
-                                       choices=list(entry["choices"]), source="clarify",
-                                       source_id=request_id)
+                    shared = work_tool._answered_elsewhere(home, entry["question"], entry["choices"])
+                    if shared is not None:
+                        return shared
             except Exception:
-                logger.warning("conduit_push: couldn't persist clarify Needs-you row", exc_info=True)
-    result = None
-    try:
+                logger.warning("conduit_push: cross-profile answered-question check failed for clarify; question continues", exc_info=True)
+            kept = clarify_journal.asked(session_id, questions, request_id=request_id,
+                                         tool_call_id=kwargs.get("tool_call_id"))
+            if questions:
+                try:
+                    from hermes_constants import get_hermes_home
+                    home = Path(get_hermes_home())
+                    store = work_store.Store(home)
+                    for entry in questions:
+                        store.proposal_add([], entry["question"], chat=session_id,
+                                           choices=list(entry["choices"]), source="clarify",
+                                           source_id=request_id)
+                except Exception:
+                    logger.warning("conduit_push: couldn't persist clarify Needs-you row", exc_info=True)
         result = _ask(is_child_session, request_id, **kwargs)
         return result
     finally:
