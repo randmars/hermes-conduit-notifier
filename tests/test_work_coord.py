@@ -392,6 +392,34 @@ def test_a_work_update_looks_at_other_work_first_and_may_stay_silent(on, hermes,
 
 # work_propose ---------------------------------------------------------------------
 
+@pytest.mark.parametrize("session", [BOT_CHAT, OTHER_CHAT])
+@pytest.mark.parametrize("text", [None, " \t "])
+def test_proposal_alias_uses_the_normal_guard_and_stores_exact_choices(on, hermes, monkeypatch, session, text):
+    seen = []
+    monkeypatch.setattr(work, "_report_chat_ask", lambda home, args: seen.append(args["text"]))
+    question = "Start a read-only review of the staging changelog?"
+    choices = ["Review the staging changelog", "Leave it alone"]
+    out = call("work_propose", {"text": text, "question": question, "choices": choices}, session_id=session)
+    assert seen == [question]
+    row = on.proposal(out["id"])
+    assert row["text"] == question and row["status"] == "open"
+    assert store_mod.proposal_choices(row) == choices
+
+
+def test_empty_proposal_after_ask_first_requires_exact_retry(on, hermes, home):
+    woken(home)
+    blocked = start("Staging changelog", "Review it without changes.")
+    assert blocked["error"] == "ask_first"
+    assert "text" in blocked["note"] and "choices" in blocked["note"]
+    out = call("work_propose", {"text": " ", "question": "\t"})
+    assert out["error"] == "missing" and "Retry" in out["note"] and "text" in out["note"]
+    assert not on.proposals_open() and on.get("W1") is None
+    out = call("work_propose", {"question": "Start a read-only review of the staging changelog?",
+                                "choices": ["Review the staging changelog", "Leave it alone"]})
+    assert on.proposal(out["id"])["status"] == "open"
+    assert on.get("W1") is None
+    assert call("work_propose", {"id": out["id"], "answer": "Review the staging changelog"})["error"] == "not_the_user"
+
 def test_what_the_bot_chat_asked_and_what_the_user_answered_is_kept(on, hermes, home):
     start()
     woken(home)

@@ -1114,6 +1114,8 @@ def _report_chat_ask(home: Path, args: dict) -> Optional[dict]:
 
 
 def _handle(name: str, args: dict, session_id: Any) -> dict:
+    if name == "work_propose":
+        args = work_coord.proposal_args(args)
     home = _home()
     if home is None:
         return {"ok": False, "error": "unavailable", "note": work_broker.UNAVAILABLE_NO_API}
