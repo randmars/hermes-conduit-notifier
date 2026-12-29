@@ -130,10 +130,10 @@ def middleware(is_child_session: Callable[[str], bool] | None = None, **kwargs: 
                 except Exception:
                     logger.warning("conduit_push: couldn't persist clarify Needs-you row", exc_info=True)
         result = _ask(is_child_session, request_id, **kwargs)
+        return result
     finally:
         _withdraw_clarify_proposals(request_id)
-    clarify_journal.ended(kept, result)
-    return result
+        clarify_journal.ended(kept, result)
 
 
 def _withdraw_clarify_proposals(request_id: str) -> None:

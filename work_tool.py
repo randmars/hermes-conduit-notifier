@@ -997,16 +997,16 @@ def _answered_elsewhere(home: Path, text: str, choices: list) -> Optional[dict]:
     import time
     from . import profile_sharing
 
-    since = time.time() - 14 * 86400
+    since = time.time() - 30 * 86400
     homes = [(work_broker.profile_of(home), home), *profile_sharing.profile_homes(home)]
     history = []
     for _profile, other_home in homes:
         try:
             rows = work_store.Store(other_home).proposals_answered(since=since, limit=1000)
-            history.extend(row for row in rows if row.get("status") == "approved")
+            history.extend(row for row in rows if row.get("status") != "declined")
         except Exception:
             logger.warning("conduit_push: couldn't read another profile's answered questions", exc_info=True)
-    match = ask_repeat.repeat_of(text, choices, history, window=14 * 86400)
+    match = ask_repeat.repeat_of(text, choices, history, window=30 * 86400)
     if match is None:
         return None
     row, _why = match
@@ -1032,7 +1032,12 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
     refused = work_coord.too_long_refusal(words)
     if refused is not None:
         return refused
-    text = work_coord._short(words, work_coord.PROPOSAL_CHARS)
+    changed = work_coord.changed_text(args)
+    text = work_coord.with_changed(words, args)
+    text, bad_steps = work_coord.steps_refusal(args, text)
+    if bad_steps is not None:
+        return bad_steps
+    text = work_coord._short(text, work_coord.PROPOSAL_CHARS)
     if not text:
         return {"ok": False, "error": "missing", "note": "Say what you ask in text: the exact action his tap approves."}
     choices, recommended, refused = work_coord._choices(args)
@@ -1063,7 +1068,7 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
     fallback = (f"Couldn't write to Rand's Needs you store. Block the card as needs_input with reason "
                 f"'Ask Rand: {text} ' followed by the choices as (a) ... (b) ...; the CoS bridge posts it.")
     try:
-        shared = _answered_elsewhere(home, words, choices)
+        shared = None if changed else _answered_elsewhere(home, words, choices)
         if shared is not None:
             return shared
     except Exception:
@@ -1109,7 +1114,7 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
             except Exception:
                 history = list(store.proposals_answered(since=since, limit=1000))
                 again = ask_repeat.repeat_of(text, choices, history)
-            if again is not None:
+            if again is not None and not changed:
                 return {"ok": False, "error": "already_answered", "id": again[0]["id"],
                         "note": ask_repeat.refusal(*again)}
         if same is not None:
@@ -1326,7 +1331,7 @@ def _post_chat_proposal(home: Path, store: work_store.Store, args: dict, session
     if refused or invalid_choices or not text:
         return refused or invalid_choices or {"ok": False, "error": "missing", "note": "Say what to ask."}
     try:
-        shared = _answered_elsewhere(home, text, choices)
+        shared = None if work_coord.changed_text(args) else _answered_elsewhere(home, text, choices)
         if shared is not None:
             return shared
     except Exception:
@@ -4059,12 +4064,16 @@ def _replay_one(home: Path, store: work_store.Store, broker: Optional[work_broke
     if _hosted_elsewhere(row.get("host")):
         return  # the process that wrote it is still up and settles it itself (notifier#744)
     if row["created_at"] < oldest:
-        store.outbox_done(row["id"], "expired")
+        if row["kind"] != "line_answer":  # an old answer is listed (undelivered_answers), never replayed or dropped
+            store.outbox_done(row["id"], "expired")
         return
     kind = row["kind"]
     if kind in ("line", "line_ask", "line_call", "line_answer", "line_tell"):
+        target = row["target"]
+        if kind == "line_answer" and work_coord._chat_gone(home, target):
+            target = _bot_chat_of(home) or target  # the asking chat is gone: its owner's Bot Chat hears the answer, once
         # A call's held line is held again while that call is still on.
-        _queue_wake(home, row["target"], row["text"],
+        _queue_wake(home, target, row["text"],
                     kind={"line_ask": "ask", "line_call": "call", "line_answer": "answer",
                           "line_tell": "tell"}.get(kind, "work"),
                     item=row["id"])
