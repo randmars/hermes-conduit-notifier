@@ -37,6 +37,7 @@ from typing import Any, Callable, Iterator, Optional
 
 from . import (client, room_bridge, room_choices, room_copies, room_files_link, room_identity, room_join, room_links,
                room_looks, room_own_bots, room_posts, room_start, room_work_news, session_titles)
+from .credential_refusal import notification_detail_has_credential
 from .events import event_id, push_event
 
 logger = logging.getLogger(__name__)
@@ -524,6 +525,10 @@ class Rooms:
                         "than invites do", received.link_id)
             return
         shown = self.link(received.link_id)
+        sender = shown["name"] if shown else ""
+        if notification_detail_has_credential(INVITE, room={"name": body["name"], "from": sender}):
+            logger.info("Linked Rooms dropped an invite containing disallowed display text")
+            return
         key = f"{received.link_id}/{body['room_id']}"
         with self.store.update() as state:
             if key in state["invites"]:
@@ -533,7 +538,7 @@ class Rooms:
                 logger.warning("Linked Rooms dropped a room.invite: this Hermes keeps %d", MAX_INVITES)
                 return
             invite = state["invites"][key] = {
-                **body, "link": received.link_id, "from": shown["name"] if shown else "", "received_at": now,
+                **body, "link": received.link_id, "from": sender, "received_at": now,
                 "status": "waiting", "joined": [], "members": None, "started_at": None, "ended_at": None,
                 "reason": None,
             }

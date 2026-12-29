@@ -6,6 +6,15 @@ import { normalizePreferences } from '../src/store.mjs';
 
 const preferences = { show_previews: true, completion_sound: false };
 
+test('refuses credential-shaped plaintext before full preview rendering', () => {
+  const event = { type: 'response.ready', event_id: 'ready:12345678', session_id: 'sess-1' };
+  for (const body of ['password: INERT-CANARY', 'session token: INERT-CANARY', 'private key: INERT-CANARY', 'access token: INERT-CANARY']) {
+    assert.throws(() => notificationFor(validateEvent({ ...event, body }), preferences), /credential_input_refused/);
+  }
+  const { payload } = notificationFor(validateEvent({ ...event, body: 'Review the password policy' }), preferences);
+  assert.equal(payload.aps.alert.body, 'Review the password policy');
+});
+
 const clarifyDecision = {
   kind: 'clarify',
   request_id: 'conduit-push-abc123',
@@ -19,6 +28,20 @@ const approvalDecision = {
   description: 'Run a dangerous shell command',
   choices: ['once', 'deny'],
 };
+
+test('blocks nested decision content before preview rendering and keeps ordinary routing', () => {
+  const event = { type: 'input.needed', event_id: 'input:12345678', title: 'Decision', body: 'Choose a color' };
+  const questions = [{ qid: '12345678', question: 'Color?', choices: ['Red', 'Blue'] },
+    { qid: 'q2', question: 'Size?', choices: ['Small'] }];
+  const preview = (items) => notificationFor(validateEvent({ ...event,
+    decision: { ...clarifyDecision, questions: items } }), preferences).payload.body.conduit.decision;
+  assert.equal(preview(questions).request_id, clarifyDecision.request_id);
+  assert.equal(preview(questions).questions[0].qid, '12345678');
+  assert.deepEqual(preview(questions).questions[0].choices, ['Red', 'Blue']);
+  for (const extra of [{ question: 'private key: INERT-CANARY' }, { choices: ['session token: INERT-CANARY'] }]) {
+    assert.throws(() => preview([questions[0], { ...questions[1], ...extra }]), /credential_input_refused/);
+  }
+});
 
 test('notificationFor embeds the decision in body.conduit only; top-level stays routing-only', () => {
   const event = {
@@ -951,6 +974,18 @@ const roomInviteBody = {
   room: { link: 'Lk3x9QwZ2b1c', id: 'conduit-0123abcd', name: 'Zoo trip', from: 'Furina' },
 };
 const inviteCopy = { title: 'Room invite', body: "Someone you've linked with invited you to a room." };
+
+for (const [body, key, fields] of [[callBody, 'call', ['title', 'reason']], [roomInviteBody, 'room', ['name', 'from']]]) {
+  for (const field of fields) {
+    test(`preview-enabled ${body.type} refuses ${field} before clipping or rendering`, () => {
+      const render = (input) => notificationFor(validateEvent(input), { show_previews: true }, { id: 'gw-1' }).payload;
+      const plain = { ...body, [key]: { ...body[key], [field]: 'Ordinary words' } };
+      assert.deepEqual(render(plain).body.conduit[key], plain[key]);
+      const marker = `${'Ordinary words '.repeat(20)}password: inert_fixture-001`;
+      assert.throws(() => render({ ...plain, [key]: { ...plain[key], [field]: marker } }), /credential_input_refused/);
+    });
+  }
+}
 
 test('validateEvent accepts a room invite and keeps its room', () => {
   const event = validateEvent(roomInviteBody);

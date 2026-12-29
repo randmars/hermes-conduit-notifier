@@ -37,6 +37,10 @@ except ImportError:  # everything but Windows
 from hermes_constants import get_hermes_home
 
 from . import e2e, link_status
+from .credential_refusal import ERROR as CREDENTIAL_INPUT_REFUSED
+from .credential_refusal import (
+    CredentialInputRefused, REFUSAL_COPY, is_credential_answer, is_credential_input, notification_detail_has_credential,
+)
 from .events import PLUGIN_VERSION, redact_event
 from . import push_proxy
 from .keep_alive import KeepAliveHTTPSHandler
@@ -543,7 +547,7 @@ def enqueue(event: dict[str, Any]) -> bool:
     on this event, so a drop has to fall back to the native clarify path
     instead of polling an answer that can never arrive.
     """
-    if _stopped.is_set():
+    if _stopped.is_set() or _notification_has_credential(event):
         return False
     # Every device the profile is paired with gets it (hermes-conduit#2758),
     # each through its own pairing; MAIN_ONLY events only the main one. A
@@ -645,8 +649,32 @@ def set_redact_content(enabled: bool) -> bool:
     return update_state(switch)
 
 
+def _notification_has_credential(event: dict[str, Any]) -> bool:
+    fields = ("title", "body", "session_title", "profile", "profile_name", "place", "headline", "title_label")
+    if any(is_credential_input(event.get(field)) for field in fields):
+        return True
+    if notification_detail_has_credential(event.get("type"), call=event.get("call"), room=event.get("room")):
+        return True
+    decision = event.get("decision")
+    if not isinstance(decision, dict):
+        return False
+    batch = decision.get("questions")
+    entries = [decision, *(batch if isinstance(batch, list) else [])]
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if any(is_credential_input(entry.get(field)) for field in ("question", "description")):
+            return True
+        choices = entry.get("choices")
+        if isinstance(choices, list) and any(is_credential_input(choice) for choice in choices):
+            return True
+    return False
+
+
 def build_outgoing(event: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     """The event exactly as it is sent to the relay for this pairing."""
+    if _notification_has_credential(event):
+        raise CredentialInputRefused()
     # Redaction (the user's explicit choice) applies first, then a pairing
     # that provisioned end-to-end encryption seals whatever content is left.
     return _sealed(_redacted(event, _with_profile_privacy(state)), state)
@@ -768,7 +796,7 @@ def _redact_key(state: dict[str, Any]) -> str:
     return str(key)
 
 
-def poll_decision(request_id: str) -> dict[str, Any]:
+def poll_decision(request_id: str, *, prompts: dict[str, str] | None = None) -> dict[str, Any]:
     """Poll the relay for a push-delivered clarify answer by plugin-minted id.
 
     Returns {"status": "answered", "answer": str} once the device responded
@@ -797,7 +825,7 @@ def poll_decision(request_id: str) -> dict[str, Any]:
                 method="GET",
                 credential=state["credential"],
             )
-            opened = opened_answers(status, state, request_id)
+            opened = opened_answers(status, state, request_id, prompts=prompts)
         except Exception as failure:  # noqa: BLE001 - another device may still answer
             error = error or failure
             continue
@@ -810,25 +838,31 @@ def poll_decision(request_id: str) -> dict[str, Any]:
     if not found:
         raise error or RuntimeError("No pairing answered.")
     pending = [status for status in found if isinstance(status, dict) and status.get("status") == "pending"]
+    refused = [status for status in found if isinstance(status, dict) and status.get("status") == CREDENTIAL_INPUT_REFUSED]
+    # Refused answers supply only their validated siblings, never a relay's
+    # remaining list (it may already have consumed the invalid response).
+    safe_siblings = {qid: value for status in refused for qid, value in status.get("answers", {}).items()}
     if not pending:
-        return found[0]
-    combined = _combined_pending(pending)
+        if refused and safe_siblings:
+            return {**refused[0], "answers": safe_siblings}
+        return refused[0] if refused else found[0]
+    combined = _combined_pending(pending, safe_siblings)
     if combined.get("status") == "answered":
         _release_elsewhere(request_id, _decision_devices(include_paused=True))
     return combined
 
 
-def _combined_pending(pending: list[dict[str, Any]]) -> dict[str, Any]:
+def _combined_pending(pending: list[dict[str, Any]], siblings: dict[str, Any]) -> dict[str, Any]:
     """One wait from every device that has the question pending
     (hermes-conduit#2758): a device whose card can be answered speaks for
     them over one whose can't, and a batch answered partly on one device and
     partly on another keeps every answer, completing once together they
     cover every question."""
-    if len(pending) == 1:
+    if len(pending) == 1 and not siblings:
         return pending[0]
     base = next((status for status in pending if status.get("deliverable") is not False), pending[0])
     combined = dict(base)
-    answers: dict[str, Any] = {}
+    answers = dict(siblings)
     remaining: list[Any] | None = None
     for status in pending:
         if isinstance(status.get("answers"), dict):
@@ -883,7 +917,8 @@ def _cancel_with(state: dict[str, Any], request_id: str) -> bool:
         return False
 
 
-def opened_answers(status: dict[str, Any], state: dict[str, Any], request_id: str) -> dict[str, Any]:
+def opened_answers(status: dict[str, Any], state: dict[str, Any], request_id: str, *,
+                   prompts: dict[str, str] | None = None) -> dict[str, Any]:
     """Decrypts the answers in a relay poll result for an E2E pairing.
 
     A pairing that provisioned a key only accepts answers sealed with it and
@@ -893,8 +928,32 @@ def opened_answers(status: dict[str, Any], state: dict[str, Any], request_id: st
     the clarify loop ends the question, telling the model the refused answer
     didn't count, instead of answering with it (hermes-conduit#2683).
     """
-    if state.get("e2e") is None or not isinstance(status, dict):
+    if not isinstance(status, dict):
         return status
+    # The poll has no question text. Use the caller's original per-question
+    # prompts, never text supplied by the respondent or returned by the relay.
+    def refused(value, qid):
+        prompt = (prompts or {}).get(qid, "")
+        return is_credential_answer(value, prompt)
+
+    def checked(data):
+        blocked = refused(data.get("answer"), "")
+        kept = {}
+        values = data.get("answers")
+        if isinstance(values, dict):
+            for qid, value in values.items():
+                if refused(value, qid):
+                    blocked = True
+                else:
+                    kept[qid] = value
+        if not blocked:
+            return data
+        return {"status": CREDENTIAL_INPUT_REFUSED, "error": CREDENTIAL_INPUT_REFUSED, "note": REFUSAL_COPY,
+                **({"answers": kept} if kept else {})}
+
+    answers = status.get("answers")
+    if state.get("e2e") is None:
+        return checked(status)
     has_answer = "answer" in status
     has_answers = isinstance(status.get("answers"), dict) and bool(status.get("answers"))
     if not has_answer and not has_answers:
@@ -919,9 +978,9 @@ def opened_answers(status: dict[str, Any], state: dict[str, Any], request_id: st
                 str(qid): e2e.open_answer_any(value, keys, question_id=str(qid), **context)
                 for qid, value in status["answers"].items()
             }
-        return opened
-    except Exception as error:
-        logger.warning("Conduit rejected an answer for %s that was not sealed by the paired phone: %s", request_id, error)
+        return checked(opened)
+    except Exception:
+        logger.warning("Conduit rejected an answer that was not sealed by the paired phone")
         # A batch's answers the paired phone did seal still count: the
         # clarify loop hands them to Hermes with the notice.
         sealed: dict[str, Any] = {}
@@ -930,7 +989,7 @@ def opened_answers(status: dict[str, Any], state: dict[str, Any], request_id: st
                 sealed[str(qid)] = e2e.open_answer_any(value, keys, question_id=str(qid), **context)
             except Exception:  # noqa: BLE001 - the refused one, or another like it
                 continue
-        return {"status": "rejected", **({"answers": sealed} if sealed else {})}
+        return checked({"status": "rejected", **({"answers": sealed} if sealed else {})})
 
 
 def e2e_status(state: dict[str, Any] | None = None) -> dict[str, Any]:

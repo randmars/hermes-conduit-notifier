@@ -1,6 +1,7 @@
 """Where a push comes from (push_place): a scheduled job's name, the work a
 Bot Chat's answer to a work update is about, else the chat's project. It
 rides sealed with the push's content and with the desktop's quiet decision."""
+import json
 import sqlite3
 import sys
 import types
@@ -219,11 +220,12 @@ def test_a_question_on_the_middleware_path_names_its_work(pushed, runs, registry
     queued = []
     monkeypatch.setattr(loop.client, "load_state", lambda: {"credential": "x"})
     monkeypatch.setattr(loop.client, "enqueue", lambda event: queued.append(event) or True)
-    monkeypatch.setattr(loop.client, "poll_decision", lambda request_id: {"status": "answered", "answer": "Yes"})
+    monkeypatch.setattr(loop.client, "poll_decision", lambda request_id, *, prompts=None: {"status": "answered", "answer": "Yes"})
     monkeypatch.setattr(loop.client, "cancel_decision", lambda request_id: True)
     monkeypatch.setattr(loop, "POLL_INTERVAL_SECONDS", 0.01)
-    loop.middleware(tool_name="clarify", args={"question": "Ship it?", "choices": ["Yes", "No"]},
+    result = loop.middleware(tool_name="clarify", args={"question": "Ship it?", "choices": ["Yes", "No"]},
                     next_call=lambda args: time.sleep(5), session_id="bot-chat", turn_id="t")
+    assert json.loads(result)["user_response"] == "Yes"
     assert queued and queued[0]["type"] == "input.needed" and queued[0]["place"] == named
 
 

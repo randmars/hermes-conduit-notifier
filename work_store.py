@@ -990,17 +990,21 @@ class Store:
         return next((row for row in rows if wanted & set(proposal_refs(row))), None)
 
     def proposal_answer(self, item: str, status: str, answer: str = "", *, target: str = "",
-                        line: Optional[Callable[[dict], str]] = None) -> Optional[dict]:
-        """The user's answer to an open proposal; None when it isn't open.
+                        line: Optional[Callable[[dict], str]] = None, checked: Optional[dict] = None) -> Optional[dict]:
+        """The user's answer to an open proposal; None if it closed or changed.
+        With ``checked``, bind the update to the stored prompt and choice
+        context used to classify the reply as free text or a structured pick.
         With ``target`` and ``line`` (the answer's line for that Bot Chat's
         next work update), the line is in the outbox in the same write, as
         ``outbox`` on the row: an answer a restart catches before its update
         is queued still goes out (``line_answer``)."""
         if status not in ("approved", "declined", "answered", "dismissed"):
             raise ValueError(f"unknown answer {status}")
+        context = " AND text IS ? AND choices IS ? AND source IS ?" if checked is not None else ""
+        context_values = tuple(checked[key] for key in ("text", "choices", "source")) if checked is not None else ()
         with self._db() as con:
             changed = con.execute("UPDATE proposals SET status = ?, answer = ?, answered_at = ? WHERE id = ? AND "
-                                  "status = 'open'", (status, answer, time.time(), item)).rowcount
+                                  "status = 'open'" + context, (status, answer, time.time(), item, *context_values)).rowcount
             row = con.execute("SELECT * FROM proposals WHERE id = ?", (item,)).fetchone() if changed else None
             done = dict(row) if row else None
             if done is not None and target and line is not None:

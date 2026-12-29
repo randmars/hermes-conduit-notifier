@@ -27,6 +27,7 @@ import time
 from typing import Any, Callable, NamedTuple
 
 from . import client
+from .credential_refusal import refuse_if_credential_input
 
 logger = logging.getLogger("hermes.plugins.conduit_push")
 
@@ -135,6 +136,9 @@ def handle(args: Any, *, session_id: Any = None, is_child: Callable[[Any], bool]
 
 def _handle(args: Any, session_id: Any, is_child: Callable[[Any], bool]) -> dict[str, Any]:
     args = args if isinstance(args, dict) else {}
+    refused = refuse_if_credential_input(args.get("title")) or refuse_if_credential_input(args.get("body"))
+    if refused:
+        return refused
     title, title_cut = _line(args.get("title"), MAX_TITLE_CHARS)
     body, body_cut = _line(args.get("body"), MAX_BODY_CHARS)
     if not title or not body:

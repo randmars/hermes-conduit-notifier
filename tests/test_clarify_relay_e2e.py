@@ -445,11 +445,18 @@ def test_encrypted_batch_clarify_round_trips_without_the_relay_seeing_content(re
         assert envelope["req"] == request_id
         assert [q["question"] for q in decision["questions"]] == ["Which environment?", "Ship the migration too?"]
 
-        # A plaintext answer from anywhere but the phone never answers: the
-        # plugin releases the decision and tells the model nothing was
-        # answered, without waiting on Hermes' own prompt (hermes-conduit#2683).
-        forged = _request(gateway["base"], f"/v1/decisions/{request_id}/respond", method="POST",
-                          body={"answer": "prod", "question_id": "q0"}, credential=gateway["device_credential"])
+        # Relay format admission rejects plaintext and leaves the card open.
+        path = f"/v1/decisions/{request_id}/respond"
+        plaintext = _request(gateway["base"], path, method="POST",
+                             body={"answer": "prod", "question_id": "q0"}, credential=gateway["device_credential"])
+        assert plaintext[0] == 400
+        assert plaintext[1]["error"] == "sealed_answer_required"
+
+        # An envelope for a different request has the right wire format but
+        # is still rejected by the plugin's existing request binding check.
+        other = e2e.seal_answer("prod", keys, request_id="conduit-push-other-request", question_id="q0", **context)
+        forged = _request(gateway["base"], path, method="POST",
+                          body={"answer": other, "question_id": "q0"}, credential=gateway["device_credential"])
         assert forged[0] == 200
         deadline = time.time() + 5
         while request_id not in released and time.time() < deadline:

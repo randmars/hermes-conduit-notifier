@@ -2894,8 +2894,14 @@ def _deliver(store: work_store.Store, broker: work_broker.Broker, work: work_sto
     since words sent into the turn would only wait behind the question.
     ``own``: from a turn the Bot Chat started itself; ``said``: the Bot
     Chat's own words in them, for the ledger."""
+    from .credential_refusal import CredentialInputRefused, refusal
+
     home = store.home
-    if answer and work.status == "needs_you" and _answered_question(home, work, answer, since):
+    try:
+        answered = answer and work.status == "needs_you" and _answered_question(home, work, answer, since)
+    except CredentialInputRefused:
+        return {**refusal(), "ref": work.ref, "title": work.title}
+    if answered:
         work_coord.sent(store, work, said or answer, "", "answered", own)
         return {"ok": True, "ref": work.ref, "title": work.title, "outcome": "answered",
                 "note": f"{work.ref} was waiting on the user's answer to its question: this answered it, "
