@@ -1010,7 +1010,7 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
         return refused
     text = work_coord._short(words, work_coord.PROPOSAL_CHARS)
     if not text:
-        return {"ok": False, "error": "missing", "note": "Say what you ask in text: the exact action his tap approves."}
+        return {"ok": False, "error": "missing", "note": work_coord.PROPOSAL_RETRY}
     choices, recommended, refused = work_coord._choices(args)
     if refused is not None:
         return refused
@@ -1291,10 +1291,12 @@ def _post_chat_proposal(home: Path, store: work_store.Store, args: dict, session
         return {"ok": False, "error": "escalation_required", "note": "Withdraw the old question if obsolete. "
                 "Raise the revised question without replaces so it goes through the escalation ladder."}
     text = str(args.get("text") or "").strip()
+    if not text:
+        return {"ok": False, "error": "missing", "note": work_coord.PROPOSAL_RETRY}
     refused = work_coord.too_long_refusal(text)
     choices, recommended, invalid_choices = work_coord._choices(args)
-    if refused or invalid_choices or not text:
-        return refused or invalid_choices or {"ok": False, "error": "missing", "note": "Say what to ask."}
+    if refused or invalid_choices:
+        return refused or invalid_choices
     shown = _as_shown(choices, recommended)
     target = ask_repeat.ownership_target(text, shown, {who, *(profile for profile, _, _ in _bots(home))})
     if target == who:
@@ -1304,10 +1306,15 @@ def _post_chat_proposal(home: Path, store: work_store.Store, args: dict, session
     question = (f"Needs-you screening from {who}: {text}\nChoices (recommended first): {' / '.join(shown)}\n"
                 "Resolve this with the roster owner or pass it up the escalation ladder. Only the Chief of Staff asks Rand. "
                 "This handoff is not approval for any action.")
-    return _ask(home, store, {"bot": target, "text": question}, str(session_id).strip(), include_user_words=False)
+    result = _ask(home, store, {"bot": target, "text": question}, str(session_id).strip(), include_user_words=False)
+    if result.get("ok"):
+        result["note"] += " This is an owner handoff, not a Needs you receipt or approval."
+    return result
 
 
 def _handle(name: str, args: dict, session_id: Any) -> dict:
+    if name == "work_propose":
+        args = work_coord.proposal_args(args)
     home = _home()
     if name == "work_propose" and (home is None or work_broker.unavailable_reason()):
         posted = _headless_propose(args, home)

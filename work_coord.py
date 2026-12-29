@@ -101,12 +101,32 @@ _ANSWER_NOTE_HEAD = "[From Desk, Rand's own app: "
 _ANSWER_NOTE_ID = re.compile(r"\bNeeds you question (P\d+)\b")
 _ANSWER_NOTE_HEAD_CHARS = 600
 
+PROPOSAL_RETRY = (
+    "Nothing was asked. Retry work_propose with non-empty text naming the exact action and target, "
+    "and 2–4 specific choices, recommended first. After ask_first, use the action just blocked; "
+    "if you cannot recover the exact action and choices, do not file a guess or act. "
+    "Use the normal owner/Chief of Staff route, not a question in plain chat."
+)
+_ASK_FIRST_PROPOSE = (
+    "Call work_propose with text naming the exact action and target from this blocked call, and 2–4 specific "
+    "choices, recommended first. Use the existing owner/Chief of Staff route where required. "
+    "A handoff is not an answer or approval; do not act on it."
+)
+
+
+def proposal_args(args: dict) -> dict:
+    """Canonicalize the old question field before any screening or routing."""
+    text = args.get("text")
+    if isinstance(text, str) and text.strip():
+        return args
+    alias = args.get("question")
+    return dict(args, text=alias if isinstance(alias, str) and alias.strip() else "")
+
+
 ASK_FIRST_START = ("The user asked to be asked first (Edit Bot > Work > Coordination: Ask), and they didn't start "
-                   "this turn, so nothing was started. Tell them what you'd start and why, record it with "
-                   "work_propose, and start it once they say yes.")
+                   "this turn, so nothing was started. " + _ASK_FIRST_PROPOSE)
 ASK_FIRST_STOP = ("The user asked to be asked first (Edit Bot > Work > Coordination: Ask), and they didn't start "
-                  "this turn, so {ref} wasn't stopped. Tell them why you'd stop it, record it with work_propose, "
-                  "and stop it once they say yes.")
+                  "this turn, so {ref} wasn't stopped. " + _ASK_FIRST_PROPOSE)
 LEFT_ALONE = ("The user kept you out of {ref}, and they didn't start this turn, so nothing was done to it. "
               "Tell them what you noticed and what you'd do; they decide.")
 TOO_MANY = ("You've sent {ref} {count} messages in the last hour from turns the user didn't start, the most this "
@@ -1122,7 +1142,7 @@ def propose(home: Path, store: work_store.Store, args: dict, session_id: Any, ch
         return refused
     text = _short(args.get("text"), PROPOSAL_CHARS)
     if not text:
-        return {"ok": False, "error": "missing", "note": "Say what you ask in text, or give id and answer."}
+        return {"ok": False, "error": "missing", "note": PROPOSAL_RETRY}
     choices, recommended, refused = _choices(args)
     if refused is not None:
         return refused
