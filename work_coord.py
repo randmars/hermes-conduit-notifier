@@ -29,7 +29,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import stamps, work_store
+from . import ask_repeat, stamps, work_store
 from .sqlite_reads import bounded_read, reader_slot
 
 logger = logging.getLogger(__name__)
@@ -787,6 +787,12 @@ SCHEMA = {
                  "description": "Every workstream one decision covers (W1, W3), when it's more than one."},
         "replaces": {"type": "string", "description": "An open question (P1) this rewords, with new evidence; "
                      "it keeps its choices, recommended one and going ahead unless you give them."},
+        "steps": {"type": "array", "items": {"type": "string"}, "description": "When one job has several steps (a payment with a fee, a filing and a transfer), list them all here in one question; with steps give total, on_yes and on_failure too."},
+        "total": {"type": "string", "description": "With steps: the whole amount or scope his yes covers."},
+        "on_yes": {"type": "string", "description": "With steps: what you do when he says yes."},
+        "on_failure": {"type": "string", "description": "With steps: what you do if a step fails."},
+        "changed": {"type": "string", "description": "What is different (payee, amount, item or scope) from a question he "
+                    "already answered yes; without it a repeat of an answered question is sent back with his answer."},
         "new": {"type": "string", "description": "What came up since the user declined a question about this "
                                                  "work, when you ask about it again."},
         "id": {"type": "string", "description": "The question the user answered (P1)."},
@@ -889,7 +895,7 @@ def _asked_before(store: work_store.Store, refs: list[str], new: str, *, besides
     return None
 
 
-CHOICES_MIN, CHOICES_MAX, CHOICE_CHARS = 2, 4, 60
+CHOICES_MIN, CHOICES_MAX, CHOICE_CHARS = 2, 4, 300
 # How many of the day's answered questions a new one about no workstream is
 # held against, newest first.
 CLOSED_COMPARED = 50
@@ -911,7 +917,10 @@ def _choices(args: dict) -> tuple[Optional[list[str]], str, Optional[dict]]:
         return None, "", {"ok": False, "error": "missing", "note": "choices is a list of two to four options."}
     choices: list[str] = []
     for value in raw:
-        choice = _short(value, CHOICE_CHARS)
+        if not isinstance(value, str) or len(value) > CHOICE_CHARS:
+            return None, "", {"ok": False, "error": "too_long",
+                              "note": f"Each choice must be text no longer than {CHOICE_CHARS} characters; choices are never shortened."}
+        choice = value.strip()
         if choice and choice.casefold() not in (known.casefold() for known in choices):
             choices.append(choice)
     if not CHOICES_MIN <= len(choices) <= CHOICES_MAX:
@@ -923,6 +932,8 @@ def _choices(args: dict) -> tuple[Optional[list[str]], str, Optional[dict]]:
         if match is None:
             return None, "", {"ok": False, "error": "missing", "note": "recommended is one of choices, as written."}
         recommended = match
+    if any(re.search(r"\b(?:this tap does not approve|does not approve|no action|do nothing)\b", c, re.I) for c in choices):
+        return None, "", {"ok": False, "error": "no_actionable_choice", "note": "Every choice must state an actionable outcome; rewrite the non-actionable choice."}
     return choices, recommended, None
 
 
@@ -1083,6 +1094,38 @@ def _asked_lines(rows: list[dict], ago: Callable[[float], str], chat_titles: Opt
     return "\n".join([head, *lines, rule])
 
 
+def steps_refusal(args: dict, text: str) -> tuple[str, Optional[dict]]:
+    """One job in steps is one question: its steps, total, what happens on yes and on failure. Returns
+    (the question's words with them added, or why it is refused)."""
+    steps = [_short(step, 120) for step in (args.get("steps") or []) if isinstance(step, str) and step.strip()] \
+        if isinstance(args.get("steps"), list) else []
+    if not steps:
+        return text, None
+    parts = {name: _short(args.get(name), 120) for name in ("total", "on_yes", "on_failure")}
+    missing = [name for name, value in parts.items() if not value]
+    if len(steps) < 2 or missing:
+        return text, {"ok": False, "error": "incomplete_steps",
+                      "note": "Several steps of one job are asked as one question: give steps (two or more) with "
+                              f"total, on_yes and on_failure. Missing: {', '.join(missing) or 'a second step'}."}
+    if ask_repeat.names_a_gate(" ".join(steps), []):
+        return text, {"ok": False, "error": "one_gate_per_question",
+                      "note": "A payment, delete or message is its own question: ask it on its own, not bundled "
+                              "with the other steps."}
+    return (f"{text} Steps: {'; '.join(steps)}. Total: {parts['total']}. If yes: {parts['on_yes']}. "
+            f"If a step fails: {parts['on_failure']}."), None
+
+
+def changed_text(args: dict) -> str:
+    """The "what changed" a repeat of an answered question must name, or ''."""
+    return _short(args.get("changed"), 200)
+
+
+def with_changed(text: str, args: dict) -> str:
+    """The question's words led by what changed since his yes."""
+    changed = changed_text(args)
+    return f"Changed since his yes: {changed}. {text}" if changed and text else text
+
+
 def propose(home: Path, store: work_store.Store, args: dict, session_id: Any, chat: str = "") -> dict:
     """work_propose, from the Bot Chat or, with ``chat`` (its session),
     from another chat of the bot's, whose question is about no workstream
@@ -1140,9 +1183,13 @@ def propose(home: Path, store: work_store.Store, args: dict, session_id: Any, ch
     refused = too_long_refusal(args.get("text"))
     if refused is not None:
         return refused
-    text = _short(args.get("text"), PROPOSAL_CHARS)
+    text = _short(with_changed(args.get("text") if isinstance(args.get("text"), str) else "", args), PROPOSAL_CHARS)
     if not text:
         return {"ok": False, "error": "missing", "note": PROPOSAL_RETRY}
+    text, refused = steps_refusal(args, text)
+    if refused is not None:
+        return refused
+    text = _short(text, PROPOSAL_CHARS)
     choices, recommended, refused = _choices(args)
     if refused is not None:
         return refused
@@ -1203,13 +1250,24 @@ def propose(home: Path, store: work_store.Store, args: dict, session_id: Any, ch
         return {"ok": True, "id": replaces, "going_ahead": going_ahead,
                 "note": f"{replaces} now reads as you wrote it. Tell the user what changed in your reply; it's "
                         f"still one question.{ahead}"}
+    if recommended:
+        recent = store.proposals_answered(since=time.time() - 24 * 3600, limit=1000)
+        subject = ask_repeat.subject
+        for row in recent:
+            if not (set(work_store.proposal_refs(row)) & set(refs) or
+                    subject(row.get("text", ""), row.get("choices")) & subject(text, choices)):
+                continue
+            answer = str(row.get("answer") or "")
+            approved = row.get("status") == "approved" or bool(re.search(r"\b(?:yes|approve|pay it|go ahead|proceed|continue)\b", answer, re.I))
+            stopping = bool(re.search(r"\b(?:stop|wait|hold|cancel|keep .* stopped|do not proceed)\b", recommended, re.I))
+            if approved and stopping:
+                return {"ok": False, "error": "recommendation_contradicts_answer",
+                        "note": f"Recommended choice contradicts {row.get('id')}: Rand already approved this goal with «{answer}». Recommend a choice that carries it out or explain what materially changed."}
     refusal = _asked_before(store, refs, new, text=text, chat=chat)
     if refusal is not None:
         return refusal
     waiting = [row for row in open_questions(store) if (row.get("chat") or "") == chat]
     if len(waiting) >= MAX_OPEN_QUESTIONS_PER_CHAT:
-        # Each open question is a card the user answers: a pile of them is
-        # no question at all, and one that loops would fill their Work panel.
         return {"ok": False, "error": "too_many_open",
                 "note": f"The user already has {len(waiting)} of your questions waiting, so this one wasn't kept. "
                         "Reword one that covers it (replaces), or wait for their answers."}

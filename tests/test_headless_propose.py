@@ -234,3 +234,29 @@ def test_a_report_with_no_question_mark_and_full_choices_stays_in_its_own_store(
              "choices": ["Use the personal Login for the read", "Use the work Login for the read"]}
     real, out = _route(monkeypatch, tmp_path, asked, profile="op")
     assert out["ok"] and out["store"] == "op", out
+
+
+# Made-up numbers: one job (an IRS payment), asked again after his yes.
+IRS = {"text": "Pay IRS $100.00 from Tax Checking ending 0000 on 2026-12-29, cap $100.00.",
+       "choices": ["Yes, pay it", "No, keep stopped"], "recommended": "Yes, pay it"}
+
+
+def _answer_yes(tmp_path):
+    work_store.Store(tmp_path / "rand").proposal_answer("P1", "answered", "Yes, pay it")
+
+
+def test_an_answered_question_asked_again_gets_his_answer_not_a_new_question(monkeypatch, tmp_path):
+    assert _run(monkeypatch, tmp_path, dict(IRS))["ok"]
+    _answer_yes(tmp_path)
+    again = _run(monkeypatch, tmp_path, dict(IRS), task="t_other999")
+    assert not again["ok"] and again["error"] == "already_answered", again
+    assert "Yes, pay it" in again["note"] and len(_rows(tmp_path)) == 1
+
+
+def test_a_changed_amount_is_a_new_question_that_names_the_change(monkeypatch, tmp_path):
+    assert _run(monkeypatch, tmp_path, dict(IRS))["ok"]
+    _answer_yes(tmp_path)
+    bigger = dict(IRS, text=IRS["text"].replace("$100.00", "$900.00"), changed="amount $100.00 -> $900.00")
+    out = _run(monkeypatch, tmp_path, bigger, task="t_other999")
+    assert out["ok"], out
+    assert "Changed since his yes: amount $100.00 -> $900.00." in _rows(tmp_path)[-1]["text"]
