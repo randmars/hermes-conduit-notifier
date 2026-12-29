@@ -35,6 +35,11 @@ from hermes_cli.plugins import discover_plugins
 discover_plugins(force=True)
 from tools.registry import registry
 from tools.tool_search_catalog import _short_desc
+try:
+    from tools.tool_search_catalog import _first_sentence
+except ImportError:
+    def _first_sentence(description):
+        return _short_desc(description, max_chars=1_000_000)
 
 ours = []
 for entry in registry.get_all_entries():
@@ -43,7 +48,7 @@ for entry in registry.get_all_entries():
     description = entry.schema.get("description") or ""
     # The whole first sentence, uncut, to tell a cut line by, whatever marks it.
     ours.append({"name": entry.name, "line": _short_desc(description),
-                 "sentence": _short_desc(description, max_chars=1_000_000)})
+                 "sentence": _first_sentence(description)})
 print(json.dumps(sorted(ours, key=lambda tool: tool["name"])))
 """
 

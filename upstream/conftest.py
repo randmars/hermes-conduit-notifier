@@ -236,11 +236,38 @@ def _set_config(path: Path, enabled: bool, speech_url: str) -> None:
     path.write_text(yaml.safe_dump(config))
 
 
+def own_host(home: Path) -> Dict[str, str]:
+    """Do not share a host gateway reservation between disposable dashboards."""
+    return {"HERMES_GATEWAY_LOCK_DIR": str(home / ".host-state")}
+
+
+def wait_for_session_relay(proc: subprocess.Popen, port: int, log_path: Path, timeout: float) -> None:
+    """HTTP readiness can precede the session relay keeper's gateway attach."""
+    deadline = time.monotonic() + timeout
+    relay = None
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"the dashboard exited ({proc.returncode}):\n{log_path.read_text()[-4000:]}")
+        try:
+            request = urllib.request.Request(f"http://127.0.0.1:{port}/api/status",
+                                             headers={"X-Hermes-Session-Token": TOKEN})
+            with urllib.request.urlopen(request, timeout=5) as response:
+                relay = json.load(response).get("session_relay")
+                # Older dashboard versions serve their sessions in process.
+                if relay is None or relay.get("state") in {"ready", "local"}:
+                    return
+        except OSError:
+            pass
+        time.sleep(0.5)
+    raise RuntimeError(f"the dashboard did not become ready (relay: {relay!r}):\n{log_path.read_text()[-4000:]}")
+
+
 @pytest.fixture(scope="session")
 def dashboard(tmp_path_factory: pytest.TempPathFactory):
     hermes = _hermes_bin()
     home = tmp_path_factory.mktemp("hermes-home")
-    env = {**os.environ, "HERMES_HOME": str(home), "HERMES_DASHBOARD_SESSION_TOKEN": TOKEN, "NO_COLOR": "1"}
+    env = {**os.environ, **own_host(home), "HERMES_HOME": str(home),
+           "HERMES_DASHBOARD_SESSION_TOKEN": TOKEN, "NO_COLOR": "1"}
     for name in ("second", "disabled"):
         subprocess.run([hermes, "profile", "create", name], env=env, check=True, capture_output=True, timeout=120)
 

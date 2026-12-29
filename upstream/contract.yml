@@ -255,7 +255,8 @@ notes:
     (feature map: "Predictions"). Without that helper it records usage and calls
     release_clients directly; it must never close the shared chat's session resources.
   stopping a waiting workstream's agents: >-
-    work_tool._stop_agents calls tools.delegate_tool_registry.interrupt_subagent with the
+    work_tool._stop_agents calls agent.subagents.registry.interrupt_subagent (or
+    tools.delegate_tool_registry before v0.23.6) with the
     child_subagent_id subagent_start reported (feature map: "Delegate agents a chat started"). Hermes
     stops a chat's delegate agents only with its running turn, so a workstream stopped while it waits
     for them stops them itself. Without it they run on, and the turns their results start are
@@ -370,7 +371,8 @@ notes:
     it on fails quietly (Hermes keeps asking); turning it off stops the send and is retried, except
     on a Hermes without config.set, where nothing was ever turned on.
     A coding workstream's worktree (work_start worktree=true, M4) is Hermes' own subagent
-    worktree: tools.subagent_worktree's resolve_repo_root, local_backend_active,
+    worktree: agent.subagents.worktree's (tools.subagent_worktree before v0.23.6)
+    resolve_repo_root, local_backend_active,
     create_subagent_worktree and finalize_subagent_worktree (prune=False to look, prune=True only
     for an empty one). Without them work_start refuses worktree=true and starts nothing.
   bot screen hold: >-
@@ -528,6 +530,11 @@ notes:
     without one the claim stays and the takeover answers same_host as before.
     _session_has_active_delegations and _session_holds_transcript_claim keep a busy runtime's claim
     when Hermes has them. upstream/test_detached_claim_takeover.py holds it.
+# When a Hermes module moved, the import check requires at least one home.
+moved_modules:
+  tools.subagent_worktree: agent.subagents.worktree
+  tools.delegate_tool_registry: agent.subagents.registry
+
 # Upstream behaviors we know are broken, keyed by test and failure signature.
 # A listed test xfails while it fails with this signature, and fails when it
 # passes (upstream fixed it: review the workaround) or fails differently.
@@ -623,6 +630,10 @@ imports:
     optional: ["session_source_for"]
   agent.side_question:
     optional: ["_FORK_PROMPT", "answer_side_question", "trim_snapshot_for_fork"]
+  agent.subagents:
+    optional: ["worktree"]
+  agent.subagents.registry:
+    optional: ["interrupt_subagent"]
   agent.web_search_registry:
     optional: ["get_active_search_provider"]
   cron:
@@ -774,6 +785,8 @@ module_paths:
   - agent/redact
   - agent/session_source
   - agent/side_question
+  - agent/subagents
+  - agent/subagents/registry
   - agent/web_search_registry
   - cron
   - cron/jobs

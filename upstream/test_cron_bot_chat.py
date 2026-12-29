@@ -29,7 +29,7 @@ from typing import Any, Dict, List
 
 import pytest
 
-from conftest import COPY_IGNORE, PLUGIN, ROOT, TOKEN, _free_port, _hermes_bin
+from conftest import COPY_IGNORE, PLUGIN, ROOT, TOKEN, _free_port, _hermes_bin, own_host, wait_for_session_relay
 from test_bot_work import _fake_llm, _text_of, _write_profile
 
 HEADER = 'report: shown in the chat, no reply asked for]'
@@ -73,19 +73,23 @@ async def _socket(port: int, text: str = "", stored: str = "") -> str:
             while True:
                 frame = json.loads(await asyncio.wait_for(ws.recv(), 60))
                 if frame.get("id") == key:
-                    return frame.get("result") or {}
+                    assert "error" not in frame, f"{method} refused: {frame['error']}"
+                    return frame["result"]
 
         if stored:
             opened = await call("open", "session.resume", {"cols": 96, "session_id": stored})
         else:
             opened = await call("open", "session.create", {"cols": 96, "source": "desktop", "title": "Bot Chat"})
         if text:
-            await call("turn", "prompt.submit", {"session_id": opened.get("session_id", ""), "text": text})
+            assert stored, "the follow-up must resume the chat holding the report"
+            await call("turn", "prompt.submit", {"session_id": opened["session_id"], "text": text})
             deadline = time.monotonic() + WAIT_S
             while time.monotonic() < deadline:
                 frame = json.loads(await asyncio.wait_for(ws.recv(), WAIT_S))
                 if frame.get("method") == "event" and (frame.get("params") or {}).get("type") == "message.complete":
                     break
+            else:
+                pytest.fail("the cron follow-up turn did not complete")
         return stored or opened.get("stored_session_id", "")
 
 
@@ -123,7 +127,8 @@ def ran(tmp_path_factory: pytest.TempPathFactory) -> Dict[str, Any]:
     tmp = tmp_path_factory.mktemp("cron-bot-chat")
     home = tmp / "home"
     home.mkdir()
-    env = {**os.environ, "HERMES_HOME": str(home), "HERMES_DASHBOARD_SESSION_TOKEN": TOKEN, "NO_COLOR": "1"}
+    env = {**os.environ, **own_host(home), "HERMES_HOME": str(home), "HERMES_DASHBOARD_SESSION_TOKEN": TOKEN,
+           "HERMES_DISABLE_LAZY_INSTALLS": "1", "NO_COLOR": "1"}
     shutil.copytree(ROOT, home / "plugins" / PLUGIN, ignore=COPY_IGNORE)
     server = fake.FakeLLMServer(_responder(fake), default_text="default")
     server.start()
@@ -135,16 +140,7 @@ def ran(tmp_path_factory: pytest.TempPathFactory) -> Dict[str, Any]:
         proc = subprocess.Popen([hermes, "dashboard", "--no-open", "--skip-build", "--port", str(port)],
                                 env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            deadline = time.monotonic() + 150
-            while True:
-                if proc.poll() is not None:
-                    raise RuntimeError(f"the dashboard exited ({proc.returncode}):\n{log_path.read_text()[-4000:]}")
-                if time.monotonic() > deadline:
-                    raise RuntimeError(f"the dashboard did not start:\n{log_path.read_text()[-4000:]}")
-                with contextlib.suppress(OSError):
-                    if _http(port, "GET", "/api/health") is not None:
-                        break
-                time.sleep(0.5)
+            wait_for_session_relay(proc, port, log_path, timeout=150)
             result["chat"] = asyncio.run(_socket(port))
             # The bot acts first, before the user's turn on the socket (whose
             # session then holds the chat's writer, and Hermes' own delivery

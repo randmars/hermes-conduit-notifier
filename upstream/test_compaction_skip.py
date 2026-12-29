@@ -27,13 +27,12 @@ import signal
 import sqlite3
 import subprocess
 import time
-import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List
 
 import pytest
 
-from conftest import COPY_IGNORE, PLUGIN, ROOT, TOKEN, _free_port, _hermes_bin
+from conftest import COPY_IGNORE, PLUGIN, ROOT, TOKEN, _free_port, _hermes_bin, own_host, wait_for_session_relay
 from test_bot_work import _fake_llm, _text_of, _write_profile
 
 WAIT_S = 180
@@ -132,7 +131,8 @@ async def _chat(port: int, home: Path) -> None:
             while True:
                 frame = json.loads(await asyncio.wait_for(ws.recv(), WAIT_S))
                 if frame.get("id") == key:
-                    return frame.get("result") or {}
+                    assert "error" not in frame, f"{method} refused: {frame['error']}"
+                    return frame["result"]
 
         async def turn(params: Dict[str, Any]) -> None:
             await call("prompt.submit", params)
@@ -141,9 +141,12 @@ async def _chat(port: int, home: Path) -> None:
                 frame = json.loads(await asyncio.wait_for(ws.recv(), WAIT_S))
                 if frame.get("method") == "event" and (frame.get("params") or {}).get("type") == "message.complete":
                     return
+            pytest.fail("the compaction turn did not complete")
 
         created = await call("session.create", {"cols": 96, "source": "desktop", "title": "Pulse"})
-        sid = created.get("session_id", "")
+        sid = created["session_id"]
+        resumed = await call("session.resume", {"session_id": sid})
+        assert resumed["session_id"] == sid
         # Pulse's chat: every turn in it is a hidden one of Pulse's, so no ask
         # the user typed survives a compaction there.
         for text in TURNS:
@@ -158,7 +161,8 @@ def ran(tmp_path_factory: pytest.TempPathFactory) -> Dict[str, Any]:
     tmp = tmp_path_factory.mktemp("compaction-skip")
     home = tmp / "home"
     home.mkdir()
-    env = {**os.environ, "HERMES_HOME": str(home), "HERMES_DASHBOARD_SESSION_TOKEN": TOKEN, "NO_COLOR": "1"}
+    env = {**os.environ, **own_host(home), "HERMES_HOME": str(home), "HERMES_DASHBOARD_SESSION_TOKEN": TOKEN,
+           "HERMES_DISABLE_LAZY_INSTALLS": "1", "NO_COLOR": "1"}
     shutil.copytree(ROOT, home / "plugins" / PLUGIN, ignore=COPY_IGNORE)
     from agent.context_compressor import ContextCompressor
 
@@ -179,19 +183,7 @@ def ran(tmp_path_factory: pytest.TempPathFactory) -> Dict[str, Any]:
         proc = subprocess.Popen([hermes, "dashboard", "--no-open", "--skip-build", "--port", str(port)],
                                 env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            deadline = time.monotonic() + 150
-            while True:
-                if proc.poll() is not None:
-                    raise RuntimeError(f"the dashboard exited ({proc.returncode}):\n{log_path.read_text()[-4000:]}")
-                if time.monotonic() > deadline:
-                    raise RuntimeError(f"the dashboard did not start:\n{log_path.read_text()[-4000:]}")
-                with contextlib.suppress(OSError):
-                    request = urllib.request.Request(f"http://127.0.0.1:{port}/api/health",
-                                                     headers={"X-Hermes-Session-Token": TOKEN})
-                    with urllib.request.urlopen(request, timeout=5) as response:
-                        if response.status == 200:
-                            break
-                time.sleep(0.5)
+            wait_for_session_relay(proc, port, log_path, timeout=150)
             asyncio.run(_chat(port, home))
             time.sleep(1)
             return {"rows": _rows(home), "turned_down": turned_down, "log": log_path}
