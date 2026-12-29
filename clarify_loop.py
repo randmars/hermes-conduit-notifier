@@ -110,9 +110,10 @@ def middleware(is_child_session: Callable[[str], bool] | None = None, **kwargs: 
             try:
                 from hermes_constants import get_hermes_home
                 home = Path(get_hermes_home())
-                shared = work_tool._answered_elsewhere(home, questions[0]["question"], questions[0]["choices"])
-                if shared is not None:
-                    return shared
+                for entry in questions:
+                    shared = work_tool._answered_elsewhere(home, entry["question"], entry["choices"])
+                    if shared is not None:
+                        return shared
             except Exception:
                 logger.warning("conduit_push: cross-profile answered-question check failed for clarify; question continues", exc_info=True)
             kept = clarify_journal.asked(session_id, questions, request_id=request_id,

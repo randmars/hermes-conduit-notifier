@@ -998,7 +998,6 @@ def _answered_elsewhere(home: Path, text: str, choices: list) -> Optional[dict]:
     from . import profile_sharing
 
     since = time.time() - 14 * 86400
-    root = home.parent.parent if home.parent.name == "profiles" else home
     homes = [(work_broker.profile_of(home), home), *profile_sharing.profile_homes(home)]
     history = []
     for _profile, other_home in homes:
