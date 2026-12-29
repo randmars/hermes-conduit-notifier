@@ -929,17 +929,16 @@ def test_a_hermes_that_refuses_the_tool_keeps_the_hooks():
     assert "post_llm_call" in hooks and "post_approval_response" in hooks
 
 
-def test_an_unanswered_approval_calls_beside_its_notification(home, fake, clock, monkeypatch):
-    def sleep(seconds, wake=None):
-        clock[0] += seconds
-    monkeypatch.setattr(calls, "_sleep", sleep)
-    _settings(home, alerts=True)
-    plugin._pre_approval_request(session_key="sk-1", description="Run the migration", turn_id="t1")
+@pytest.mark.parametrize("alerts", [False, True])
+def test_an_unanswered_approval_notifies_without_scheduling_a_ring(home, fake, monkeypatch, alerts):
+    scheduled = []
+    monkeypatch.setattr(calls, "_wait_for_holds", lambda *args: scheduled.append(args))
+    _settings(home, alerts=alerts)
+    plugin._pre_approval_request(session_key="sk-1", session_id="st-1", description="Run the migration",
+                                 turn_id="t1")
     assert [event["type"] for event in fake.enqueued] == ["approval.needed"]
-    [event] = fake.sent
-    assert event["type"] == "call.requested"
-    assert event["body"] == "Hermes needs your OK: Run the migration"
-    assert (event["call"]["kind"], event["call"]["reason"], event["call"]["session_ids"]) == ("approval", "Run the migration", ["sk-1"])
+    assert scheduled == [] and calls._store(home).next_due() is None
+    assert fake.sent == []
 
 
 def test_an_approval_answered_in_chat_does_not_ring_after_the_turn(home, fake, clock, monkeypatch):
@@ -949,8 +948,7 @@ def test_an_approval_answered_in_chat_does_not_ring_after_the_turn(home, fake, c
         clock[0] += seconds
     monkeypatch.setattr(calls, "_sleep", sleep)
     _settings(home, alerts=True)
-    plugin._pre_approval_request(session_key="sk-1", session_id="st-1", description="Run the migration",
-                                 turn_id="t1")
+    calls.alert("sk-1", "approval", "Run the migration", profile="default", turn_session_id="st-1")
     assert fake.sent == []
 
 
@@ -959,8 +957,7 @@ def test_an_unanswered_approval_call_names_the_turns_session_too(home, fake, clo
         clock[0] += seconds
     monkeypatch.setattr(calls, "_sleep", sleep)
     _settings(home, alerts=True)
-    plugin._pre_approval_request(session_key="sk-1", session_id="st-1", description="Run the migration",
-                                 turn_id="t1")
+    calls.alert("sk-1", "approval", "Run the migration", profile="default", turn_session_id="st-1")
     [event] = fake.sent
     # Conduit reports a declined or missed call under these: the turn's id
     # lets the next turn hear it.
@@ -974,7 +971,7 @@ def test_an_alert_due_before_a_held_call_is_not_kept_waiting(home, fake, clock, 
         naps.append(seconds)
         if len(naps) == 1:
             # The waiter sleeps on a long hold; an approval comes in meanwhile.
-            plugin._pre_approval_request(session_key="sk-1", description="Run the migration", turn_id="t1")
+            calls.alert("sk-1", "approval", "Run the migration", profile="default")
             assert wake is not None and wake.is_set()
             return
         clock[0] += seconds
@@ -995,15 +992,15 @@ def test_an_answered_approval_does_not_call(home, fake, clock, monkeypatch):
         clock[0] += seconds
     monkeypatch.setattr(calls, "_sleep", sleep)
     _settings(home, alerts=True)
-    plugin._pre_approval_request(session_key="sk-1", description="Run the migration", turn_id="t1")
+    calls.alert("sk-1", "approval", "Run the migration", profile="default")
     assert fake.sent == []
 
 
-def test_approvals_do_not_call_with_alerts_off(home, fake, monkeypatch):
+def test_the_alert_scheduler_respects_alerts_off(home, fake, monkeypatch):
     started = []
     monkeypatch.setattr(calls, "_wait_for_holds", lambda home, profile: started.append(home))
     _settings(home)
-    plugin._pre_approval_request(session_key="sk-1", description="Run the migration", turn_id="t1")
+    calls.alert("sk-1", "approval", "Run the migration", profile="default")
     assert started == [] and calls._store(home).watch_count() == 0
 
 
@@ -1073,32 +1070,31 @@ def test_an_unreadable_call_store_never_reads_as_a_call(home, monkeypatch):
     assert calls.in_call() is False
 
 
-def test_a_question_left_unanswered_calls_and_an_answer_stops_it(home, fake, clock, monkeypatch, paired):
+@pytest.mark.parametrize("batch_protocol", [False, True])
+def test_a_question_notifies_and_accepts_an_answer_without_scheduling_a_ring(home, fake, monkeypatch, paired, batch_protocol):
     loop = sys.modules["conduit_push.clarify_loop"]
     _settings(home, alerts=True)
     scheduled = []
-    monkeypatch.setattr(calls, "_wait_for_holds", lambda home, profile: scheduled.append(home))
-    monkeypatch.setattr(loop.client, "enqueue", lambda event: True)
-    monkeypatch.setattr(loop, "_first_answer_wins", lambda **kwargs: (
-        scheduled.append(calls._store(home).next_due()) or "answered"))
-    result = loop.middleware(session_id="st-1", tool_name="clarify", args={"question": "Which branch?", "choices": ["main", "dev"]},
+    waiting = []
+    enqueued = []
+    monkeypatch.setattr(calls, "_wait_for_holds", lambda *args: scheduled.append(args))
+    monkeypatch.setattr(loop.client, "enqueue", lambda event: enqueued.append(event) or True)
+
+    def answer(**kwargs):
+        waiting.extend(item["question"] for item in kwargs["batch"])
+        assert calls._store(home).next_due() is None
+        return "answered"
+
+    monkeypatch.setattr(loop, "_first_answer_wins", answer)
+    first = {"question": "Which branch?", "choices": ["main", "dev"]}
+    second = {"question": "Ship it?", "choices": ["yes", "no"]}
+    args = {"questions": [first, second]} if batch_protocol else first
+    result = loop.middleware(session_id="st-1", tool_name="clarify", args=args,
                              next_call=lambda args: "native")
     assert result == "answered"
-    assert scheduled == [home, clock[0] + 60], "the alert waited a minute while the question was open"
-    assert calls._store(home).watch_count() == 0, "the answer cancelled it"
-
-
-def test_a_batch_of_questions_says_how_many_wait(home, fake, monkeypatch, paired):
-    loop = sys.modules["conduit_push.clarify_loop"]
-    _settings(home, alerts=True)
-    reasons = []
-    monkeypatch.setattr(calls, "_wait_for_holds", lambda home, profile: None)
-    monkeypatch.setattr(loop.client, "enqueue", lambda event: True)
-    monkeypatch.setattr(loop, "_first_answer_wins", lambda **kwargs: (
-        reasons.extend(watch["reason"] for watch in calls._store(home)._load()["watches"]) or "answered"))
-    questions = [{"question": "Which branch?", "choices": ["main", "dev"]}, {"question": "Ship it?", "choices": ["yes", "no"]}]
-    loop.middleware(session_id="st-1", tool_name="clarify", args={"questions": questions}, next_call=lambda args: "native")
-    assert reasons == ["2 questions, first: Which branch?"]
+    assert waiting == (["Which branch?", "Ship it?"] if batch_protocol else ["Which branch?"])
+    assert [event["type"] for event in enqueued] == ["input.needed"]
+    assert scheduled == [] and fake.sent == []
 
 
 # --- Declined and missed calls (outcomes from Conduit) ----------------------
@@ -1697,8 +1693,7 @@ def _from(monkeypatch, platform=None, transport=None):
 def _approval_due(home, monkeypatch, clock):
     """When an approval raised now would ring, or None when nothing waits."""
     monkeypatch.setattr(calls, "_wait_for_holds", lambda home, profile: None)
-    plugin._pre_approval_request(session_key="sk-1", session_id="st-1", description="Run the migration",
-                                 turn_id="t1")
+    calls.alert("sk-1", "approval", "Run the migration", profile="default", turn_session_id="st-1")
     due = calls._store(home).next_due()
     return None if due is None else due - clock[0]
 
@@ -1714,7 +1709,6 @@ def test_an_approval_at_a_screen_waits_ten_minutes(home, fake, clock, monkeypatc
     _from(monkeypatch, platform, transport)
     monkeypatch.setattr(calls, "_approval_timeout", lambda: 3600.0)
     assert _approval_due(home, monkeypatch, clock) == calls.SCREEN_ALERT_DELAY_S == 600
-    assert [event["type"] for event in fake.enqueued] == ["approval.needed"], "its notification still goes"
 
 
 def test_an_approval_in_a_chat_conduit_has_on_screen_waits_too(home, fake, clock, monkeypatch):
@@ -1781,16 +1775,11 @@ def test_an_unanswered_question_at_a_screen_rings_after_ten_minutes(home, fake, 
         clock[0] += seconds
         waited.append(seconds)
     waited = []
-    loop = sys.modules["conduit_push.clarify_loop"]
     _settings(home, alerts=True)
     _from(monkeypatch, None, DESKTOP)
     monkeypatch.setattr(calls, "_clarify_timeout", lambda: 3600.0)
     monkeypatch.setattr(calls, "_sleep", sleep)
-    monkeypatch.setattr(loop.client, "enqueue", lambda event: True)
-    # Nobody answers while the question waits: its waiter runs out.
-    monkeypatch.setattr(loop, "_first_answer_wins", lambda **kwargs: "answered")
-    loop.middleware(session_id="st-1", tool_name="clarify", args={"question": "Which branch?", "choices": ["main", "dev"]},
-                    next_call=lambda args: "native")
+    calls.alert("st-1", "question", "Which branch?", profile="default")
     [event] = fake.sent
     assert event["call"]["kind"] == "question"
     assert waited == [601.0], "it rang once it had waited ten minutes"
@@ -1867,18 +1856,12 @@ def test_hermes_approval_timeout_falls_back_to_its_default(monkeypatch):
     (100.0, 60),
 ])
 def test_a_question_at_a_screen_rings_before_hermes_gives_up_on_it(home, fake, clock, monkeypatch, paired, timeout, due):
-    loop = sys.modules["conduit_push.clarify_loop"]
     _settings(home, alerts=True)
     _from(monkeypatch, None, DESKTOP)
     monkeypatch.setattr(calls, "_clarify_timeout", lambda: timeout)
     monkeypatch.setattr(calls, "_wait_for_holds", lambda home, profile: None)
-    monkeypatch.setattr(loop.client, "enqueue", lambda event: True)
-    waits = []
-    monkeypatch.setattr(loop, "_first_answer_wins", lambda **kwargs: (
-        waits.append(calls._store(home).next_due() - clock[0]) or "answered"))
-    loop.middleware(session_id="st-1", tool_name="clarify", args={"question": "Which branch?", "choices": ["main", "dev"]},
-                    next_call=lambda args: "native")
-    assert waits == [due]
+    calls.alert("st-1", "question", "Which branch?", profile="default")
+    assert calls._store(home).next_due() == clock[0] + due
 
 
 
