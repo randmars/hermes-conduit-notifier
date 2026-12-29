@@ -992,6 +992,30 @@ def _needs_you_home(who: str = "", gated: bool = True) -> Path:
     return own if own.is_dir() else root
 
 
+def _answered_elsewhere(home: Path, text: str, choices: list) -> Optional[dict]:
+    """Find a recent yes to the same question in any profile store, read-only."""
+    import time
+    from . import profile_sharing
+
+    since = time.time() - 14 * 86400
+    root = home.parent.parent if home.parent.name == "profiles" else home
+    history = []
+    for profile, other_home in [("default", root), *profile_sharing.profile_homes(home)]:
+        try:
+            rows = work_store.Store(other_home).proposals_answered(since=since, limit=1000)
+            history.extend(row for row in rows if row.get("status") == "approved")
+        except Exception:
+            logger.warning("conduit_push: couldn't read another profile's answered questions", exc_info=True)
+    match = ask_repeat.repeat_of(text, choices, history, window=14 * 86400)
+    if match is None:
+        return None
+    row, _why = match
+    answered_at = row.get("answered_at") or row.get("created_at") or 0
+    date = time.strftime("%Y-%m-%d", time.localtime(answered_at))
+    return {"ok": False, "error": "already_answered", "id": row.get("id"),
+            "note": f"Not sent: Rand already answered {row.get('id')} on {date}: «{row.get('answer')}». Go on with this answer."}
+
+
 def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
     """work_propose from a Kanban worker that has no session API (Rand,
     2026-12-03: "fix the no session API thing so blocked asks reach needs
@@ -1038,6 +1062,12 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
     store_name = work_broker.profile_of(target) if target.name != ".hermes" else "default"
     fallback = (f"Couldn't write to Rand's Needs you store. Block the card as needs_input with reason "
                 f"'Ask Rand: {text} ' followed by the choices as (a) ... (b) ...; the CoS bridge posts it.")
+    try:
+        shared = _answered_elsewhere(home, words, choices)
+        if shared is not None:
+            return shared
+    except Exception:
+        logger.warning("conduit_push: cross-profile answered-question check failed; question continues", exc_info=True)
     try:
         store = work_store.Store(target)
         prefix = f"{who.capitalize()} · {task}: "
@@ -1295,6 +1325,12 @@ def _post_chat_proposal(home: Path, store: work_store.Store, args: dict, session
     choices, recommended, invalid_choices = work_coord._choices(args)
     if refused or invalid_choices or not text:
         return refused or invalid_choices or {"ok": False, "error": "missing", "note": "Say what to ask."}
+    try:
+        shared = _answered_elsewhere(home, text, choices)
+        if shared is not None:
+            return shared
+    except Exception:
+        logger.warning("conduit_push: cross-profile answered-question check failed; question continues", exc_info=True)
     shown = _as_shown(choices, recommended)
     target = ask_repeat.ownership_target(text, shown, {who, *(profile for profile, _, _ in _bots(home))})
     if target == who:
