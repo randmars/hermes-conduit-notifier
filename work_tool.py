@@ -999,8 +999,9 @@ def _answered_elsewhere(home: Path, text: str, choices: list) -> Optional[dict]:
 
     since = time.time() - 14 * 86400
     root = home.parent.parent if home.parent.name == "profiles" else home
+    homes = [(work_broker.profile_of(home), home), *profile_sharing.profile_homes(home)]
     history = []
-    for profile, other_home in [("default", root), *profile_sharing.profile_homes(home)]:
+    for _profile, other_home in homes:
         try:
             rows = work_store.Store(other_home).proposals_answered(since=since, limit=1000)
             history.extend(row for row in rows if row.get("status") == "approved")
