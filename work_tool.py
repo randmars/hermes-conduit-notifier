@@ -993,10 +993,19 @@ def _needs_you_home(who: str = "", gated: bool = True) -> Path:
 
 
 def _answered_elsewhere(home: Path, text: str, choices: list) -> Optional[dict]:
-    """Find a recent yes to the same question in any profile store, read-only."""
+    """Find a recent yes to the same question in any profile store, read-only.
+
+    Never for a question that names a gated action (money, a delete, a message to a person, an account or
+    security change): an earlier yes was for that asker's target and scope, so a gated question always goes
+    on fresh. And never on partial history: one unreadable store could hold a later no."""
     import time
     from . import profile_sharing
 
+    try:
+        if ask_repeat.names_a_gate(text, choices) or ask_repeat.asks_for_a_gate(text, choices):
+            return None
+    except Exception:  # noqa: BLE001 — cannot tell whether it is gated: ask
+        return None
     since = time.time() - 30 * 86400
     homes = [(work_broker.profile_of(home), home), *profile_sharing.profile_homes(home)]
     history = []
@@ -1005,7 +1014,9 @@ def _answered_elsewhere(home: Path, text: str, choices: list) -> Optional[dict]:
             rows = work_store.Store(other_home).proposals_answered(since=since, limit=1000)
             history.extend(row for row in rows if row.get("status") != "declined")
         except Exception:
-            logger.warning("conduit_push: couldn't read another profile's answered questions", exc_info=True)
+            logger.warning("conduit_push: couldn't read a profile's answered questions; asking instead of reusing",
+                           exc_info=True)
+            return None
     match = ask_repeat.repeat_of(text, choices, history, window=30 * 86400)
     if match is None:
         return None
@@ -1114,7 +1125,9 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
             except Exception:
                 history = list(store.proposals_answered(since=since, limit=1000))
                 again = ask_repeat.repeat_of(text, choices, history)
-            if again is not None and not changed:
+            # A gated question is never settled by an answer given on another card: that yes was for another
+            # target. The same question on this same card is still caught just below.
+            if again is not None and not changed and not gate:
                 return {"ok": False, "error": "already_answered", "id": again[0]["id"],
                         "note": ask_repeat.refusal(*again)}
         if same is not None:

@@ -245,12 +245,24 @@ def _answer_yes(tmp_path):
     work_store.Store(tmp_path / "rand").proposal_answer("P1", "answered", "Yes, pay it")
 
 
-def test_an_answered_question_asked_again_gets_his_answer_not_a_new_question(monkeypatch, tmp_path):
+def test_a_gated_question_from_another_card_is_asked_fresh(monkeypatch, tmp_path):
+    """Review (Lin): his yes to a payment on one card is not a yes for another card's payment, even in the
+    same words. The other card's question reaches him; it is not refused as already answered."""
     assert _run(monkeypatch, tmp_path, dict(IRS))["ok"]
     _answer_yes(tmp_path)
     again = _run(monkeypatch, tmp_path, dict(IRS), task="t_other999")
+    assert again["ok"] and again.get("error") != "already_answered", again
+    assert len(_rows(tmp_path)) == 2 and _rows(tmp_path)[-1]["status"] == "open"
+
+
+def test_an_ordinary_question_from_another_card_gets_his_answer_not_a_new_question(monkeypatch, tmp_path):
+    plain = {"text": "Which report layout should the weekly digest use, the short one or the long one?",
+             "choices": ["Short layout", "Long layout"], "recommended": "Short layout"}
+    assert _run(monkeypatch, tmp_path, dict(plain))["ok"]
+    work_store.Store(tmp_path / "rand").proposal_answer("P1", "answered", "Short layout")
+    again = _run(monkeypatch, tmp_path, dict(plain), task="t_other999")
     assert not again["ok"] and again["error"] == "already_answered", again
-    assert "Yes, pay it" in again["note"] and len(_rows(tmp_path)) == 1
+    assert "Short layout" in again["note"] and len(_rows(tmp_path)) == 1
 
 
 def test_a_changed_amount_is_a_new_question_that_names_the_change(monkeypatch, tmp_path):
