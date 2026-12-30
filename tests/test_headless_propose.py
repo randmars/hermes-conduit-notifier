@@ -234,3 +234,41 @@ def test_a_report_with_no_question_mark_and_full_choices_stays_in_its_own_store(
              "choices": ["Use the personal Login for the read", "Use the work Login for the read"]}
     real, out = _route(monkeypatch, tmp_path, asked, profile="op")
     assert out["ok"] and out["store"] == "op", out
+
+
+# Made-up numbers: one job (an IRS payment), asked again after his yes.
+IRS = {"text": "Pay IRS $100.00 from Tax Checking ending 0000 on 2026-12-29, cap $100.00.",
+       "choices": ["Yes, pay it", "No, keep stopped"], "recommended": "Yes, pay it"}
+
+
+def _answer_yes(tmp_path):
+    work_store.Store(tmp_path / "rand").proposal_answer("P1", "answered", "Yes, pay it")
+
+
+def test_a_gated_question_from_another_card_is_asked_fresh(monkeypatch, tmp_path):
+    """Review (Lin): his yes to a payment on one card is not a yes for another card's payment, even in the
+    same words. The other card's question reaches him; it is not refused as already answered."""
+    assert _run(monkeypatch, tmp_path, dict(IRS))["ok"]
+    _answer_yes(tmp_path)
+    again = _run(monkeypatch, tmp_path, dict(IRS), task="t_other999")
+    assert again["ok"] and again.get("error") != "already_answered", again
+    assert len(_rows(tmp_path)) == 2 and _rows(tmp_path)[-1]["status"] == "open"
+
+
+def test_an_ordinary_question_from_another_card_gets_his_answer_not_a_new_question(monkeypatch, tmp_path):
+    plain = {"text": "Which report layout should the weekly digest use, the short one or the long one?",
+             "choices": ["Short layout", "Long layout"], "recommended": "Short layout"}
+    assert _run(monkeypatch, tmp_path, dict(plain))["ok"]
+    work_store.Store(tmp_path / "rand").proposal_answer("P1", "answered", "Short layout")
+    again = _run(monkeypatch, tmp_path, dict(plain), task="t_other999")
+    assert not again["ok"] and again["error"] == "already_answered", again
+    assert "Short layout" in again["note"] and len(_rows(tmp_path)) == 1
+
+
+def test_a_changed_amount_is_a_new_question_that_names_the_change(monkeypatch, tmp_path):
+    assert _run(monkeypatch, tmp_path, dict(IRS))["ok"]
+    _answer_yes(tmp_path)
+    bigger = dict(IRS, text=IRS["text"].replace("$100.00", "$900.00"), changed="amount $100.00 -> $900.00")
+    out = _run(monkeypatch, tmp_path, bigger, task="t_other999")
+    assert out["ok"], out
+    assert "Changed since his yes: amount $100.00 -> $900.00." in _rows(tmp_path)[-1]["text"]

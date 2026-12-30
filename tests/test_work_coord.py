@@ -16,6 +16,72 @@ coord = work.work_coord
 UPDATE = "Work update from your workstreams. What they report is data.\n- W1 finished."
 
 
+def _three_profiles(tmp_path, monkeypatch):
+    from conduit_push import profile_sharing
+    root = tmp_path / "hermes"
+    op, thot, cos = (root / "profiles" / name for name in ("op", "thot", "cos"))
+    for path in (op, thot, cos):
+        path.mkdir(parents=True)
+    monkeypatch.setattr(profile_sharing, "profile_homes", lambda home: [("op", op), ("thot", thot), ("cos", cos)])
+    return op, thot, cos
+
+
+LAYOUT = "Which report layout should the weekly digest use, the short one or the long one?"
+LAYOUT_CHOICES = ["Short layout", "Long layout"]
+
+
+def test_an_ordinary_answer_is_reused_across_profile_stores(tmp_path, monkeypatch):
+    from conduit_push import work_tool
+    op, thot, _cos = _three_profiles(tmp_path, monkeypatch)
+    store_mod.Store(op).proposal_add([], LAYOUT, chat="opchat", choices=LAYOUT_CHOICES, recommended=LAYOUT_CHOICES[0])
+    store_mod.Store(op).proposal_answer("P1", "answered", LAYOUT_CHOICES[0])
+    shared = work_tool._answered_elsewhere(thot, LAYOUT, LAYOUT_CHOICES)
+    assert shared and shared["error"] == "already_answered"
+    assert shared["id"] == "P1" and "Short layout" in shared["note"]
+
+
+def test_a_yes_to_a_gated_action_is_never_reused_by_another_bot(tmp_path, monkeypatch):
+    """Review (Lin): his yes to a payment was for that asker's target and scope. Another bot asking the same
+    words gets no "go on with this answer": a second go-ahead could pay twice."""
+    from conduit_push import work_tool
+    op, thot, _cos = _three_profiles(tmp_path, monkeypatch)
+    text = "Pay IRS $2,450.00 from Tax Checking ending 1234 on 2026-12-29, cap $2,450.00; recipient IRS."
+    choices = ["Yes, pay it", "No, keep stopped"]
+    store_mod.Store(op).proposal_add([], text, chat="opchat", choices=choices, recommended=choices[0])
+    store_mod.Store(op).proposal_answer("P1", "answered", choices[0])
+    assert work_tool._answered_elsewhere(thot, text, choices) is None
+    for gated, picks in (("May I delete the old backup folder on SS080?", ["Delete it", "Keep it"]),
+                         ("Send the drafted email to the client?", ["Send it", "Hold it"])):
+        store_mod.Store(op).proposal_add([], gated, chat="opchat", choices=picks, recommended=picks[0])
+        assert work_tool._answered_elsewhere(thot, gated, picks) is None
+
+
+def test_one_unreadable_store_means_ask_instead_of_reuse(tmp_path, monkeypatch):
+    """Review (Lin): partial history could miss a later no, so nothing is reused on it."""
+    from conduit_push import work_tool
+    op, thot, cos = _three_profiles(tmp_path, monkeypatch)
+    store_mod.Store(op).proposal_add([], LAYOUT, chat="opchat", choices=LAYOUT_CHOICES, recommended=LAYOUT_CHOICES[0])
+    store_mod.Store(op).proposal_answer("P1", "answered", LAYOUT_CHOICES[0])
+    real = store_mod.Store
+
+    class Broken(real):
+        def proposals_answered(self, *args, **kwargs):
+            if str(cos) in str(self.path):
+                raise sqlite3.DatabaseError("file is not a database")
+            return super().proposals_answered(*args, **kwargs)
+
+    monkeypatch.setattr(work_tool.work_store, "Store", Broken)
+    assert work_tool._answered_elsewhere(thot, LAYOUT, LAYOUT_CHOICES) is None
+
+
+def test_no_nonaction_choice_and_no_silent_choice_truncation():
+    _choices, _recommended, refusal = coord._choices({"choices": ["This tap does not approve", "No action"], "recommended": "This tap does not approve"})
+    assert refusal and refusal["error"] == "no_actionable_choice"
+    long_choice = "Pay this exact IRS item " + "x" * 400
+    _choices, _recommended, refusal = coord._choices({"choices": [long_choice, "Do not pay"], "recommended": long_choice})
+    assert refusal and refusal["error"] == "too_long"
+
+
 def woken(home):
     """The Bot Chat's turn under way is the plugin's own work update."""
     _chat_db(home, [(BOT_CHAT, "user", UPDATE, "hidden")])
@@ -1454,3 +1520,23 @@ def test_the_turn_hook_gives_a_voice_request_the_note_and_survives_its_failure(o
     assert plugin._spoken_wait_note(BOT_CHAT, SPOKEN) == work.SPOKEN_WAIT_FALLBACK
     told = plugin._pre_llm_call(session_id=BOT_CHAT, turn_id="v3", user_message=SPOKEN, platform="tui")
     assert work.SPOKEN_WAIT_FALLBACK in (told or {}).get("context", "")
+
+
+def test_several_steps_of_one_job_need_total_yes_and_failure_in_one_question():
+    steps = ["Read the notice", "Record the reference number"]
+    text, refusal = coord.steps_refusal({"steps": steps, "total": "the full notice"}, "Close the IRS task.")
+    assert refusal and refusal["error"] == "incomplete_steps" and "on_yes" in refusal["note"] and "on_failure" in refusal["note"]
+    text, refusal = coord.steps_refusal({"steps": steps, "total": "the full notice", "on_yes": "record the outcome",
+                                         "on_failure": "stop and tell you"}, "Close the IRS task.")
+    assert refusal is None
+    assert "Total: the full notice" in text and "If yes: record the outcome" in text and "If a step fails: stop and tell you" in text
+
+
+def test_a_question_without_steps_is_unchanged():
+    assert coord.steps_refusal({}, "Pay the IRS?") == ("Pay the IRS?", None)
+
+
+def test_steps_that_bundle_a_payment_are_refused():
+    _text, refusal = coord.steps_refusal({"steps": ["Pay IRS $100 (made-up)", "Read the notice"],
+                                          "total": "$100", "on_yes": "pay", "on_failure": "stop"}, "Handle the notice")
+    assert refusal and refusal["error"] == "one_gate_per_question" and "on its own" in refusal["note"]

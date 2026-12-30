@@ -992,6 +992,41 @@ def _needs_you_home(who: str = "", gated: bool = True) -> Path:
     return own if own.is_dir() else root
 
 
+def _answered_elsewhere(home: Path, text: str, choices: list) -> Optional[dict]:
+    """Find a recent yes to the same question in any profile store, read-only.
+
+    Never for a question that names a gated action (money, a delete, a message to a person, an account or
+    security change): an earlier yes was for that asker's target and scope, so a gated question always goes
+    on fresh. And never on partial history: one unreadable store could hold a later no."""
+    import time
+    from . import profile_sharing
+
+    try:
+        if ask_repeat.names_a_gate(text, choices) or ask_repeat.asks_for_a_gate(text, choices):
+            return None
+    except Exception:  # noqa: BLE001 — cannot tell whether it is gated: ask
+        return None
+    since = time.time() - 30 * 86400
+    homes = [(work_broker.profile_of(home), home), *profile_sharing.profile_homes(home)]
+    history = []
+    for _profile, other_home in homes:
+        try:
+            rows = work_store.Store(other_home).proposals_answered(since=since, limit=1000)
+            history.extend(row for row in rows if row.get("status") != "declined")
+        except Exception:
+            logger.warning("conduit_push: couldn't read a profile's answered questions; asking instead of reusing",
+                           exc_info=True)
+            return None
+    match = ask_repeat.repeat_of(text, choices, history, window=30 * 86400)
+    if match is None:
+        return None
+    row, _why = match
+    answered_at = row.get("answered_at") or row.get("created_at") or 0
+    date = time.strftime("%Y-%m-%d", time.localtime(answered_at))
+    return {"ok": False, "error": "already_answered", "id": row.get("id"),
+            "note": f"Not sent: Rand already answered {row.get('id')} on {date}: «{row.get('answer')}». Go on with this answer."}
+
+
 def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
     """work_propose from a Kanban worker that has no session API (Rand,
     2026-12-03: "fix the no session API thing so blocked asks reach needs
@@ -1008,9 +1043,14 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
     refused = work_coord.too_long_refusal(words)
     if refused is not None:
         return refused
-    text = work_coord._short(words, work_coord.PROPOSAL_CHARS)
+    changed = work_coord.changed_text(args)
+    text = work_coord.with_changed(words, args)
+    text, bad_steps = work_coord.steps_refusal(args, text)
+    if bad_steps is not None:
+        return bad_steps
+    text = work_coord._short(text, work_coord.PROPOSAL_CHARS)
     if not text:
-        return {"ok": False, "error": "missing", "note": "Say what you ask in text: the exact action his tap approves."}
+        return {"ok": False, "error": "missing", "note": work_coord.PROPOSAL_RETRY}
     choices, recommended, refused = work_coord._choices(args)
     if refused is not None:
         return refused
@@ -1038,6 +1078,12 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
     store_name = work_broker.profile_of(target) if target.name != ".hermes" else "default"
     fallback = (f"Couldn't write to Rand's Needs you store. Block the card as needs_input with reason "
                 f"'Ask Rand: {text} ' followed by the choices as (a) ... (b) ...; the CoS bridge posts it.")
+    try:
+        shared = None if changed else _answered_elsewhere(home, words, choices)
+        if shared is not None:
+            return shared
+    except Exception:
+        logger.warning("conduit_push: cross-profile answered-question check failed; question continues", exc_info=True)
     try:
         store = work_store.Store(target)
         prefix = f"{who.capitalize()} · {task}: "
@@ -1079,7 +1125,9 @@ def _headless_propose(args: dict, home: Optional[Path]) -> Optional[dict]:
             except Exception:
                 history = list(store.proposals_answered(since=since, limit=1000))
                 again = ask_repeat.repeat_of(text, choices, history)
-            if again is not None:
+            # A gated question is never settled by an answer given on another card: that yes was for another
+            # target. The same question on this same card is still caught just below.
+            if again is not None and not changed and not gate:
                 return {"ok": False, "error": "already_answered", "id": again[0]["id"],
                         "note": ask_repeat.refusal(*again)}
         if same is not None:
@@ -1291,10 +1339,18 @@ def _post_chat_proposal(home: Path, store: work_store.Store, args: dict, session
         return {"ok": False, "error": "escalation_required", "note": "Withdraw the old question if obsolete. "
                 "Raise the revised question without replaces so it goes through the escalation ladder."}
     text = str(args.get("text") or "").strip()
+    if not text:
+        return {"ok": False, "error": "missing", "note": work_coord.PROPOSAL_RETRY}
     refused = work_coord.too_long_refusal(text)
     choices, recommended, invalid_choices = work_coord._choices(args)
-    if refused or invalid_choices or not text:
-        return refused or invalid_choices or {"ok": False, "error": "missing", "note": "Say what to ask."}
+    if refused or invalid_choices:
+        return refused or invalid_choices
+    try:
+        shared = None if work_coord.changed_text(args) else _answered_elsewhere(home, text, choices)
+        if shared is not None:
+            return shared
+    except Exception:
+        logger.warning("conduit_push: cross-profile answered-question check failed; question continues", exc_info=True)
     shown = _as_shown(choices, recommended)
     target = ask_repeat.ownership_target(text, shown, {who, *(profile for profile, _, _ in _bots(home))})
     if target == who:
@@ -1304,10 +1360,15 @@ def _post_chat_proposal(home: Path, store: work_store.Store, args: dict, session
     question = (f"Needs-you screening from {who}: {text}\nChoices (recommended first): {' / '.join(shown)}\n"
                 "Resolve this with the roster owner or pass it up the escalation ladder. Only the Chief of Staff asks Rand. "
                 "This handoff is not approval for any action.")
-    return _ask(home, store, {"bot": target, "text": question}, str(session_id).strip(), include_user_words=False)
+    result = _ask(home, store, {"bot": target, "text": question}, str(session_id).strip(), include_user_words=False)
+    if result.get("ok"):
+        result["note"] += " This is an owner handoff, not a Needs you receipt or approval."
+    return result
 
 
 def _handle(name: str, args: dict, session_id: Any) -> dict:
+    if name == "work_propose":
+        args = work_coord.proposal_args(args)
     home = _home()
     if name == "work_propose" and (home is None or work_broker.unavailable_reason()):
         posted = _headless_propose(args, home)
@@ -4023,12 +4084,16 @@ def _replay_one(home: Path, store: work_store.Store, broker: Optional[work_broke
     if _hosted_elsewhere(row.get("host")):
         return  # the process that wrote it is still up and settles it itself (notifier#744)
     if row["created_at"] < oldest:
-        store.outbox_done(row["id"], "expired")
+        if row["kind"] != "line_answer":  # an old answer is listed (undelivered_answers), never replayed or dropped
+            store.outbox_done(row["id"], "expired")
         return
     kind = row["kind"]
     if kind in ("line", "line_ask", "line_call", "line_answer", "line_tell"):
+        target = row["target"]
+        if kind == "line_answer" and work_coord._chat_gone(home, target):
+            target = _bot_chat_of(home) or target  # the asking chat is gone: its owner's Bot Chat hears the answer, once
         # A call's held line is held again while that call is still on.
-        _queue_wake(home, row["target"], row["text"],
+        _queue_wake(home, target, row["text"],
                     kind={"line_ask": "ask", "line_call": "call", "line_answer": "answer",
                           "line_tell": "tell"}.get(kind, "work"),
                     item=row["id"])
