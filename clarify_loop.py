@@ -35,7 +35,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable
 
-from . import calls, calls_store, clarify_journal, client, room_rules, turn_surface
+from . import calls, calls_store, clarify_journal, client, room_rules, turn_surface, work_store
 from .session_titles import bot_name, title as chat_title, titled
 from .events import (
     card_choice_labels,
@@ -103,15 +103,41 @@ def middleware(is_child_session: Callable[[str], bool] | None = None, **kwargs: 
     session_id = _text(kwargs.get("session_id"))
     request_id = f"{REQUEST_ID_PREFIX}{uuid.uuid4().hex[:12]}"
     kept = ""
+    questions = normalize_clarify_questions(dict(kwargs.get("args") or {}))
     if not (is_child_session and is_child_session(session_id)):
-        kept = clarify_journal.asked(session_id, normalize_clarify_questions(dict(kwargs.get("args") or {})),
-                                     request_id=request_id, tool_call_id=kwargs.get("tool_call_id"))
+        kept = clarify_journal.asked(session_id, questions, request_id=request_id,
+                                     tool_call_id=kwargs.get("tool_call_id"))
+        # Desk's waiting list reads native P rows, not transient relay cards.
+        # One source id groups every question from this exact clarify batch.
+        if questions:
+            try:
+                from hermes_constants import get_hermes_home
+                home = Path(get_hermes_home())
+                store = work_store.Store(home)
+                for entry in questions:
+                    store.proposal_add([], entry["question"], chat=session_id,
+                                       choices=list(entry["choices"]), source="clarify",
+                                       source_id=request_id)
+            except Exception:
+                logger.warning("conduit_push: couldn't persist clarify Needs-you row", exc_info=True)
     result = None
     try:
         result = _ask(is_child_session, request_id, **kwargs)
         return result
     finally:
+        _withdraw_clarify_proposals(request_id)
         clarify_journal.ended(kept, result)
+
+
+def _withdraw_clarify_proposals(request_id: str) -> None:
+    """Close only this completed clarify batch, never an unrelated proposal."""
+    try:
+        from hermes_constants import get_hermes_home
+        store = work_store.Store(Path(get_hermes_home()))
+        store.proposals_withdraw([row["id"] for row in store.proposals_open()
+                                  if row.get("source") == "clarify" and row.get("source_id") == request_id])
+    except Exception:
+        logger.warning("conduit_push: couldn't close clarify Needs-you row", exc_info=True)
 
 
 def _ask(is_child_session: Callable[[str], bool] | None, request_id: str, **kwargs: Any) -> Any:
